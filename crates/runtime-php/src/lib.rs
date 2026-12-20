@@ -1,0 +1,1988 @@
+use anyhow::{anyhow, Context, Result};
+use arc_swap::ArcSwapOption;
+use bytes::{Bytes, BytesMut};
+use crossbeam_channel::{bounded, select, Receiver, Sender};
+use http::{HeaderName, HeaderValue};
+use parking_lot::Mutex;
+use runtime_php_sys::{
+    runtime_php_init, runtime_php_run_worker, runtime_php_shutdown, runtime_php_version,
+    RuntimeCRequest, RuntimeEvent, RuntimeHeader, RuntimeRustCallbacks, RuntimeUploadedFile,
+    RuntimeWorkerOptions, RUNTIME_AFTER_CONTINUE, RUNTIME_AFTER_GC, RUNTIME_AFTER_RECYCLE,
+    RUNTIME_EVENT_IO_DONE, RUNTIME_EVENT_REQUEST, RUNTIME_EVENT_SHUTDOWN, RUNTIME_IO_KIND_HTTP,
+    RUNTIME_IO_KIND_SLEEP,
+};
+use std::collections::HashMap;
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::PathBuf;
+use std::slice;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
+use tracing::{error, info, warn};
+
+const MAX_PENDING_IO_OPS: usize = 1024;
+const MAX_ASYNC_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+const STREAM_CHUNK_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_UPLOADED_FILES: usize = 64;
+const MAX_MULTIPART_PARTS: usize = 1000;
+const UPLOAD_ERR_OK: c_int = 0;
+const UPLOAD_ERR_NO_FILE: c_int = 4;
+const UPLOAD_ERR_CANT_WRITE: c_int = 7;
+
+static UPLOAD_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Returns the embedded `libphp` version compiled into this runtime (e.g. `"8.4.5"`).
+pub fn php_version() -> &'static str {
+    unsafe {
+        let ptr = runtime_php_version();
+        if ptr.is_null() {
+            "unknown"
+        } else {
+            CStr::from_ptr(ptr).to_str().unwrap_or("unknown")
+        }
+    }
+}
+
+/// Detect effective CPU count honoring Linux cgroup v2 (`cpu.max`) and v1 (`cfs_quota_us`),
+/// preventing Tokio and PHP worker thread oversubscription in containerized environments.
+pub fn detect_container_cpus() -> usize {
+    let host_cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+
+    if let Ok(content) = std::fs::read_to_string("/sys/fs/cgroup/cpu.max") {
+        let mut parts = content.split_whitespace();
+        if let (Some(quota_str), Some(period_str)) = (parts.next(), parts.next()) {
+            if quota_str != "max" {
+                if let (Ok(quota), Ok(period)) =
+                    (quota_str.parse::<u64>(), period_str.parse::<u64>())
+                {
+                    if quota > 0 && period > 0 {
+                        let cpus = ((quota + period - 1) / period) as usize;
+                        return cpus.clamp(1, host_cpus);
+                    }
+                }
+            }
+        }
+    }
+
+    if let (Ok(q), Ok(p)) = (
+        std::fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"),
+        std::fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_period_us"),
+    ) {
+        if let (Ok(quota), Ok(period)) = (q.trim().parse::<i64>(), p.trim().parse::<i64>()) {
+            if quota > 0 && period > 0 {
+                let cpus = ((quota + period - 1) / period) as usize;
+                return cpus.clamp(1, host_cpus);
+            }
+        }
+    }
+
+    host_cpus.max(1)
+}
+
+#[derive(Debug, Clone)]
+pub struct PhpRequest {
+    pub method: String,
+    pub uri: String,
+    pub path: String,
+    pub query: String,
+    pub body: Bytes,
+    pub remote_addr: Arc<str>,
+    pub headers: Vec<(String, String)>,
+}
+
+#[inline]
+fn static_cgi_header_key(name: &str) -> Option<&'static str> {
+    match name.len() {
+        4 if name.eq_ignore_ascii_case("host") => Some("HTTP_HOST"),
+        6 if name.eq_ignore_ascii_case("accept") => Some("HTTP_ACCEPT"),
+        6 if name.eq_ignore_ascii_case("cookie") => Some("HTTP_COOKIE"),
+        6 if name.eq_ignore_ascii_case("origin") => Some("HTTP_ORIGIN"),
+        7 if name.eq_ignore_ascii_case("referer") => Some("HTTP_REFERER"),
+        10 if name.eq_ignore_ascii_case("user-agent") => Some("HTTP_USER_AGENT"),
+        10 if name.eq_ignore_ascii_case("connection") => Some("HTTP_CONNECTION"),
+        13 if name.eq_ignore_ascii_case("authorization") => Some("HTTP_AUTHORIZATION"),
+        13 if name.eq_ignore_ascii_case("cache-control") => Some("HTTP_CACHE_CONTROL"),
+        13 if name.eq_ignore_ascii_case("if-none-match") => Some("HTTP_IF_NONE_MATCH"),
+        15 if name.eq_ignore_ascii_case("accept-encoding") => Some("HTTP_ACCEPT_ENCODING"),
+        15 if name.eq_ignore_ascii_case("accept-language") => Some("HTTP_ACCEPT_LANGUAGE"),
+        15 if name.eq_ignore_ascii_case("x-forwarded-for") => Some("HTTP_X_FORWARDED_FOR"),
+        16 if name.eq_ignore_ascii_case("x-forwarded-host") => Some("HTTP_X_FORWARDED_HOST"),
+        16 if name.eq_ignore_ascii_case("x-requested-with") => Some("HTTP_X_REQUESTED_WITH"),
+        17 if name.eq_ignore_ascii_case("x-forwarded-proto") => Some("HTTP_X_FORWARDED_PROTO"),
+        _ => None,
+    }
+}
+
+#[inline]
+fn push_c_header(dst: &mut Vec<RuntimeHeader>, k: &str, v: &str) {
+    dst.push(RuntimeHeader {
+        name: k.as_ptr() as *const c_char,
+        name_len: k.len(),
+        value: v.as_ptr() as *const c_char,
+        value_len: v.len(),
+    });
+}
+
+fn parse_cookies(raw: &str, out: &mut Vec<(String, String)>) {
+    for part in raw.split(';') {
+        let trimmed = part.trim();
+        if let Some((k, v)) = trimmed.split_once('=') {
+            out.push((k.trim().to_string(), percent_decode(v.trim())));
+        }
+    }
+}
+
+fn parse_urlencoded(raw: &str, out: &mut Vec<(String, String)>) {
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        out.push((percent_decode(k), percent_decode(v)));
+    }
+}
+
+fn parse_host_and_port(host: &str, is_https: bool) -> (&str, &str) {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return ("localhost", "8080");
+    }
+    let default_port = if is_https { "443" } else { "80" };
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(end_bracket) = rest.find(']') {
+            let host_part = &trimmed[..=end_bracket + 1];
+            let after = &rest[end_bracket + 1..];
+            if let Some(port) = after.strip_prefix(':') {
+                if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+                    return (host_part, port);
+                }
+            }
+            return (host_part, default_port);
+        }
+    }
+    if let Some((h, p)) = trimmed.rsplit_once(':') {
+        if !h.is_empty() && !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
+            return (h, p);
+        }
+    }
+    (trimmed, default_port)
+}
+
+#[derive(Debug, Clone)]
+struct UploadedFileStaging {
+    field_name: String,
+    filename: String,
+    mime_type: String,
+    tmp_path: String,
+    size: usize,
+    error: c_int,
+}
+
+fn cleanup_temp_paths(paths: &mut Vec<PathBuf>) {
+    for path in paths.drain(..) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn cleanup_uploaded_files(files: &mut Vec<UploadedFileStaging>) {
+    for f in files.drain(..) {
+        if !f.tmp_path.is_empty() {
+            let _ = std::fs::remove_file(&f.tmp_path);
+        }
+    }
+}
+
+fn extract_multipart_boundary(content_type: &str) -> Option<String> {
+    let mut parts = content_type.split(';');
+    let media_type = parts.next()?.trim();
+    if !media_type.eq_ignore_ascii_case("multipart/form-data") {
+        return None;
+    }
+    for param in parts {
+        let trimmed = param.trim();
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("boundary") {
+                let mut val = v.trim();
+                if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
+                    val = &val[1..val.len() - 1];
+                }
+                if !val.is_empty() && val.len() <= 256 {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    let first = needle[0];
+    let mut i = 0;
+    let limit = haystack.len() - needle.len();
+    while i <= limit {
+        if haystack[i] == first && &haystack[i..i + needle.len()] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_disposition_param(header_val: &str, param_name: &str) -> Option<String> {
+    for part in header_val.split(';').skip(1) {
+        let trimmed = part.trim();
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if !k.trim().eq_ignore_ascii_case(param_name) {
+            continue;
+        }
+        let val = v.trim();
+        if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
+            let inner = &val[1..val.len() - 1];
+            let mut unescaped = String::with_capacity(inner.len());
+            let mut chars = inner.chars();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    if let Some(next_c) = chars.next() {
+                        unescaped.push(next_c);
+                    }
+                } else {
+                    unescaped.push(c);
+                }
+            }
+            return Some(unescaped);
+        }
+        return Some(val.to_string());
+    }
+    None
+}
+
+fn write_upload_temp_file(data: &[u8]) -> std::io::Result<PathBuf> {
+    let pid = std::process::id();
+    let dir = std::env::temp_dir();
+    for _ in 0..8 {
+        let seq = UPLOAD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("runtime-upload-{pid}-{seq}.tmp"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(mut file) => {
+                file.write_all(data)?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "Could not allocate unique upload temp file",
+    ))
+}
+
+fn parse_multipart_form_data(
+    body: &[u8],
+    boundary: &str,
+    post_params: &mut Vec<(String, String)>,
+    uploaded_files: &mut Vec<UploadedFileStaging>,
+) {
+    let mut delim = Vec::with_capacity(boundary.len() + 2);
+    delim.extend_from_slice(b"--");
+    delim.extend_from_slice(boundary.as_bytes());
+
+    let Some(first_pos) = find_bytes(body, &delim) else {
+        return;
+    };
+    let mut pos = first_pos + delim.len();
+    let mut part_count = 0usize;
+
+    while pos < body.len() && part_count < MAX_MULTIPART_PARTS {
+        // Closing boundary "--"
+        if body[pos..].starts_with(b"--") {
+            break;
+        }
+        if body[pos..].starts_with(b"\r\n") {
+            pos += 2;
+        } else if body[pos..].starts_with(b"\n") {
+            pos += 1;
+        } else {
+            break;
+        }
+
+        let Some(rel_next) = find_bytes(&body[pos..], &delim) else {
+            break;
+        };
+        let part_end = pos + rel_next;
+        let mut part = &body[pos..part_end];
+        pos = part_end + delim.len();
+        part_count += 1;
+
+        // Strip single CRLF or LF preceding the next boundary delimiter
+        if part.ends_with(b"\r\n") {
+            part = &part[..part.len() - 2];
+        } else if part.ends_with(b"\n") {
+            part = &part[..part.len() - 1];
+        }
+
+        let (hdr_bytes, data) = if let Some(sep) = find_bytes(part, b"\r\n\r\n") {
+            (&part[..sep], &part[sep + 4..])
+        } else if let Some(sep) = find_bytes(part, b"\n\n") {
+            (&part[..sep], &part[sep + 2..])
+        } else {
+            continue;
+        };
+
+        let hdr_str = String::from_utf8_lossy(hdr_bytes);
+        let mut field_name: Option<String> = None;
+        let mut filename: Option<String> = None;
+        let mut mime_type: Option<String> = None;
+
+        for line in hdr_str.lines() {
+            let line = line.trim_end_matches('\r');
+            let Some((hname, hval)) = line.split_once(':') else {
+                continue;
+            };
+            if hname.trim().eq_ignore_ascii_case("content-disposition") {
+                field_name = parse_disposition_param(hval, "name");
+                filename = parse_disposition_param(hval, "filename");
+            } else if hname.trim().eq_ignore_ascii_case("content-type") {
+                mime_type = Some(hval.trim().to_string());
+            }
+        }
+
+        let Some(name) = field_name else {
+            continue;
+        };
+
+        if let Some(orig_name) = filename {
+            if uploaded_files.len() >= MAX_UPLOADED_FILES {
+                continue;
+            }
+            if orig_name.is_empty() && data.is_empty() {
+                uploaded_files.push(UploadedFileStaging {
+                    field_name: name,
+                    filename: String::new(),
+                    mime_type: String::new(),
+                    tmp_path: String::new(),
+                    size: 0,
+                    error: UPLOAD_ERR_NO_FILE,
+                });
+                continue;
+            }
+            let ct = mime_type.unwrap_or_else(|| "application/octet-stream".to_string());
+            match write_upload_temp_file(data) {
+                Ok(path) => {
+                    uploaded_files.push(UploadedFileStaging {
+                        field_name: name,
+                        filename: orig_name,
+                        mime_type: ct,
+                        tmp_path: path.to_string_lossy().into_owned(),
+                        size: data.len(),
+                        error: UPLOAD_ERR_OK,
+                    });
+                }
+                Err(e) => {
+                    warn!(error = %e, field = %name, "Failed to write uploaded temp file");
+                    uploaded_files.push(UploadedFileStaging {
+                        field_name: name,
+                        filename: orig_name,
+                        mime_type: ct,
+                        tmp_path: String::new(),
+                        size: 0,
+                        error: UPLOAD_ERR_CANT_WRITE,
+                    });
+                }
+            }
+        } else {
+            let val = String::from_utf8_lossy(data).into_owned();
+            post_params.push((name, val));
+        }
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    if !input.as_bytes().iter().any(|&b| b == b'%' || b == b'+') {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(h), Some(l)) = (from_hex(bytes[i + 1]), from_hex(bytes[i + 2])) {
+                    out.push((h << 4) | l);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[inline]
+fn from_hex(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PhpResponse {
+    pub status: u16,
+    pub headers: Vec<(HeaderName, HeaderValue)>,
+    pub body: Bytes,
+}
+
+#[derive(Debug)]
+pub struct PhpStreamResponse {
+    pub status: u16,
+    pub headers: Vec<(HeaderName, HeaderValue)>,
+    pub chunks: mpsc::Receiver<Bytes>,
+}
+
+#[derive(Debug)]
+pub enum PhpExecutionOutput {
+    Full(PhpResponse),
+    Stream(PhpStreamResponse),
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkerPoolConfig {
+    pub script_path: PathBuf,
+    pub workers: usize,
+    pub queue_capacity: usize,
+    pub max_requests: u64,
+    pub max_memory_mb: usize,
+    pub gc_interval: u64,
+    pub request_timeout_secs: u64,
+    pub startup_timeout_secs: u64,
+    pub expose_errors: bool,
+    pub php_ini: Option<String>,
+}
+
+impl Default for WorkerPoolConfig {
+    fn default() -> Self {
+        let cpus = detect_container_cpus();
+        Self {
+            script_path: PathBuf::from("worker.php"),
+            workers: cpus,
+            queue_capacity: cpus * 64,
+            max_requests: 0,
+            max_memory_mb: 128,
+            gc_interval: 250,
+            request_timeout_secs: 30,
+            startup_timeout_secs: 30,
+            expose_errors: false,
+            php_ini: None,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct PoolStats {
+    pub php_requests: AtomicU64,
+    pub cancelled_requests: AtomicU64,
+    pub worker_recycles: AtomicU64,
+    pub gc_runs: AtomicU64,
+    pub async_io_ops: AtomicU64,
+    pub active_workers: AtomicUsize,
+    pub peak_php_memory_bytes: AtomicUsize,
+}
+
+#[derive(Debug, Clone)]
+pub struct PoolStatsSnapshot {
+    pub php_requests: u64,
+    pub cancelled_requests: u64,
+    pub worker_recycles: u64,
+    pub gc_runs: u64,
+    pub async_io_ops: u64,
+    pub active_workers: usize,
+    pub peak_php_memory_bytes: usize,
+}
+
+impl PoolStats {
+    pub fn snapshot(&self) -> PoolStatsSnapshot {
+        PoolStatsSnapshot {
+            php_requests: self.php_requests.load(Ordering::Relaxed),
+            cancelled_requests: self.cancelled_requests.load(Ordering::Relaxed),
+            worker_recycles: self.worker_recycles.load(Ordering::Relaxed),
+            gc_runs: self.gc_runs.load(Ordering::Relaxed),
+            async_io_ops: self.async_io_ops.load(Ordering::Relaxed),
+            active_workers: self.active_workers.load(Ordering::Relaxed),
+            peak_php_memory_bytes: self.peak_php_memory_bytes.load(Ordering::Relaxed),
+        }
+    }
+}
+
+struct Job {
+    request: PhpRequest,
+    respond_to: oneshot::Sender<PhpExecutionOutput>,
+    _permit: OwnedSemaphorePermit,
+}
+
+struct PendingResponder {
+    respond_to: Option<oneshot::Sender<PhpExecutionOutput>>,
+    _permit: OwnedSemaphorePermit,
+    temp_files: Vec<PathBuf>,
+}
+
+impl Drop for PendingResponder {
+    fn drop(&mut self) {
+        cleanup_temp_paths(&mut self.temp_files);
+    }
+}
+
+struct IoCompletion {
+    op_id: u64,
+    kind: c_int,
+    ok: bool,
+    http_status: u16,
+    http_headers: Vec<(String, String)>,
+    body: Bytes,
+    error: String,
+}
+
+struct WorkerState {
+    worker_id: usize,
+    rx: Receiver<Job>,
+    io_tx: Sender<IoCompletion>,
+    io_rx: Receiver<IoCompletion>,
+    tokio_handle: tokio::runtime::Handle,
+    http_client: reqwest::Client,
+
+    stats: Arc<PoolStats>,
+    ready_tx: Option<Sender<Result<(), String>>>,
+    max_requests: u64,
+    max_memory_bytes: usize,
+    gc_interval: u64,
+    requests_on_worker: u64,
+
+    /* Sync single-request mode state */
+    current_job: Option<Job>,
+    active_stream_tx: Option<mpsc::Sender<Bytes>>,
+    active_stream_permit: Option<OwnedSemaphorePermit>,
+    response_sent: bool,
+
+    /* Async Fiber mode state (multiple concurrent requests per ZTS thread) */
+    next_req_id: u64,
+    next_op_id: u64,
+    pending_io_ops: usize,
+    in_flight_jobs: HashMap<u64, PendingResponder>,
+    last_polled_req: Option<PhpRequest>,
+    last_io_completion: Option<IoCompletion>,
+    http_channel_closed: bool,
+
+    /* Reusable lazy Laravel hydration staging buffers */
+    owned_header_keys: Vec<String>,
+    query_params: Vec<(String, String)>,
+    cookies: Vec<(String, String)>,
+    post_params: Vec<(String, String)>,
+    uploaded_files: Vec<UploadedFileStaging>,
+
+    /* C FFI pointer staging vectors */
+    c_headers: Vec<RuntimeHeader>,
+    c_server_vars: Vec<RuntimeHeader>,
+    c_query_params: Vec<RuntimeHeader>,
+    c_cookies: Vec<RuntimeHeader>,
+    c_post_params: Vec<RuntimeHeader>,
+    c_uploaded_files: Vec<RuntimeUploadedFile>,
+    c_io_headers: Vec<RuntimeHeader>,
+}
+
+impl Drop for WorkerState {
+    fn drop(&mut self) {
+        cleanup_uploaded_files(&mut self.uploaded_files);
+    }
+}
+
+pub struct WorkerPool {
+    tx: ArcSwapOption<Sender<Job>>,
+    limiter: Arc<Semaphore>,
+    handles: Mutex<Vec<JoinHandle<()>>>,
+    stats: Arc<PoolStats>,
+    shutdown_called: AtomicBool,
+}
+
+impl WorkerPool {
+    pub fn start(config: WorkerPoolConfig) -> Result<Self> {
+        let script_str = config
+            .script_path
+            .to_str()
+            .ok_or_else(|| anyhow!("Script path is not valid UTF-8"))?;
+        let script_cstr = CString::new(script_str).context("Invalid script path")?;
+
+        if !config.script_path.exists() {
+            return Err(anyhow!(
+                "Worker script does not exist: {}",
+                config.script_path.display()
+            ));
+        }
+
+        let tokio_handle = tokio::runtime::Handle::current();
+        let http_client = reqwest::Client::builder()
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(256)
+            .tcp_nodelay(true)
+            .timeout(Duration::from_secs(config.request_timeout_secs.max(1)))
+            .build()
+            .context("Failed to build shared async reqwest HTTP client")?;
+
+        let workers = config.workers.max(1);
+        let default_ini = concat!(
+            "html_errors=0\n",
+            "implicit_flush=0\n",
+            "max_execution_time=0\n",
+            "display_errors=0\n",
+            "log_errors=1\n"
+        );
+        let ini_str = config.php_ini.as_deref().unwrap_or(default_ini);
+        let ini_cstr = CString::new(ini_str).context("Invalid PHP INI string")?;
+
+        let init_rc = unsafe { runtime_php_init(workers as c_int, ini_cstr.as_ptr()) };
+        if init_rc != 0 {
+            return Err(anyhow!("Failed to initialize embedded libphp engine"));
+        }
+
+        let max_in_flight = config.queue_capacity.max(workers * 2);
+        let (tx, rx) = bounded::<Job>(max_in_flight);
+        let (ready_tx, ready_rx) = bounded::<Result<(), String>>(workers);
+        let limiter = Arc::new(Semaphore::new(max_in_flight));
+        let stats = Arc::new(PoolStats::default());
+        let mut handles = Vec::with_capacity(workers);
+
+        let max_memory_bytes = config.max_memory_mb.saturating_mul(1024 * 1024);
+        let worker_options = RuntimeWorkerOptions {
+            request_timeout_secs: config.request_timeout_secs,
+            expose_errors: if config.expose_errors { 1 } else { 0 },
+        };
+
+        for worker_id in 0..workers {
+            let rx_clone = rx.clone();
+            let ready_tx_clone = ready_tx.clone();
+            let stats_clone = Arc::clone(&stats);
+            let script_clone = script_cstr.clone();
+            let max_requests = config.max_requests;
+            let gc_interval = config.gc_interval;
+            let handle_clone = tokio_handle.clone();
+            let client_clone = http_client.clone();
+
+            let handle = thread::Builder::new()
+                .name(format!("php-worker-{worker_id}"))
+                .spawn(move || {
+                    stats_clone.active_workers.fetch_add(1, Ordering::Relaxed);
+                    let (io_tx, io_rx) = bounded::<IoCompletion>(MAX_PENDING_IO_OPS);
+                    let mut state = Box::new(WorkerState {
+                        worker_id,
+                        rx: rx_clone,
+                        io_tx,
+                        io_rx,
+                        tokio_handle: handle_clone,
+                        http_client: client_clone,
+                        stats: Arc::clone(&stats_clone),
+                        ready_tx: Some(ready_tx_clone),
+                        max_requests,
+                        max_memory_bytes,
+                        gc_interval,
+                        requests_on_worker: 0,
+                        current_job: None,
+                        active_stream_tx: None,
+                        active_stream_permit: None,
+                        response_sent: false,
+                        next_req_id: 1,
+                        next_op_id: 1,
+                        pending_io_ops: 0,
+                        in_flight_jobs: HashMap::with_capacity(128),
+                        last_polled_req: None,
+                        last_io_completion: None,
+                        http_channel_closed: false,
+                        owned_header_keys: Vec::with_capacity(8),
+                        query_params: Vec::with_capacity(8),
+                        cookies: Vec::with_capacity(8),
+                        post_params: Vec::with_capacity(8),
+                        uploaded_files: Vec::new(),
+                        c_headers: Vec::with_capacity(16),
+                        c_server_vars: Vec::with_capacity(24),
+                        c_query_params: Vec::with_capacity(8),
+                        c_cookies: Vec::with_capacity(8),
+                        c_post_params: Vec::with_capacity(8),
+                        c_uploaded_files: Vec::new(),
+                        c_io_headers: Vec::with_capacity(16),
+                    });
+
+                    let callbacks = RuntimeRustCallbacks {
+                        next_request: Some(cb_next_request),
+                        send_response: Some(cb_send_response),
+                        start_stream: Some(cb_start_stream),
+                        send_chunk: Some(cb_send_chunk),
+                        finish_stream: Some(cb_finish_stream),
+                        after_request: Some(cb_after_request),
+                        log_message: Some(cb_log_message),
+                        poll_event: Some(cb_poll_event),
+                        finish_request: Some(cb_finish_request),
+                        submit_sleep: Some(cb_submit_sleep),
+                        submit_http: Some(cb_submit_http),
+                    };
+
+                    let state_ptr = (&mut *state as *mut WorkerState) as *mut c_void;
+                    let rc = unsafe {
+                        runtime_php_run_worker(
+                            script_clone.as_ptr(),
+                            state_ptr,
+                            &callbacks,
+                            &worker_options,
+                        )
+                    };
+                    if let Some(rtx) = state.ready_tx.take() {
+                        let _ = rtx.send(Err(format!(
+                            "PHP worker {worker_id} exited before becoming ready (rc={rc})"
+                        )));
+                    }
+                    if rc != 0 {
+                        error!(worker_id, rc, "PHP worker exited with error");
+                    }
+                    stats_clone.active_workers.fetch_sub(1, Ordering::Release);
+                })
+                .context("Failed to spawn PHP worker thread")?;
+
+            handles.push(handle);
+        }
+
+        drop(ready_tx);
+
+        let pool = Self {
+            tx: ArcSwapOption::from(Some(Arc::new(tx))),
+            limiter,
+            handles: Mutex::new(handles),
+            stats,
+            shutdown_called: AtomicBool::new(false),
+        };
+
+        // Fail-fast startup readiness barrier: wait for every worker to finish booting
+        let startup_timeout = Duration::from_secs(config.startup_timeout_secs.max(1));
+        let deadline = Instant::now() + startup_timeout;
+        let mut ready_count = 0usize;
+
+        while ready_count < workers {
+            match ready_rx.recv_deadline(deadline) {
+                Ok(Ok(())) => {
+                    ready_count += 1;
+                }
+                Ok(Err(err_msg)) => {
+                    pool.shutdown();
+                    return Err(anyhow!(
+                        "PHP worker pool failed to start: {err_msg}"
+                    ));
+                }
+                Err(_) => {
+                    pool.shutdown();
+                    return Err(anyhow!(
+                        "Timed out after {}s waiting for PHP workers to boot ({ready_count}/{workers} ready)",
+                        startup_timeout.as_secs()
+                    ));
+                }
+            }
+        }
+
+        info!(
+            php_version = php_version(),
+            workers,
+            max_in_flight,
+            gc_interval = config.gc_interval,
+            request_timeout_secs = config.request_timeout_secs,
+            expose_errors = config.expose_errors,
+            script = %config.script_path.display(),
+            max_requests = config.max_requests,
+            max_memory_mb = config.max_memory_mb,
+            "Started embedded libphp ZTS worker pool (all workers ready)"
+        );
+
+        Ok(pool)
+    }
+
+    pub fn stats(&self) -> PoolStatsSnapshot {
+        self.stats.snapshot()
+    }
+
+    pub fn active_workers(&self) -> usize {
+        self.stats.active_workers.load(Ordering::Relaxed)
+    }
+
+    pub async fn execute(&self, request: PhpRequest) -> Result<PhpExecutionOutput> {
+        let tx = self
+            .tx
+            .load_full()
+            .ok_or_else(|| anyhow!("PHP worker pool is shutting down"))?;
+
+        let permit = Arc::clone(&self.limiter)
+            .acquire_owned()
+            .await
+            .map_err(|_| anyhow!("PHP worker pool closed"))?;
+
+        let (resp_tx, resp_rx) = oneshot::channel();
+        let job = Job {
+            request,
+            respond_to: resp_tx,
+            _permit: permit,
+        };
+
+        tx.try_send(job)
+            .map_err(|_| anyhow!("PHP worker pool queue closed or saturated"))?;
+
+        resp_rx
+            .await
+            .map_err(|_| anyhow!("PHP worker dropped response channel"))
+    }
+
+    pub fn shutdown(&self) {
+        self.shutdown_with_timeout(Duration::from_secs(5));
+    }
+
+    pub fn shutdown_with_timeout(&self, timeout: Duration) {
+        if self.shutdown_called.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        info!("Shutting down PHP worker pool");
+        self.limiter.close();
+        self.tx.store(None);
+
+        let deadline = Instant::now() + timeout;
+        while self.stats.active_workers.load(Ordering::Acquire) > 0 {
+            if Instant::now() >= deadline {
+                let stuck = self.stats.active_workers.load(Ordering::Acquire);
+                error!(
+                    stuck_workers = stuck,
+                    timeout_secs = timeout.as_secs(),
+                    "Timed out waiting for PHP worker thread(s) to exit; skipping libphp teardown"
+                );
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let handles: Vec<JoinHandle<()>> = self.handles.lock().drain(..).collect();
+        for handle in handles {
+            let _ = handle.join();
+        }
+        unsafe {
+            runtime_php_shutdown();
+        }
+        info!("Embedded libphp engine shut down cleanly");
+    }
+}
+
+impl Drop for WorkerPool {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn fill_c_headers<K: AsRef<str>, V: AsRef<str>>(src: &[(K, V)], dst: &mut Vec<RuntimeHeader>) {
+    dst.clear();
+    dst.reserve(src.len());
+    for (k, v) in src {
+        let ks = k.as_ref();
+        let vs = v.as_ref();
+        dst.push(RuntimeHeader {
+            name: ks.as_ptr() as *const c_char,
+            name_len: ks.len(),
+            value: vs.as_ptr() as *const c_char,
+            value_len: vs.len(),
+        });
+    }
+}
+
+fn fill_c_uploaded_files(src: &[UploadedFileStaging], dst: &mut Vec<RuntimeUploadedFile>) {
+    dst.clear();
+    dst.reserve(src.len());
+    for f in src {
+        dst.push(RuntimeUploadedFile {
+            field_name: f.field_name.as_ptr() as *const c_char,
+            field_name_len: f.field_name.len(),
+            filename: f.filename.as_ptr() as *const c_char,
+            filename_len: f.filename.len(),
+            mime_type: f.mime_type.as_ptr() as *const c_char,
+            mime_type_len: f.mime_type.len(),
+            tmp_path: f.tmp_path.as_ptr() as *const c_char,
+            tmp_path_len: f.tmp_path.len(),
+            size: f.size,
+            error: f.error,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn populate_c_request(
+    req: &PhpRequest,
+    needs_laravel_hydration: bool,
+    owned_header_keys: &mut Vec<String>,
+    query_params: &mut Vec<(String, String)>,
+    cookies: &mut Vec<(String, String)>,
+    post_params: &mut Vec<(String, String)>,
+    uploaded_files: &mut Vec<UploadedFileStaging>,
+    c_headers: &mut Vec<RuntimeHeader>,
+    c_server_vars: &mut Vec<RuntimeHeader>,
+    c_query_params: &mut Vec<RuntimeHeader>,
+    c_cookies: &mut Vec<RuntimeHeader>,
+    c_post_params: &mut Vec<RuntimeHeader>,
+    c_uploaded_files: &mut Vec<RuntimeUploadedFile>,
+    out: &mut RuntimeCRequest,
+) {
+    fill_c_headers(&req.headers, c_headers);
+
+    out.method = req.method.as_ptr() as *const c_char;
+    out.method_len = req.method.len();
+    out.uri = req.uri.as_ptr() as *const c_char;
+    out.uri_len = req.uri.len();
+    out.path = req.path.as_ptr() as *const c_char;
+    out.path_len = req.path.len();
+    out.query = req.query.as_ptr() as *const c_char;
+    out.query_len = req.query.len();
+    out.body = req.body.as_ptr() as *const c_char;
+    out.body_len = req.body.len();
+    out.remote_addr = req.remote_addr.as_ptr() as *const c_char;
+    out.remote_addr_len = req.remote_addr.len();
+    out.headers = c_headers.as_ptr();
+    out.headers_len = c_headers.len();
+
+    if !needs_laravel_hydration {
+        out.server_vars = std::ptr::null();
+        out.server_vars_len = 0;
+        out.query_params = std::ptr::null();
+        out.query_params_len = 0;
+        out.cookies = std::ptr::null();
+        out.cookies_len = 0;
+        out.post_params = std::ptr::null();
+        out.post_params_len = 0;
+        out.uploaded_files = std::ptr::null();
+        out.uploaded_files_len = 0;
+        out.is_form_urlencoded = 0;
+        return;
+    }
+
+    owned_header_keys.clear();
+    query_params.clear();
+    cookies.clear();
+    post_params.clear();
+    uploaded_files.clear();
+    c_server_vars.clear();
+
+    // Pass 1: allocate uppercase HTTP_* keys ONLY for non-standard headers so owned_header_keys
+    // never reallocates while we store pointers into c_server_vars in Pass 2.
+    let mut host_header: Option<&str> = None;
+    let mut forwarded_https = false;
+    for (name, value) in &req.headers {
+        if name.eq_ignore_ascii_case("host") {
+            host_header = Some(value.as_str());
+        } else if name.eq_ignore_ascii_case("x-forwarded-proto")
+            && value.trim().eq_ignore_ascii_case("https")
+        {
+            forwarded_https = true;
+        }
+        if !name.eq_ignore_ascii_case("content-type")
+            && !name.eq_ignore_ascii_case("content-length")
+            && static_cgi_header_key(name).is_none()
+        {
+            let mut key = String::with_capacity(5 + name.len());
+            key.push_str("HTTP_");
+            for b in name.bytes() {
+                if b == b'-' {
+                    key.push('_');
+                } else {
+                    key.push(b.to_ascii_uppercase() as char);
+                }
+            }
+            owned_header_keys.push(key);
+        }
+    }
+
+    let (server_name, server_port) = host_header
+        .map(|h| parse_host_and_port(h, forwarded_https))
+        .unwrap_or(("localhost", "8080"));
+
+    c_server_vars.reserve(req.headers.len() + 12);
+    push_c_header(c_server_vars, "REQUEST_METHOD", &req.method);
+    push_c_header(c_server_vars, "REQUEST_URI", &req.uri);
+    push_c_header(c_server_vars, "PATH_INFO", &req.path);
+    push_c_header(c_server_vars, "QUERY_STRING", &req.query);
+    push_c_header(c_server_vars, "REMOTE_ADDR", &req.remote_addr);
+    push_c_header(c_server_vars, "SERVER_PROTOCOL", "HTTP/1.1");
+    push_c_header(c_server_vars, "SERVER_NAME", server_name);
+    push_c_header(c_server_vars, "SERVER_PORT", server_port);
+    push_c_header(c_server_vars, "SCRIPT_NAME", "/index.php");
+    push_c_header(c_server_vars, "PHP_SELF", "/index.php");
+
+    let mut has_host = false;
+    let mut is_form_urlencoded = false;
+    let mut multipart_boundary: Option<String> = None;
+    let mut custom_idx = 0usize;
+
+    for (name, value) in &req.headers {
+        if name.eq_ignore_ascii_case("host") {
+            has_host = true;
+            push_c_header(c_server_vars, "HTTP_HOST", value);
+        } else if name.eq_ignore_ascii_case("content-type") {
+            if value.len() >= 33
+                && value.as_bytes()[..33]
+                    .eq_ignore_ascii_case(b"application/x-www-form-urlencoded")
+            {
+                is_form_urlencoded = true;
+            } else if value.len() >= 19
+                && value.as_bytes()[..19].eq_ignore_ascii_case(b"multipart/form-data")
+            {
+                multipart_boundary = extract_multipart_boundary(value);
+            }
+            push_c_header(c_server_vars, "CONTENT_TYPE", value);
+            push_c_header(c_server_vars, "HTTP_CONTENT_TYPE", value);
+        } else if name.eq_ignore_ascii_case("content-length") {
+            push_c_header(c_server_vars, "CONTENT_LENGTH", value);
+            push_c_header(c_server_vars, "HTTP_CONTENT_LENGTH", value);
+        } else {
+            if name.eq_ignore_ascii_case("cookie") {
+                parse_cookies(value, cookies);
+            }
+            if let Some(static_key) = static_cgi_header_key(name) {
+                push_c_header(c_server_vars, static_key, value);
+            } else {
+                let owned_key = &owned_header_keys[custom_idx];
+                custom_idx += 1;
+                push_c_header(c_server_vars, owned_key, value);
+            }
+        }
+    }
+
+    if !has_host {
+        push_c_header(c_server_vars, "HTTP_HOST", "localhost");
+    }
+
+    if !req.query.is_empty() {
+        parse_urlencoded(&req.query, query_params);
+    }
+
+    if let Some(boundary) = multipart_boundary {
+        if !req.body.is_empty() {
+            parse_multipart_form_data(&req.body, &boundary, post_params, uploaded_files);
+        }
+    } else if is_form_urlencoded && !req.body.is_empty() {
+        if let Ok(body_str) = std::str::from_utf8(&req.body) {
+            parse_urlencoded(body_str, post_params);
+        }
+    }
+
+    fill_c_headers(query_params, c_query_params);
+    fill_c_headers(cookies, c_cookies);
+    fill_c_headers(post_params, c_post_params);
+    fill_c_uploaded_files(uploaded_files, c_uploaded_files);
+
+    out.server_vars = c_server_vars.as_ptr();
+    out.server_vars_len = c_server_vars.len();
+    out.query_params = c_query_params.as_ptr();
+    out.query_params_len = c_query_params.len();
+    out.cookies = c_cookies.as_ptr();
+    out.cookies_len = c_cookies.len();
+    out.post_params = c_post_params.as_ptr();
+    out.post_params_len = c_post_params.len();
+    out.uploaded_files = c_uploaded_files.as_ptr();
+    out.uploaded_files_len = c_uploaded_files.len();
+    out.is_form_urlencoded = if is_form_urlencoded { 1 } else { 0 };
+}
+
+unsafe fn parse_c_headers(
+    headers: *const RuntimeHeader,
+    headers_len: usize,
+) -> Vec<(HeaderName, HeaderValue)> {
+    let mut out = Vec::with_capacity(headers_len);
+    if headers.is_null() || headers_len == 0 {
+        return out;
+    }
+    let hdr_slice = slice::from_raw_parts(headers, headers_len);
+    for h in hdr_slice {
+        if h.name.is_null() || h.value.is_null() {
+            continue;
+        }
+        let name_bytes = slice::from_raw_parts(h.name as *const u8, h.name_len);
+        let val_bytes = slice::from_raw_parts(h.value as *const u8, h.value_len);
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(name_bytes),
+            HeaderValue::from_bytes(val_bytes),
+        ) {
+            out.push((hn, hv));
+        }
+    }
+    out
+}
+
+/* ---------------- Sync Single-Request Mode Callbacks ---------------- */
+
+#[inline]
+fn signal_worker_ready(state: &mut WorkerState) {
+    if let Some(rtx) = state.ready_tx.take() {
+        let _ = rtx.send(Ok(()));
+    }
+}
+
+unsafe extern "C" fn cb_next_request(
+    rust_ctx: *mut c_void,
+    needs_laravel_hydration: c_int,
+    out_req: *mut RuntimeCRequest,
+) -> c_int {
+    let state = &mut *(rust_ctx as *mut WorkerState);
+    signal_worker_ready(state);
+
+    loop {
+        match state.rx.recv() {
+            Ok(job) => {
+                // Skip requests whose client already disconnected or timed out in the queue
+                if job.respond_to.is_closed() {
+                    state
+                        .stats
+                        .cancelled_requests
+                        .fetch_add(1, Ordering::Relaxed);
+                    drop(job);
+                    continue;
+                }
+                cleanup_uploaded_files(&mut state.uploaded_files);
+                state.current_job = Some(job);
+                state.active_stream_tx = None;
+                state.active_stream_permit = None;
+                state.response_sent = false;
+                let req = &state.current_job.as_ref().unwrap().request;
+
+                populate_c_request(
+                    req,
+                    needs_laravel_hydration != 0,
+                    &mut state.owned_header_keys,
+                    &mut state.query_params,
+                    &mut state.cookies,
+                    &mut state.post_params,
+                    &mut state.uploaded_files,
+                    &mut state.c_headers,
+                    &mut state.c_server_vars,
+                    &mut state.c_query_params,
+                    &mut state.c_cookies,
+                    &mut state.c_post_params,
+                    &mut state.c_uploaded_files,
+                    &mut *out_req,
+                );
+                return 1;
+            }
+            Err(_) => return 0,
+        }
+    }
+}
+
+unsafe extern "C" fn cb_send_response(
+    rust_ctx: *mut c_void,
+    status: u16,
+    headers: *const RuntimeHeader,
+    headers_len: usize,
+    body: *const u8,
+    body_len: usize,
+) {
+    let state = &mut *(rust_ctx as *mut WorkerState);
+    if state.response_sent {
+        return;
+    }
+    state.response_sent = true;
+
+    let resp_headers = parse_c_headers(headers, headers_len);
+    let body_bytes = if !body.is_null() && body_len > 0 {
+        Bytes::copy_from_slice(slice::from_raw_parts(body, body_len))
+    } else {
+        Bytes::new()
+    };
+
+    if let Some(job) = state.current_job.take() {
+        let _ = job.respond_to.send(PhpExecutionOutput::Full(PhpResponse {
+            status,
+            headers: resp_headers,
+            body: body_bytes,
+        }));
+    }
+}
+
+unsafe extern "C" fn cb_start_stream(
+    rust_ctx: *mut c_void,
+    status: u16,
+    headers: *const RuntimeHeader,
+    headers_len: usize,
+) -> c_int {
+    let state = &mut *(rust_ctx as *mut WorkerState);
+    if state.response_sent {
+        return 0;
+    }
+    let Some(job) = state.current_job.take() else {
+        return 0;
+    };
+
+    let Job {
+        respond_to,
+        _permit,
+        ..
+    } = job;
+
+    let resp_headers = parse_c_headers(headers, headers_len);
+    let (chunk_tx, chunk_rx) = mpsc::channel::<Bytes>(16);
+
+    state.response_sent = true;
+    state.active_stream_tx = Some(chunk_tx);
+    state.active_stream_permit = Some(_permit);
+
+    let send_ok = respond_to
+        .send(PhpExecutionOutput::Stream(PhpStreamResponse {
+            status,
+            headers: resp_headers,
+            chunks: chunk_rx,
+        }))
+        .is_ok();
+
+    if send_ok {
+        1
+    } else {
+        state.active_stream_tx = None;
+        state.active_stream_permit = None;
+        0
+    }
+}
+
+fn send_stream_chunk_blocking(
+    tokio_handle: &tokio::runtime::Handle,
+    tx: &tokio::sync::mpsc::Sender<Bytes>,
+    data: Bytes,
+    timeout: Duration,
+) -> bool {
+    match tx.try_send(data) {
+        Ok(()) => true,
+        Err(tokio::sync::mpsc::error::TrySendError::Full(data)) => {
+            matches!(
+                tokio_handle.block_on(async { tokio::time::timeout(timeout, tx.send(data)).await }),
+                Ok(Ok(()))
+            )
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
+
+unsafe extern "C" fn cb_send_chunk(
+    rust_ctx: *mut c_void,
+    chunk: *const u8,
+    chunk_len: usize,
+) -> c_int {
+    let state = &mut *(rust_ctx as *mut WorkerState);
+    let Some(tx) = state.active_stream_tx.as_ref() else {
+        return 0;
+    };
+    if chunk.is_null() || chunk_len == 0 {
+        return 1;
+    }
+    let data = Bytes::copy_from_slice(slice::from_raw_parts(chunk, chunk_len));
+    if send_stream_chunk_blocking(&state.tokio_handle, tx, data, STREAM_CHUNK_SEND_TIMEOUT) {
+        1
+    } else {
+        state.active_stream_tx = None;
+        state.active_stream_permit = None;
+        0
+    }
+}
+
+unsafe extern "C" fn cb_finish_stream(rust_ctx: *mut c_void) {
+    let state = &mut *(rust_ctx as *mut WorkerState);
+    state.active_stream_tx.take();
+    state.active_stream_permit.take();
+}
+
+unsafe extern "C" fn cb_after_request(rust_ctx: *mut c_void, memory_bytes: usize) -> c_int {
+    let state = &mut *(rust_ctx as *mut WorkerState);
+    state.active_stream_tx.take();
+    state.active_stream_permit.take();
+    cleanup_uploaded_files(&mut state.uploaded_files);
+
+    if let Some(job) = state.current_job.take() {
+        if !state.response_sent {
+            let _ = job.respond_to.send(PhpExecutionOutput::Full(PhpResponse {
+                status: 500,
+                headers: vec![(
+                    http::header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/plain"),
+                )],
+                body: Bytes::from_static(b"Empty response from PHP worker"),
+            }));
+        }
+    }
+
+    record_request_and_decide_housekeeping(state, memory_bytes)
+}
+
+fn record_request_and_decide_housekeeping(state: &mut WorkerState, memory_bytes: usize) -> c_int {
+    state.requests_on_worker += 1;
+    state.stats.php_requests.fetch_add(1, Ordering::Relaxed);
+    state
+        .stats
+        .peak_php_memory_bytes
+        .fetch_max(memory_bytes, Ordering::Relaxed);
+
+    let hit_req_limit =
+        state.max_requests > 0 && state.requests_on_worker >= state.max_requests;
+    let hit_mem_limit =
+        state.max_memory_bytes > 0 && memory_bytes >= state.max_memory_bytes;
+
+    if hit_req_limit || hit_mem_limit {
+        warn!(
+            worker_id = state.worker_id,
+            requests = state.requests_on_worker,
+            memory_mb = memory_bytes / (1024 * 1024),
+            "Recycling PHP worker"
+        );
+        state.requests_on_worker = 0;
+        state.stats.worker_recycles.fetch_add(1, Ordering::Relaxed);
+        return RUNTIME_AFTER_RECYCLE;
+    }
+
+    if state.gc_interval > 0 && state.requests_on_worker % state.gc_interval == 0 {
+        state.stats.gc_runs.fetch_add(1, Ordering::Relaxed);
+        return RUNTIME_AFTER_GC;
+    }
+
+    RUNTIME_AFTER_CONTINUE
+}
+
+/* ---------------- Async Fiber Event Loop & Tokio I/O Callbacks ---------------- */
+
+fn emit_io_completion(state: &mut WorkerState, comp: IoCompletion, out_event: &mut RuntimeEvent) -> c_int {
+    state.pending_io_ops = state.pending_io_ops.saturating_sub(1);
+    state.last_io_completion = Some(comp);
+    let c = state.last_io_completion.as_ref().unwrap();
+    fill_c_headers(&c.http_headers, &mut state.c_io_headers);
+
+    out_event.event_type = RUNTIME_EVENT_IO_DONE;
+    out_event.id = c.op_id;
+    out_event.io_kind = c.kind;
+    out_event.io_ok = if c.ok { 1 } else { 0 };
+    out_event.http_status = c.http_status;
+    out_event.http_headers = state.c_io_headers.as_ptr();
+    out_event.http_headers_len = state.c_io_headers.len();
+    out_event.io_body = c.body.as_ptr();
+    out_event.io_body_len = c.body.len();
+    out_event.io_error = c.error.as_ptr() as *const c_char;
+    out_event.io_error_len = c.error.len();
+    RUNTIME_EVENT_IO_DONE
+}
+
+fn emit_new_request(
+    state: &mut WorkerState,
+    job: Job,
+    needs_laravel_hydration: bool,
+    out_event: &mut RuntimeEvent,
+    out_req: &mut RuntimeCRequest,
+) -> c_int {
+    let req_id = state.next_req_id;
+    state.next_req_id = state.next_req_id.wrapping_add(1).max(1);
+
+    let Job {
+        request,
+        respond_to,
+        _permit,
+    } = job;
+    state.last_polled_req = Some(request);
+    let req_ref = state.last_polled_req.as_ref().unwrap();
+
+    populate_c_request(
+        req_ref,
+        needs_laravel_hydration,
+        &mut state.owned_header_keys,
+        &mut state.query_params,
+        &mut state.cookies,
+        &mut state.post_params,
+        &mut state.uploaded_files,
+        &mut state.c_headers,
+        &mut state.c_server_vars,
+        &mut state.c_query_params,
+        &mut state.c_cookies,
+        &mut state.c_post_params,
+        &mut state.c_uploaded_files,
+        out_req,
+    );
+
+    // Transfer temp-file cleanup ownership to PendingResponder for concurrent Fiber lifetime
+    let temp_files: Vec<PathBuf> = state
+        .uploaded_files
+        .iter()
+        .filter(|f| !f.tmp_path.is_empty())
+        .map(|f| PathBuf::from(&f.tmp_path))
+        .collect();
+
+    state.in_flight_jobs.insert(
+        req_id,
+        PendingResponder {
+            respond_to: Some(respond_to),
+            _permit,
+            temp_files,
+        },
+    );
+
+    out_event.event_type = RUNTIME_EVENT_REQUEST;
+    out_event.id = req_id;
+    RUNTIME_EVENT_REQUEST
+}
+
+unsafe extern "C" fn cb_poll_event(
+    rust_ctx: *mut c_void,
+    active_fibers: u32,
+    max_fibers: u32,
+    needs_laravel_hydration: c_int,
+    out_event: *mut RuntimeEvent,
+    out_req: *mut RuntimeCRequest,
+) -> c_int {
+    let state = &mut *(rust_ctx as *mut WorkerState);
+    signal_worker_ready(state);
+    let out_ev = &mut *out_event;
+    let out_r = &mut *out_req;
+    let hydrate = needs_laravel_hydration != 0;
+
+    // 1. Always prioritize ready I/O completions so in-flight Fibers finish with minimal latency
+    if let Ok(comp) = state.io_rx.try_recv() {
+        return emit_io_completion(state, comp, out_ev);
+    }
+
+    // 2. If Fiber slots are full or HTTP intake is closed, wait only on pending I/O completions
+    if active_fibers >= max_fibers || state.http_channel_closed {
+        if state.http_channel_closed && (active_fibers == 0 || state.pending_io_ops == 0) {
+            out_ev.event_type = RUNTIME_EVENT_SHUTDOWN;
+            return RUNTIME_EVENT_SHUTDOWN;
+        }
+        if state.pending_io_ops == 0 {
+            out_ev.event_type = RUNTIME_EVENT_SHUTDOWN;
+            return RUNTIME_EVENT_SHUTDOWN;
+        }
+        return match state.io_rx.recv() {
+            Ok(comp) => emit_io_completion(state, comp, out_ev),
+            Err(_) => {
+                out_ev.event_type = RUNTIME_EVENT_SHUTDOWN;
+                RUNTIME_EVENT_SHUTDOWN
+            }
+        };
+    }
+
+    // 3. Multiplex I/O completions and new HTTP requests on the same OS thread
+    loop {
+        select! {
+            recv(state.io_rx) -> io_res => {
+                return match io_res {
+                    Ok(comp) => emit_io_completion(state, comp, out_ev),
+                    Err(_) => {
+                        out_ev.event_type = RUNTIME_EVENT_SHUTDOWN;
+                        RUNTIME_EVENT_SHUTDOWN
+                    }
+                };
+            }
+            recv(state.rx) -> req_res => {
+                match req_res {
+                    Ok(job) => {
+                        if job.respond_to.is_closed() {
+                            state
+                                .stats
+                                .cancelled_requests
+                                .fetch_add(1, Ordering::Relaxed);
+                            drop(job);
+                            continue;
+                        }
+                        return emit_new_request(state, job, hydrate, out_ev, out_r);
+                    }
+                    Err(_) => {
+                        state.http_channel_closed = true;
+                        if active_fibers == 0 || state.pending_io_ops == 0 {
+                            out_ev.event_type = RUNTIME_EVENT_SHUTDOWN;
+                            return RUNTIME_EVENT_SHUTDOWN;
+                        }
+                        // Drain remaining active fibers' pending I/O completions cleanly before exit
+                        return match state.io_rx.recv() {
+                            Ok(comp) => emit_io_completion(state, comp, out_ev),
+                            Err(_) => {
+                                out_ev.event_type = RUNTIME_EVENT_SHUTDOWN;
+                                RUNTIME_EVENT_SHUTDOWN
+                            }
+                        };
+                    }
+                }
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn cb_finish_request(
+    rust_ctx: *mut c_void,
+    req_id: u64,
+    status: u16,
+    headers: *const RuntimeHeader,
+    headers_len: usize,
+    body: *const u8,
+    body_len: usize,
+    memory_bytes: usize,
+) -> c_int {
+    let state = &mut *(rust_ctx as *mut WorkerState);
+
+    let resp_headers = parse_c_headers(headers, headers_len);
+    let body_bytes = if !body.is_null() && body_len > 0 {
+        Bytes::copy_from_slice(slice::from_raw_parts(body, body_len))
+    } else {
+        Bytes::new()
+    };
+
+    if let Some(mut pending) = state.in_flight_jobs.remove(&req_id) {
+        if let Some(tx) = pending.respond_to.take() {
+            let _ = tx.send(PhpExecutionOutput::Full(PhpResponse {
+                status,
+                headers: resp_headers,
+                body: body_bytes,
+            }));
+        }
+    }
+
+    record_request_and_decide_housekeeping(state, memory_bytes)
+}
+
+unsafe extern "C" fn cb_submit_sleep(rust_ctx: *mut c_void, delay_ms: u64) -> u64 {
+    let state = &mut *(rust_ctx as *mut WorkerState);
+    if state.pending_io_ops >= MAX_PENDING_IO_OPS {
+        warn!(
+            worker_id = state.worker_id,
+            max_pending_io_ops = MAX_PENDING_IO_OPS,
+            "Rejecting async sleep: per-worker pending I/O limit reached"
+        );
+        return 0;
+    }
+
+    let op_id = state.next_op_id;
+    state.next_op_id = state.next_op_id.wrapping_add(1).max(1);
+    state.pending_io_ops += 1;
+    state.stats.async_io_ops.fetch_add(1, Ordering::Relaxed);
+
+    let io_tx = state.io_tx.clone();
+    state.tokio_handle.spawn(async move {
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        let _ = io_tx.send(IoCompletion {
+            op_id,
+            kind: RUNTIME_IO_KIND_SLEEP,
+            ok: true,
+            http_status: 0,
+            http_headers: Vec::new(),
+            body: Bytes::new(),
+            error: String::new(),
+        });
+    });
+
+    op_id
+}
+
+unsafe extern "C" fn cb_submit_http(
+    rust_ctx: *mut c_void,
+    method: *const c_char,
+    method_len: usize,
+    url: *const c_char,
+    url_len: usize,
+    headers: *const RuntimeHeader,
+    headers_len: usize,
+    body: *const u8,
+    body_len: usize,
+) -> u64 {
+    let state = &mut *(rust_ctx as *mut WorkerState);
+    if state.pending_io_ops >= MAX_PENDING_IO_OPS {
+        warn!(
+            worker_id = state.worker_id,
+            max_pending_io_ops = MAX_PENDING_IO_OPS,
+            "Rejecting async HTTP op: per-worker pending I/O limit reached"
+        );
+        return 0;
+    }
+
+    let op_id = state.next_op_id;
+    state.next_op_id = state.next_op_id.wrapping_add(1).max(1);
+    state.pending_io_ops += 1;
+    state.stats.async_io_ops.fetch_add(1, Ordering::Relaxed);
+
+    let method_str = String::from_utf8_lossy(slice::from_raw_parts(method as *const u8, method_len))
+        .into_owned();
+    let url_str =
+        String::from_utf8_lossy(slice::from_raw_parts(url as *const u8, url_len)).into_owned();
+    let req_headers = parse_c_headers(headers, headers_len);
+    let req_body = if !body.is_null() && body_len > 0 {
+        Bytes::copy_from_slice(slice::from_raw_parts(body, body_len))
+    } else {
+        Bytes::new()
+    };
+
+    let io_tx = state.io_tx.clone();
+    let client = state.http_client.clone();
+
+    state.tokio_handle.spawn(async move {
+        let result = async {
+            let http_method = reqwest::Method::from_bytes(method_str.as_bytes())
+                .map_err(|e| format!("Invalid HTTP method: {e}"))?;
+            let mut builder = client.request(http_method, &url_str);
+            for (k, v) in req_headers {
+                // Skip hop-by-hop host header so reqwest sets target host cleanly
+                if k == http::header::HOST || k == http::header::CONTENT_LENGTH {
+                    continue;
+                }
+                builder = builder.header(k, v);
+            }
+            if !req_body.is_empty() {
+                builder = builder.body(req_body);
+            }
+            let mut resp = builder
+                .send()
+                .await
+                .map_err(|e| format!("Async HTTP request failed: {e}"))?;
+            let status = resp.status().as_u16();
+            if let Some(cl) = resp.content_length() {
+                if cl > MAX_ASYNC_HTTP_BODY_BYTES as u64 {
+                    return Err(format!(
+                        "Async HTTP response exceeds max allowed size ({MAX_ASYNC_HTTP_BODY_BYTES} bytes)"
+                    ));
+                }
+            }
+            let mut out_headers = Vec::with_capacity(resp.headers().len());
+            for (k, v) in resp.headers() {
+                if let Ok(vs) = v.to_str() {
+                    out_headers.push((k.as_str().to_string(), vs.to_string()));
+                }
+            }
+            let mut body_buf = BytesMut::new();
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| format!("Failed reading async HTTP body: {e}"))?
+            {
+                if body_buf.len().saturating_add(chunk.len()) > MAX_ASYNC_HTTP_BODY_BYTES {
+                    return Err(format!(
+                        "Async HTTP response exceeds max allowed size ({MAX_ASYNC_HTTP_BODY_BYTES} bytes)"
+                    ));
+                }
+                body_buf.extend_from_slice(&chunk);
+            }
+            Ok::<_, String>((status, out_headers, body_buf.freeze()))
+        }
+        .await;
+
+        let comp = match result {
+            Ok((status, out_headers, body)) => IoCompletion {
+                op_id,
+                kind: RUNTIME_IO_KIND_HTTP,
+                ok: true,
+                http_status: status,
+                http_headers: out_headers,
+                body,
+                error: String::new(),
+            },
+            Err(err_msg) => IoCompletion {
+                op_id,
+                kind: RUNTIME_IO_KIND_HTTP,
+                ok: false,
+                http_status: 0,
+                http_headers: Vec::new(),
+                body: Bytes::new(),
+                error: err_msg,
+            },
+        };
+        let _ = io_tx.send(comp);
+    });
+
+    op_id
+}
+
+unsafe extern "C" fn cb_log_message(
+    rust_ctx: *mut c_void,
+    message: *const c_char,
+    len: usize,
+) {
+    if message.is_null() || len == 0 {
+        return;
+    }
+    let msg = String::from_utf8_lossy(slice::from_raw_parts(message as *const u8, len));
+    if !rust_ctx.is_null() {
+        let state = &*(rust_ctx as *const WorkerState);
+        warn!(worker_id = state.worker_id, "[php] {}", msg.trim_end());
+    } else {
+        warn!("[php] {}", msg.trim_end());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_percent_decode_and_urlencoded() {
+        assert_eq!(percent_decode("hello+world%21"), "hello world!");
+        assert_eq!(percent_decode("plain"), "plain");
+        assert_eq!(percent_decode("%ZZ"), "%ZZ");
+
+        let mut params = Vec::new();
+        parse_urlencoded("a=1&b=hello+world&empty=&noval", &mut params);
+        assert_eq!(
+            params,
+            vec![
+                ("a".to_string(), "1".to_string()),
+                ("b".to_string(), "hello world".to_string()),
+                ("empty".to_string(), "".to_string()),
+                ("noval".to_string(), "".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_cookies() {
+        let mut cookies = Vec::new();
+        parse_cookies("session=abc%20123; theme=dark; malformed", &mut cookies);
+        assert_eq!(
+            cookies,
+            vec![
+                ("session".to_string(), "abc 123".to_string()),
+                ("theme".to_string(), "dark".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_lazy_laravel_hydration_and_skip_mode() {
+        let req = PhpRequest {
+            method: "POST".to_string(),
+            uri: "/users?page=2&q=rust+php".to_string(),
+            path: "/users".to_string(),
+            query: "page=2&q=rust+php".to_string(),
+            body: Bytes::from_static(b"name=Alice+Smith&role=admin"),
+            remote_addr: Arc::from("10.0.0.5"),
+            headers: vec![
+                ("host".to_string(), "api.example.com".to_string()),
+                (
+                    "content-type".to_string(),
+                    "application/x-www-form-urlencoded".to_string(),
+                ),
+                ("cookie".to_string(), "sid=xyz".to_string()),
+                ("x-custom-header".to_string(), "val".to_string()),
+            ],
+        };
+
+        let mut owned_header_keys = Vec::new();
+        let mut query_params = Vec::new();
+        let mut cookies = Vec::new();
+        let mut post_params = Vec::new();
+        let mut uploaded_files = Vec::new();
+        let mut c_headers = Vec::new();
+        let mut c_server_vars = Vec::new();
+        let mut c_query_params = Vec::new();
+        let mut c_cookies = Vec::new();
+        let mut c_post_params = Vec::new();
+        let mut c_uploaded_files = Vec::new();
+        let mut creq = RuntimeCRequest {
+            method: std::ptr::null(),
+            method_len: 0,
+            uri: std::ptr::null(),
+            uri_len: 0,
+            path: std::ptr::null(),
+            path_len: 0,
+            query: std::ptr::null(),
+            query_len: 0,
+            body: std::ptr::null(),
+            body_len: 0,
+            remote_addr: std::ptr::null(),
+            remote_addr_len: 0,
+            headers: std::ptr::null(),
+            headers_len: 0,
+            server_vars: std::ptr::null(),
+            server_vars_len: 0,
+            query_params: std::ptr::null(),
+            query_params_len: 0,
+            cookies: std::ptr::null(),
+            cookies_len: 0,
+            post_params: std::ptr::null(),
+            post_params_len: 0,
+            uploaded_files: std::ptr::null(),
+            uploaded_files_len: 0,
+            is_form_urlencoded: 0,
+        };
+
+        // Pure PHP mode skips Laravel hydration completely
+        populate_c_request(
+            &req,
+            false,
+            &mut owned_header_keys,
+            &mut query_params,
+            &mut cookies,
+            &mut post_params,
+            &mut uploaded_files,
+            &mut c_headers,
+            &mut c_server_vars,
+            &mut c_query_params,
+            &mut c_cookies,
+            &mut c_post_params,
+            &mut c_uploaded_files,
+            &mut creq,
+        );
+        assert_eq!(creq.server_vars_len, 0);
+        assert_eq!(creq.query_params_len, 0);
+        assert!(owned_header_keys.is_empty());
+
+        // Laravel mode hydrates lazily with zero double-cloning
+        populate_c_request(
+            &req,
+            true,
+            &mut owned_header_keys,
+            &mut query_params,
+            &mut cookies,
+            &mut post_params,
+            &mut uploaded_files,
+            &mut c_headers,
+            &mut c_server_vars,
+            &mut c_query_params,
+            &mut c_cookies,
+            &mut c_post_params,
+            &mut c_uploaded_files,
+            &mut creq,
+        );
+        assert_eq!(
+            query_params,
+            vec![
+                ("page".to_string(), "2".to_string()),
+                ("q".to_string(), "rust php".to_string()),
+            ]
+        );
+        assert_eq!(
+            post_params,
+            vec![
+                ("name".to_string(), "Alice Smith".to_string()),
+                ("role".to_string(), "admin".to_string()),
+            ]
+        );
+        assert_eq!(cookies, vec![("sid".to_string(), "xyz".to_string())]);
+        assert_eq!(owned_header_keys, vec!["HTTP_X_CUSTOM_HEADER".to_string()]);
+        assert!(creq.server_vars_len >= 14);
+        assert_eq!(creq.is_form_urlencoded, 1);
+    }
+
+    #[test]
+    fn test_parse_host_and_port() {
+        assert_eq!(parse_host_and_port("api.example.com:8443", false), ("api.example.com", "8443"));
+        assert_eq!(parse_host_and_port("api.example.com", false), ("api.example.com", "80"));
+        assert_eq!(parse_host_and_port("api.example.com", true), ("api.example.com", "443"));
+        assert_eq!(parse_host_and_port("[::1]:9000", false), ("[::1]", "9000"));
+        assert_eq!(parse_host_and_port("[::1]", true), ("[::1]", "443"));
+    }
+
+    #[test]
+    fn test_multipart_form_data_parsing_and_cleanup() {
+        let ct = "multipart/form-data; boundary=\"----TestBoundary123\"";
+        let boundary = extract_multipart_boundary(ct).expect("boundary");
+        assert_eq!(boundary, "----TestBoundary123");
+
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            b"------TestBoundary123\r\n\
+Content-Disposition: form-data; name=\"title\"\r\n\r\n\
+Quarterly Report\r\n\
+------TestBoundary123\r\n\
+Content-Disposition: form-data; name=\"tags[]\"\r\n\r\n\
+finance\r\n\
+------TestBoundary123\r\n\
+Content-Disposition: form-data; name=\"attachment\"; filename=\"report.bin\"\r\n\
+Content-Type: application/octet-stream\r\n\r\n",
+        );
+        let binary_payload: &[u8] = b"\x00\x01\x02\r\nBINARY\xff\xfe";
+        body.extend_from_slice(binary_payload);
+        body.extend_from_slice(b"\r\n------TestBoundary123--\r\n");
+
+        let mut post_params = Vec::new();
+        let mut uploaded_files = Vec::new();
+        parse_multipart_form_data(&body, &boundary, &mut post_params, &mut uploaded_files);
+
+        assert_eq!(
+            post_params,
+            vec![
+                ("title".to_string(), "Quarterly Report".to_string()),
+                ("tags[]".to_string(), "finance".to_string()),
+            ]
+        );
+        assert_eq!(uploaded_files.len(), 1);
+        assert_eq!(uploaded_files[0].field_name, "attachment");
+        assert_eq!(uploaded_files[0].filename, "report.bin");
+        assert_eq!(uploaded_files[0].mime_type, "application/octet-stream");
+        assert_eq!(uploaded_files[0].error, UPLOAD_ERR_OK);
+        assert_eq!(uploaded_files[0].size, binary_payload.len());
+
+        let tmp_path = PathBuf::from(&uploaded_files[0].tmp_path);
+        assert!(tmp_path.exists());
+        assert_eq!(std::fs::read(&tmp_path).unwrap(), binary_payload);
+
+        cleanup_uploaded_files(&mut uploaded_files);
+        assert!(!tmp_path.exists());
+    }
+
+    #[test]
+    fn test_detect_container_cpus_at_least_one() {
+        assert!(detect_container_cpus() >= 1);
+    }
+
+    #[test]
+    fn test_send_stream_chunk_from_non_tokio_os_thread() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = rt.handle().clone();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+
+        // Run on a raw OS thread outside any Tokio runtime context (just like php-worker-N)
+        let res = std::thread::spawn(move || {
+            // 1. Uncontended fast path via try_send
+            let ok1 = send_stream_chunk_blocking(
+                &handle,
+                &tx,
+                Bytes::from_static(b"chunk-1"),
+                Duration::from_millis(50),
+            );
+            // 2. Full channel -> must enter Tokio reactor inside async block and time out cleanly (no panic!)
+            let ok2 = send_stream_chunk_blocking(
+                &handle,
+                &tx,
+                Bytes::from_static(b"chunk-2"),
+                Duration::from_millis(20),
+            );
+            (ok1, ok2)
+        })
+        .join()
+        .expect("OS thread must not panic with 'there is no reactor running'");
+
+        assert_eq!(res, (true, false));
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"chunk-1"));
+    }
+}

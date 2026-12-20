@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/runtime-php-sys",
+    "crates/runtime-php",
+    "crates/runtime-http",
+    "crates/runtime-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Runtime Contributors"]
+
+[workspace.dependencies]
+anyhow = "1.0"
+arc-swap = "1.7"
+bytes = "1.9"
+cc = "1.2"
+clap = { version = "4.5", features = ["derive", "env"] }
+crossbeam-channel = "0.5"
+dashmap = "6.1"
+flate2 = "1.0"
+http = "1.2"
+http-body-util = "0.1"
+hyper = { version = "1.5", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "http2", "server-auto", "server-graceful"] }
+matchit = "0.8"
+mimalloc = { version = "0.1", default-features = false }
+moka = { version = "0.12", features = ["future"] }
+parking_lot = "0.12"
+reqwest = { version = "0.12", default-features = false, features = ["http2", "rustls-tls-webpki-roots"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.42", features = ["full"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+zstd = "0.13"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

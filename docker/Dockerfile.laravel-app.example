@@ -1,0 +1,39 @@
+# syntax=docker/dockerfile:1.7
+# Drop-in Dockerfile for running an existing Laravel app on rust-php-runtime:php8.3.
+#
+# 1. Build the base runtime image once from this repo:
+#      docker build -f docker/Dockerfile.runtime --build-arg PHP_VERSION=8.3 -t rust-php-runtime:php8.3 .
+# 2. Copy this file into your Laravel project root (as Dockerfile.runtime-app) and build:
+#      docker build -f Dockerfile.runtime-app -t my-work-laravel:test .
+
+ARG RUNTIME_IMAGE=rust-php-runtime:php8.3
+FROM ${RUNTIME_IMAGE}
+
+WORKDIR /var/www/app
+
+# Copy your Laravel application (including vendor/ and built public/ assets,
+# or run composer install + npm run build in an earlier build stage).
+COPY . /var/www/app
+
+# Optional: override PHP INI defaults cleanly via conf.d/99-app.ini
+# RUN printf "memory_limit=512M\ndate.timezone=UTC\n" > /usr/local/etc/php/conf.d/99-app.ini
+
+ENV LARAVEL_APP_DIR=/var/www/app
+ENV RUNTIME_SCRIPT=/app/laravel-worker.php
+ENV RUNTIME_PUBLIC_DIR=/var/www/app/public
+ENV RUNTIME_LISTEN=0.0.0.0:8080
+ENV RUNTIME_ADMIN_LISTEN=127.0.0.1:9090
+
+# Start with edge prefix caching disabled while verifying app behavior;
+# re-enable selectively later (e.g. /api/public) or rely on Cache-Control headers.
+ENV RUNTIME_CACHE_PREFIXES=
+
+# Allow up to 64 MiB request bodies for multipart file uploads
+ENV RUNTIME_MAX_BODY_BYTES=67108864
+ENV RUNTIME_BODY_READ_TIMEOUT=60
+ENV RUNTIME_REQUEST_TIMEOUT=60
+ENV RUNTIME_MAX_MEMORY_MB=256
+ENV RUNTIME_MAX_REQUESTS=1000
+ENV RUNTIME_LOG_FORMAT=pretty
+
+EXPOSE 8080

@@ -1,0 +1,93 @@
+# syntax=docker/dockerfile:1.7
+
+ARG RUNTIME_IMAGE=rust-php-runtime:latest
+ARG LARAVEL_VERSION=13
+
+# Build the Laravel application using the exact target runtime's PHP binary & extensions
+FROM ${RUNTIME_IMAGE} AS laravel-app
+ARG LARAVEL_VERSION
+
+COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git \
+    unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+RUN composer create-project --no-interaction --prefer-dist --no-dev "laravel/laravel:^${LARAVEL_VERSION}.0" app \
+    && cd app \
+    && cp .env.example .env \
+    && sed -i 's/APP_ENV=local/APP_ENV=production/' .env \
+    && sed -i 's/APP_DEBUG=true/APP_DEBUG=false/' .env \
+    && sed -i 's/LOG_CHANNEL=stack/LOG_CHANNEL=stderr/' .env \
+    && sed -i 's/SESSION_DRIVER=database/SESSION_DRIVER=array/' .env \
+    && sed -i 's/CACHE_STORE=database/CACHE_STORE=array/' .env \
+    && php artisan key:generate --force
+
+# Add identical JSON / cache / async I/O routes to routes/web.php
+RUN cat <<'EOF' >> /src/app/routes/web.php
+
+Route::get('/api/laravel/json', function () {
+    return response()->json([
+        'framework' => 'laravel',
+        'version' => app()->version(),
+        'php_version' => PHP_VERSION,
+        'runtime' => env('BENCH_RUNTIME', 'unknown'),
+        'items' => [
+            ['id' => 1, 'name' => 'Alpha', 'active' => true],
+            ['id' => 2, 'name' => 'Beta', 'active' => true],
+            ['id' => 3, 'name' => 'Gamma', 'active' => false],
+        ],
+    ]);
+});
+
+Route::get('/api/cached/laravel', function () {
+    return response()->json([
+        'framework' => 'laravel',
+        'cached_edge' => true,
+        'version' => app()->version(),
+        'php_version' => PHP_VERSION,
+        'items' => [
+            ['id' => 1, 'name' => 'Alpha', 'active' => true],
+            ['id' => 2, 'name' => 'Beta', 'active' => true],
+        ],
+    ])->header('Cache-Control', 'public, max-age=30');
+})->withoutMiddleware('web');
+
+Route::get('/api/laravel/io', function () {
+    $upstream = \Illuminate\Support\Facades\Http::get(
+        env('UPSTREAM_URL', 'http://mock-upstream:9000/users/42')
+    )->json();
+
+    return response()->json([
+        'framework' => 'laravel',
+        'version' => app()->version(),
+        'php_version' => PHP_VERSION,
+        'runtime' => env('BENCH_RUNTIME', 'rust-php-fibers'),
+        'upstream' => $upstream,
+    ]);
+});
+EOF
+
+RUN cd /src/app && php artisan config:cache && php artisan route:cache
+
+# Final minimal Laravel image on our Rust PHP Runtime (Zero Octane)
+FROM ${RUNTIME_IMAGE} AS laravel-rust
+
+COPY --from=laravel-app /src/app /var/www/laravel
+COPY php/laravel-worker.php /app/laravel-worker.php
+COPY php/laravel-async-worker.php /app/laravel-async-worker.php
+
+WORKDIR /var/www/laravel
+ENV LARAVEL_APP_DIR=/var/www/laravel
+ENV BENCH_RUNTIME=rust-php-runtime
+ENV RUNTIME_SCRIPT=/app/laravel-worker.php
+ENV RUNTIME_PUBLIC_DIR=/var/www/laravel/public
+ENV RUNTIME_CACHE_PREFIXES=/api/cached
+ENV RUNTIME_CACHE_TTL=30
+ENV RUNTIME_GC_INTERVAL=250
+ENV RUNTIME_LISTEN=0.0.0.0:8080
+
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/runtime"]

@@ -1,0 +1,17 @@
+[package]
+name = "runtime-php"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+arc-swap.workspace = true
+bytes.workspace = true
+crossbeam-channel.workspace = true
+http.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+runtime-php-sys = { path = "../runtime-php-sys" }
+tokio.workspace = true
+tracing.workspace = true

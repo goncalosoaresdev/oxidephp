@@ -1,0 +1,36 @@
+# Quick local test harness for mounting an existing Laravel project into rust-php-runtime:php8.3
+#
+# Usage:
+#   APP_DIR=/path/to/your-work-laravel docker compose -f docker/docker-compose.laravel.example.yml up
+#
+# Public app:  http://127.0.0.1:8080
+# Admin stats: http://127.0.0.1:9090/_runtime/stats
+
+services:
+  app:
+    image: rust-php-runtime:php8.3
+    working_dir: /var/www/app
+    ports:
+      - "8080:8080"
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - "${APP_DIR:?Set APP_DIR to your Laravel project path}:/var/www/app"
+      # Uncomment to enable live file edits without restarting the container:
+      # - "./dev-opcache.ini:/usr/local/etc/php/conf.d/99-dev.ini:ro"
+    environment:
+      LARAVEL_APP_DIR: /var/www/app
+      RUNTIME_SCRIPT: /app/laravel-worker.php
+      RUNTIME_PUBLIC_DIR: /var/www/app/public
+      RUNTIME_LISTEN: 0.0.0.0:8080
+      RUNTIME_ADMIN_LISTEN: 0.0.0.0:9090
+      RUNTIME_WORKERS: 2
+      RUNTIME_CACHE_PREFIXES: ""
+      RUNTIME_MAX_BODY_BYTES: 67108864
+      RUNTIME_BODY_READ_TIMEOUT: 60
+      RUNTIME_REQUEST_TIMEOUT: 60
+      RUNTIME_MAX_MEMORY_MB: 256
+      RUNTIME_MAX_REQUESTS: 1000
+      RUNTIME_EXPOSE_ERRORS: "false"
+      RUNTIME_LOG_FORMAT: pretty
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

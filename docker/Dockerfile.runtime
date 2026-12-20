@@ -1,0 +1,178 @@
+# syntax=docker/dockerfile:1.7
+
+ARG PHP_VERSION=8.4
+ARG DEBIAN_SUITE=bookworm
+ARG ENABLE_PGO=1
+ARG PHPREDIS_VERSION=6.3.0
+
+# Stage 0: Grab official PHP ZTS source tarball (supports PHP 8.2, 8.3, 8.4, 8.5, 8.6)
+FROM php:${PHP_VERSION}-zts-${DEBIAN_SUITE} AS php-src
+
+# Stage 1: Compile PGO-optimized ZTS libphp (--enable-embed=shared) + Fat-LTO Rust binary
+FROM rust:1-${DEBIAN_SUITE} AS builder
+ARG PHP_VERSION
+ARG ENABLE_PGO
+ARG PHPREDIS_VERSION
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    autoconf \
+    bison \
+    build-essential \
+    ca-certificates \
+    clang \
+    libcurl4-openssl-dev \
+    libicu-dev \
+    libonig-dev \
+    libsqlite3-dev \
+    libssl-dev \
+    libxml2-dev \
+    libzip-dev \
+    pkg-config \
+    re2c \
+    xz-utils \
+    zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=php-src /usr/src/php.tar.xz /usr/src/php.tar.xz
+COPY docker/pgo-train.php /tmp/pgo-train.php
+
+RUN mkdir -p /usr/src/php \
+    && tar -xf /usr/src/php.tar.xz -C /usr/src/php --strip-components=1 \
+    && cd /usr/src/php \
+    && OPCACHE_FLAG="" \
+    && if ./configure --help | grep -q -- '--enable-opcache'; then OPCACHE_FLAG="--enable-opcache"; fi \
+    && MAX_EXEC_TIMERS_FLAG="" \
+    && if ./configure --help | grep -q -- '--enable-zend-max-execution-timers'; then MAX_EXEC_TIMERS_FLAG="--enable-zend-max-execution-timers"; fi \
+    && ./configure \
+        --prefix=/usr/local \
+        --with-config-file-path=/usr/local/etc/php \
+        --with-config-file-scan-dir=/usr/local/etc/php/conf.d \
+        --enable-zts \
+        --enable-embed=shared \
+        ${OPCACHE_FLAG} \
+        ${MAX_EXEC_TIMERS_FLAG} \
+        --enable-mbstring \
+        --enable-pcntl \
+        --enable-bcmath \
+        --enable-ctype \
+        --enable-exif \
+        --enable-fileinfo \
+        --enable-filter \
+        --enable-intl \
+        --enable-pdo \
+        --enable-session \
+        --enable-soap \
+        --enable-sockets \
+        --enable-tokenizer \
+        --enable-xml \
+        --enable-dom \
+        --with-openssl \
+        --with-zlib \
+        --with-curl \
+        --with-zip \
+        --with-pdo-sqlite \
+        --with-pdo-mysql=mysqlnd \
+        --with-mysqli=mysqlnd \
+        --disable-cgi \
+        --disable-phpdbg \
+        CFLAGS="-O3 -fno-omit-frame-pointer" \
+    && if [ "${ENABLE_PGO}" = "1" ]; then \
+        make -j"$(nproc)" prof-gen \
+        && ./sapi/cli/php -d opcache.enable_cli=1 Zend/bench.php >/dev/null \
+        && ./sapi/cli/php -d opcache.enable_cli=1 /tmp/pgo-train.php \
+        && make prof-clean \
+        && make -j"$(nproc)" prof-use; \
+    else \
+        make -j"$(nproc)"; \
+    fi \
+    && make install \
+    && mkdir -p /usr/local/lib/php/extensions \
+    && curl -fsSL "https://pecl.php.net/get/redis-${PHPREDIS_VERSION}.tgz" -o /tmp/redis.tgz \
+    && mkdir -p /usr/src/phpredis \
+    && tar -xzf /tmp/redis.tgz -C /usr/src/phpredis --strip-components=1 \
+    && cd /usr/src/phpredis \
+    && /usr/local/bin/phpize \
+    && ./configure --with-php-config=/usr/local/bin/php-config --enable-redis \
+    && make -j"$(nproc)" \
+    && make install \
+    && ldconfig \
+    && rm -rf /usr/src/php /usr/src/php.tar.xz /usr/src/phpredis /tmp/redis.tgz /tmp/pgo-train.php
+
+WORKDIR /build
+COPY Cargo.toml ./
+COPY crates ./crates
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo build --release --bin runtime
+
+# Optional test stage: docker build -f docker/Dockerfile.runtime --target test .
+FROM builder AS test
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo test --workspace
+
+# Stage 2: Minimal container-ready runtime image
+FROM debian:${DEBIAN_SUITE}-slim AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    libcurl4 \
+    libicu72 \
+    libonig5 \
+    libsqlite3-0 \
+    libssl3 \
+    libxml2 \
+    libzip4 \
+    zlib1g \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /usr/local/lib/libphp.so* /usr/local/lib/
+COPY --from=builder /usr/local/lib/php/extensions /usr/local/lib/php/extensions
+COPY --from=builder /usr/local/bin/php /usr/local/bin/php
+COPY --from=builder /build/target/release/runtime /usr/local/bin/runtime
+
+RUN ldconfig \
+    && mkdir -p /usr/local/etc/php/conf.d \
+    && { \
+        echo "expose_php=0"; \
+        echo "memory_limit=256M"; \
+        echo "date.timezone=UTC"; \
+        echo "upload_max_filesize=64M"; \
+        echo "post_max_size=64M"; \
+    } > /usr/local/etc/php/conf.d/10-runtime.ini \
+    && echo "extension=redis.so" > /usr/local/etc/php/conf.d/20-redis.ini \
+    && { \
+        if find /usr/local/lib/php/extensions -name 'opcache.so' -print -quit | grep -q .; then \
+            echo "zend_extension=opcache.so"; \
+        fi; \
+        echo "opcache.enable=1"; \
+        echo "opcache.enable_cli=1"; \
+        echo "opcache.validate_timestamps=0"; \
+        echo "opcache.memory_consumption=128"; \
+        echo "opcache.interned_strings_buffer=16"; \
+        echo "opcache.max_accelerated_files=20000"; \
+        echo "opcache.jit=tracing"; \
+        echo "opcache.jit_buffer_size=64M"; \
+    } > /usr/local/etc/php/conf.d/30-opcache.ini
+
+WORKDIR /app
+COPY php/bench-worker.php /app/worker.php
+COPY php/async-bench-worker.php /app/async-worker.php
+COPY php/laravel-worker.php /app/laravel-worker.php
+COPY php/laravel-async-worker.php /app/laravel-async-worker.php
+
+# Keep mimalloc lock-free speed while promptly returning unused OS pages for low container RSS
+ENV MIMALLOC_EAGER_COMMIT=0
+ENV MIMALLOC_PURGE_DELAY=10
+
+ENV RUNTIME_LISTEN=0.0.0.0:8080
+ENV RUNTIME_SCRIPT=/app/worker.php
+ENV RUNTIME_CACHE_PREFIXES=/api/cached
+ENV RUNTIME_CACHE_TTL=30
+ENV RUNTIME_MAX_MEMORY_MB=128
+ENV RUNTIME_GC_INTERVAL=250
+
+EXPOSE 8080
+
+ENTRYPOINT ["/usr/local/bin/runtime"]

@@ -1,0 +1,1827 @@
+use anyhow::{Context as _, Result};
+use bytes::Bytes;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use http::header::{self, HeaderMap, HeaderName, HeaderValue};
+use http::{Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use hyper::body::{Body, Frame, Incoming, SizeHint};
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto::Builder as AutoBuilder;
+use hyper_util::server::graceful::GracefulShutdown;
+use moka::future::Cache;
+use moka::Expiry;
+use runtime_php::{PhpExecutionOutput, PhpRequest, PhpResponse, PhpStreamResponse, WorkerPool};
+use serde::Serialize;
+use std::convert::Infallible;
+use std::io::Write;
+use std::net::SocketAddr;
+use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+use tokio::io::AsyncReadExt;
+use tokio::net::{TcpListener, TcpSocket};
+use tokio::sync::{mpsc, watch, Semaphore};
+use tracing::{error, info, warn};
+
+const COMPRESS_MIN_BYTES: usize = 256;
+const ASYNC_COMPRESS_THRESHOLD: usize = 16 * 1024;
+const STATIC_INLINE_MAX_BYTES: u64 = 256 * 1024;
+const STATIC_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Zero-boxing HTTP body supporting both buffered responses and live chunked/SSE streams.
+pub enum RuntimeBody {
+    Full(Full<Bytes>),
+    Stream(mpsc::Receiver<Bytes>),
+}
+
+impl RuntimeBody {
+    #[inline]
+    fn full(bytes: Bytes) -> Self {
+        Self::Full(Full::new(bytes))
+    }
+
+    #[inline]
+    fn stream(rx: mpsc::Receiver<Bytes>) -> Self {
+        Self::Stream(rx)
+    }
+}
+
+impl Body for RuntimeBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.get_mut() {
+            RuntimeBody::Full(inner) => Pin::new(inner).poll_frame(cx),
+            RuntimeBody::Stream(rx) => match rx.poll_recv(cx) {
+                Poll::Ready(Some(chunk)) => Poll::Ready(Some(Ok(Frame::data(chunk)))),
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            RuntimeBody::Full(inner) => inner.is_end_stream(),
+            RuntimeBody::Stream(_) => false,
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            RuntimeBody::Full(inner) => inner.size_hint(),
+            RuntimeBody::Stream(_) => SizeHint::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpServerConfig {
+    pub listen_addr: SocketAddr,
+    pub admin_listen_addr: Option<SocketAddr>,
+    pub expose_stats_on_main: bool,
+    pub public_dir: Option<PathBuf>,
+    pub cache_prefixes: Vec<String>,
+    pub cache_ttl_secs: u64,
+    pub cache_max_entries: u64,
+    pub drain_timeout_secs: u64,
+    pub max_body_bytes: usize,
+    pub header_read_timeout_secs: u64,
+    pub body_read_timeout_secs: u64,
+    pub request_timeout_secs: u64,
+    pub max_connections: usize,
+}
+
+impl Default for HttpServerConfig {
+    fn default() -> Self {
+        Self {
+            listen_addr: "0.0.0.0:8080".parse().unwrap(),
+            admin_listen_addr: Some("127.0.0.1:9090".parse().unwrap()),
+            expose_stats_on_main: false,
+            public_dir: None,
+            cache_prefixes: Vec::new(),
+            cache_ttl_secs: 10,
+            cache_max_entries: 10_000,
+            drain_timeout_secs: 25,
+            max_body_bytes: 10 * 1024 * 1024,
+            header_read_timeout_secs: 10,
+            body_read_timeout_secs: 15,
+            request_timeout_secs: 30,
+            max_connections: 4096,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClientEncoding {
+    Identity,
+    Gzip,
+    Zstd,
+}
+
+struct CachedEntry {
+    response: PhpResponse,
+    ttl: Duration,
+    etag: Option<HeaderValue>,
+    compressible: bool,
+    zstd_body: OnceLock<Option<Bytes>>,
+    gzip_body: OnceLock<Option<Bytes>>,
+}
+
+impl CachedEntry {
+    #[inline]
+    fn zstd_body(&self) -> Option<&Bytes> {
+        if !self.compressible {
+            return None;
+        }
+        self.zstd_body
+            .get_or_init(|| compress_zstd(&self.response.body))
+            .as_ref()
+    }
+
+    #[inline]
+    fn gzip_body(&self) -> Option<&Bytes> {
+        if !self.compressible {
+            return None;
+        }
+        self.gzip_body
+            .get_or_init(|| compress_gzip(&self.response.body))
+            .as_ref()
+    }
+}
+
+struct CacheEntryExpiry;
+
+impl Expiry<String, Arc<CachedEntry>> for CacheEntryExpiry {
+    fn expire_after_create(
+        &self,
+        _key: &String,
+        value: &Arc<CachedEntry>,
+        _created_at: Instant,
+    ) -> Option<Duration> {
+        Some(value.ttl)
+    }
+}
+
+enum SingleflightError {
+    Uncacheable(PhpResponse),
+    Streamed,
+    TimedOut,
+    WorkerFailed(String),
+}
+
+struct ServerState {
+    pool: Arc<WorkerPool>,
+    config: HttpServerConfig,
+    canonical_public_dir: Option<PathBuf>,
+    cache: Cache<String, Arc<CachedEntry>>,
+    known_cacheable: Cache<String, ()>,
+    draining: AtomicBool,
+    in_flight: AtomicUsize,
+    active_connections: AtomicUsize,
+    total_requests: AtomicU64,
+    edge_hits: AtomicU64,
+    cache_hits: AtomicU64,
+    coalesced_hits: AtomicU64,
+    compressed_responses: AtomicU64,
+    streamed_responses: AtomicU64,
+    timed_out_requests: AtomicU64,
+    rejected_body_too_large: AtomicU64,
+}
+
+struct InFlightGuard<'a>(&'a AtomicUsize);
+
+impl<'a> InFlightGuard<'a> {
+    #[inline]
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct ActiveConnGuard(Arc<ServerState>);
+
+impl ActiveConnGuard {
+    #[inline]
+    fn enter(state: Arc<ServerState>) -> Self {
+        state.active_connections.fetch_add(1, Ordering::Relaxed);
+        Self(state)
+    }
+}
+
+impl Drop for ActiveConnGuard {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.active_connections.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Serialize)]
+struct RuntimeStatsResponse {
+    status: &'static str,
+    php_version: &'static str,
+    total_requests: u64,
+    edge_hits: u64,
+    cache_hits: u64,
+    coalesced_hits: u64,
+    compressed_responses: u64,
+    streamed_responses: u64,
+    timed_out_requests: u64,
+    rejected_body_too_large: u64,
+    cancelled_requests: u64,
+    php_requests: u64,
+    async_io_ops: u64,
+    active_workers: usize,
+    active_connections: usize,
+    worker_recycles: u64,
+    gc_runs: u64,
+    peak_php_memory_mb: f64,
+    in_flight: usize,
+}
+
+pub async fn serve(pool: WorkerPool, config: HttpServerConfig) -> Result<()> {
+    let shutdown = ShutdownSignal::install()?;
+    serve_with_shutdown(pool, config, shutdown).await
+}
+
+/// Pre-installed OS signal listener for SIGINT and SIGTERM.
+/// Must be created BEFORE `WorkerPool::start()` (`zend_signal_startup`) so PHP's
+/// Zend signal subsystem snapshots Tokio's signal handlers rather than `SIG_DFL`.
+pub struct ShutdownSignal {
+    #[cfg(unix)]
+    sigint: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    sigterm: tokio::signal::unix::Signal,
+}
+
+impl ShutdownSignal {
+    pub fn install() -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            let sigint = signal(SignalKind::interrupt())
+                .context("Failed to install SIGINT handler")?;
+            let sigterm = signal(SignalKind::terminate())
+                .context("Failed to install SIGTERM handler")?;
+            Ok(Self { sigint, sigterm })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {})
+        }
+    }
+
+    pub async fn wait(mut self) {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = self.sigint.recv() => {},
+                _ = self.sigterm.recv() => {},
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+}
+
+fn bind_listener(addr: SocketAddr, backlog: u32) -> Result<TcpListener> {
+    let socket = if addr.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    socket.set_reuseaddr(true)?;
+    socket.bind(addr)?;
+    Ok(socket.listen(backlog)?)
+}
+
+pub async fn serve_with_shutdown(
+    pool: WorkerPool,
+    config: HttpServerConfig,
+    shutdown: ShutdownSignal,
+) -> Result<()> {
+    let listener = bind_listener(config.listen_addr, 4096)
+        .with_context(|| format!("Failed to bind HTTP listener on {}", config.listen_addr))?;
+    let local_addr = listener.local_addr()?;
+
+    let admin_listener = if let Some(admin_addr) = config.admin_listen_addr {
+        let l = bind_listener(admin_addr, 128)
+            .with_context(|| format!("Failed to bind admin listener on {admin_addr}"))?;
+        Some((l, admin_addr))
+    } else {
+        None
+    };
+
+    let canonical_public_dir = match &config.public_dir {
+        Some(dir) => match tokio::fs::canonicalize(dir).await {
+            Ok(canon) if canon.is_dir() => Some(canon),
+            Ok(canon) => {
+                warn!(path = %canon.display(), "Configured public_dir is not a directory; disabling static serving");
+                None
+            }
+            Err(e) => {
+                warn!(path = %dir.display(), error = %e, "Failed to canonicalize public_dir; disabling static serving");
+                None
+            }
+        },
+        None => None,
+    };
+
+    let cache = Cache::builder()
+        .max_capacity(config.cache_max_entries)
+        .expire_after(CacheEntryExpiry)
+        .build();
+
+    let known_cacheable = Cache::builder()
+        .max_capacity(config.cache_max_entries)
+        .time_to_live(Duration::from_secs(300))
+        .build();
+
+    let pool = Arc::new(pool);
+    let state = Arc::new(ServerState {
+        pool: Arc::clone(&pool),
+        config: config.clone(),
+        canonical_public_dir,
+        cache,
+        known_cacheable,
+        draining: AtomicBool::new(false),
+        in_flight: AtomicUsize::new(0),
+        active_connections: AtomicUsize::new(0),
+        total_requests: AtomicU64::new(0),
+        edge_hits: AtomicU64::new(0),
+        cache_hits: AtomicU64::new(0),
+        coalesced_hits: AtomicU64::new(0),
+        compressed_responses: AtomicU64::new(0),
+        streamed_responses: AtomicU64::new(0),
+        timed_out_requests: AtomicU64::new(0),
+        rejected_body_too_large: AtomicU64::new(0),
+    });
+
+    let (admin_shutdown_tx, admin_shutdown_rx) = watch::channel(false);
+    let admin_handle = if let Some((al, _)) = admin_listener {
+        let admin_local = al.local_addr()?;
+        info!(admin_listen = %admin_local, "Admin listener ready (/_runtime/stats, /healthz)");
+        let admin_state = Arc::clone(&state);
+        Some(tokio::spawn(async move {
+            serve_admin_listener(al, admin_state, admin_shutdown_rx).await;
+        }))
+    } else {
+        None
+    };
+
+    info!(
+        listen = %local_addr,
+        admin_listen = ?config.admin_listen_addr,
+        expose_stats_on_main = config.expose_stats_on_main,
+        max_connections = config.max_connections,
+        max_body_bytes = config.max_body_bytes,
+        header_read_timeout_secs = config.header_read_timeout_secs,
+        body_read_timeout_secs = config.body_read_timeout_secs,
+        request_timeout_secs = config.request_timeout_secs,
+        cache_prefixes = ?config.cache_prefixes,
+        cache_ttl_secs = config.cache_ttl_secs,
+        "Rust PHP Runtime listening"
+    );
+
+    let shutdown_signal = shutdown.wait();
+    tokio::pin!(shutdown_signal);
+
+    let mut builder = AutoBuilder::new(TokioExecutor::new());
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(config.header_read_timeout_secs.max(1)))
+        .max_buf_size(64 * 1024)
+        .keep_alive(true);
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .max_concurrent_streams(Some(256))
+        .max_header_list_size(64 * 1024)
+        .keep_alive_interval(Some(Duration::from_secs(30)))
+        .keep_alive_timeout(Duration::from_secs(10));
+    let builder = Arc::new(builder);
+
+    let graceful = GracefulShutdown::new();
+    let conn_limiter = Arc::new(Semaphore::new(config.max_connections.max(1)));
+
+    loop {
+        let permit = tokio::select! {
+            _ = &mut shutdown_signal => {
+                info!("Received shutdown signal; flipping /healthz to 503 and draining connections");
+                state.draining.store(true, Ordering::SeqCst);
+                break;
+            }
+            permit = Arc::clone(&conn_limiter).acquire_owned() => match permit {
+                Ok(p) => p,
+                Err(_) => break,
+            }
+        };
+
+        let accepted = tokio::select! {
+            _ = &mut shutdown_signal => {
+                drop(permit);
+                info!("Received shutdown signal; flipping /healthz to 503 and draining connections");
+                state.draining.store(true, Ordering::SeqCst);
+                break;
+            }
+            res = listener.accept() => res,
+        };
+
+        let (stream, remote_addr) = match accepted {
+            Ok(pair) => pair,
+            Err(e) => {
+                drop(permit);
+                warn!(error = %e, "Failed to accept TCP connection");
+                continue;
+            }
+        };
+
+        let _ = stream.set_nodelay(true);
+        let io = TokioIo::new(stream);
+        let state_clone = Arc::clone(&state);
+        let conn_guard = ActiveConnGuard::enter(Arc::clone(&state));
+        let builder_clone = Arc::clone(&builder);
+        let watcher = graceful.watcher();
+        let remote_ip: Arc<str> = Arc::from(remote_addr.ip().to_string());
+
+        tokio::spawn(async move {
+            let _conn_permit = permit;
+            let _conn_guard = conn_guard;
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let st = Arc::clone(&state_clone);
+                let ip = Arc::clone(&remote_ip);
+                async move { handle_request(st, req, ip).await }
+            });
+
+            let conn = builder_clone.serve_connection(io, svc);
+            if let Err(err) = watcher.watch(conn).await {
+                let msg = err.to_string();
+                if !msg.contains("connection closed") && !msg.contains("reset by peer") {
+                    warn!(error = %err, "HTTP connection error");
+                }
+            }
+        });
+    }
+
+    let _ = admin_shutdown_tx.send(true);
+
+    let drain_timeout = Duration::from_secs(config.drain_timeout_secs);
+    if tokio::time::timeout(drain_timeout, graceful.shutdown())
+        .await
+        .is_err()
+    {
+        warn!(
+            remaining_requests = state.in_flight.load(Ordering::SeqCst),
+            remaining_connections = state.active_connections.load(Ordering::SeqCst),
+            "Graceful drain timeout exceeded; forcing shutdown"
+        );
+    } else {
+        info!("All HTTP connections drained cleanly");
+    }
+
+    if let Some(handle) = admin_handle {
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    state.pool.shutdown();
+    Ok(())
+}
+
+async fn serve_admin_listener(
+    listener: TcpListener,
+    state: Arc<ServerState>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut builder = AutoBuilder::new(TokioExecutor::new());
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(5));
+    let builder = Arc::new(builder);
+    let graceful = GracefulShutdown::new();
+    let limiter = Arc::new(Semaphore::new(64));
+
+    loop {
+        let permit = tokio::select! {
+            _ = shutdown_rx.changed() => break,
+            permit = Arc::clone(&limiter).acquire_owned() => match permit {
+                Ok(p) => p,
+                Err(_) => break,
+            }
+        };
+
+        let accepted = tokio::select! {
+            _ = shutdown_rx.changed() => {
+                drop(permit);
+                break;
+            }
+            res = listener.accept() => res,
+        };
+
+        let (stream, _) = match accepted {
+            Ok(pair) => pair,
+            Err(e) => {
+                drop(permit);
+                warn!(error = %e, "Failed to accept admin TCP connection");
+                continue;
+            }
+        };
+
+        let _ = stream.set_nodelay(true);
+        let io = TokioIo::new(stream);
+        let st = Arc::clone(&state);
+        let builder_clone = Arc::clone(&builder);
+        let watcher = graceful.watcher();
+
+        tokio::spawn(async move {
+            let _p = permit;
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let st_inner = Arc::clone(&st);
+                async move { handle_admin_request(&st_inner, req) }
+            });
+            let conn = builder_clone.serve_connection(io, svc);
+            let _ = watcher.watch(conn).await;
+        });
+    }
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), graceful.shutdown()).await;
+}
+
+fn handle_admin_request(
+    state: &ServerState,
+    req: Request<Incoming>,
+) -> Result<Response<RuntimeBody>, http::Error> {
+    let method = req.method();
+    let path = req.uri().path();
+    if (method == Method::GET || method == Method::HEAD) && (path == "/healthz" || path == "/up") {
+        return build_healthz_response(state, method == Method::HEAD);
+    }
+    if method == Method::GET && path == "/_runtime/stats" {
+        return build_stats_response(state);
+    }
+    Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(RuntimeBody::full(Bytes::from_static(
+            br#"{"error":"not_found"}"#,
+        )))
+}
+
+fn build_healthz_response(
+    state: &ServerState,
+    head_only: bool,
+) -> Result<Response<RuntimeBody>, http::Error> {
+    let draining = state.draining.load(Ordering::Relaxed);
+    let active_workers = state.pool.active_workers();
+    let (status, body) = if draining {
+        (StatusCode::SERVICE_UNAVAILABLE, r#"{"status":"draining"}"#)
+    } else if active_workers == 0 {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            r#"{"status":"unhealthy","reason":"no_active_workers"}"#,
+        )
+    } else {
+        (StatusCode::OK, r#"{"status":"ok"}"#)
+    };
+    let resp_body = if head_only {
+        Bytes::new()
+    } else {
+        Bytes::from_static(body.as_bytes())
+    };
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONTENT_LENGTH, body.len().to_string())
+        .header("x-powered-by", "rust-php-runtime")
+        .body(RuntimeBody::full(resp_body))
+}
+
+fn build_stats_response(state: &ServerState) -> Result<Response<RuntimeBody>, http::Error> {
+    let pool_stats = state.pool.stats();
+    let status = if state.draining.load(Ordering::Relaxed) {
+        "draining"
+    } else if pool_stats.active_workers == 0 {
+        "unhealthy"
+    } else {
+        "ok"
+    };
+    let payload = RuntimeStatsResponse {
+        status,
+        php_version: runtime_php::php_version(),
+        total_requests: state.total_requests.load(Ordering::Relaxed),
+        edge_hits: state.edge_hits.load(Ordering::Relaxed),
+        cache_hits: state.cache_hits.load(Ordering::Relaxed),
+        coalesced_hits: state.coalesced_hits.load(Ordering::Relaxed),
+        compressed_responses: state.compressed_responses.load(Ordering::Relaxed),
+        streamed_responses: state.streamed_responses.load(Ordering::Relaxed),
+        timed_out_requests: state.timed_out_requests.load(Ordering::Relaxed),
+        rejected_body_too_large: state.rejected_body_too_large.load(Ordering::Relaxed),
+        cancelled_requests: pool_stats.cancelled_requests,
+        php_requests: pool_stats.php_requests,
+        async_io_ops: pool_stats.async_io_ops,
+        active_workers: pool_stats.active_workers,
+        active_connections: state.active_connections.load(Ordering::Relaxed),
+        worker_recycles: pool_stats.worker_recycles,
+        gc_runs: pool_stats.gc_runs,
+        peak_php_memory_mb: (pool_stats.peak_php_memory_bytes as f64) / (1024.0 * 1024.0),
+        in_flight: state.in_flight.load(Ordering::Relaxed),
+    };
+    let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(RuntimeBody::full(Bytes::from(bytes)))
+}
+
+async fn handle_request(
+    state: Arc<ServerState>,
+    req: Request<Incoming>,
+    remote_ip: Arc<str>,
+) -> Result<Response<RuntimeBody>, http::Error> {
+    state.total_requests.fetch_add(1, Ordering::Relaxed);
+    let _in_flight_guard = InFlightGuard::enter(&state.in_flight);
+
+    dispatch_request(&state, req, remote_ip).await
+}
+
+async fn dispatch_request(
+    state: &Arc<ServerState>,
+    req: Request<Incoming>,
+    remote_ip: Arc<str>,
+) -> Result<Response<RuntimeBody>, http::Error> {
+    // 1. Zero-allocation Rust Edge Fast-Path: Health Check (GET and HEAD)
+    {
+        let method = req.method();
+        let path_str = req.uri().path();
+        if (method == Method::GET || method == Method::HEAD)
+            && (path_str == "/healthz" || path_str == "/up")
+        {
+            state.edge_hits.fetch_add(1, Ordering::Relaxed);
+            return build_healthz_response(state, method == Method::HEAD);
+        }
+
+        // 2. Rust Edge Fast-Path: Live Runtime Stats (opt-in on main listener; always on admin port)
+        if state.config.expose_stats_on_main
+            && method == Method::GET
+            && path_str == "/_runtime/stats"
+        {
+            state.edge_hits.fetch_add(1, Ordering::Relaxed);
+            return build_stats_response(state);
+        }
+
+        // 3. Rust Edge Fast-Path: Static File Serving (dotfile + symlink safe, streams large files)
+        if (method == Method::GET || method == Method::HEAD) && path_str != "/" {
+            if let Some(public_dir) = &state.canonical_public_dir {
+                let inm = req
+                    .headers()
+                    .get(header::IF_NONE_MATCH)
+                    .and_then(|v| v.to_str().ok());
+                if let Some(resp) =
+                    try_serve_static(public_dir, path_str, method == Method::HEAD, inm).await
+                {
+                    state.edge_hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok(resp);
+                }
+            }
+        }
+    }
+
+    // Fast-reject oversized bodies advertised via Content-Length before reading
+    if let Some(cl_val) = req.headers().get(header::CONTENT_LENGTH) {
+        if let Ok(cl_str) = cl_val.to_str() {
+            if let Ok(cl) = cl_str.trim().parse::<usize>() {
+                if cl > state.config.max_body_bytes {
+                    state.rejected_body_too_large.fetch_add(1, Ordering::Relaxed);
+                    return Response::builder()
+                        .status(StatusCode::PAYLOAD_TOO_LARGE)
+                        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                        .body(RuntimeBody::full(Bytes::from_static(b"Payload Too Large")));
+                }
+            }
+        }
+    }
+
+    let encoding = negotiate_encoding(req.headers().get(header::ACCEPT_ENCODING));
+    let req_cacheable = is_request_cacheable(req.method(), req.headers());
+
+    // 4. Rust Edge Fast-Path: Cache HIT (defers path/query/uri String allocations until miss)
+    let cache_key = if req_cacheable {
+        let uri_str = req
+            .uri()
+            .path_and_query()
+            .map(|pq| pq.as_str())
+            .unwrap_or_else(|| req.uri().path());
+        let key = build_cache_key(req.headers().get(header::HOST), uri_str);
+        if let Some(entry) = state.cache.get(&key).await {
+            state.cache_hits.fetch_add(1, Ordering::Relaxed);
+            let inm = req
+                .headers()
+                .get(header::IF_NONE_MATCH)
+                .and_then(|v| v.to_str().ok());
+            return build_cached_response(state, &entry, encoding, inm, "HIT");
+        }
+        Some(key)
+    } else {
+        None
+    };
+
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let query = req.uri().query().unwrap_or("").to_string();
+    let uri = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| path.clone());
+    let if_none_match = req
+        .headers()
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+
+    let is_prefix_cacheable = req_cacheable
+        && state
+            .config
+            .cache_prefixes
+            .iter()
+            .any(|prefix| path.starts_with(prefix));
+
+    let mut headers = Vec::with_capacity(req.headers().len());
+    for (name, value) in req.headers() {
+        if let Ok(v) = value.to_str() {
+            headers.push((name.as_str().to_string(), v.to_string()));
+        }
+    }
+
+    // Bounded + time-limited request body read
+    let limited_body = Limited::new(req.into_body(), state.config.max_body_bytes);
+    let body_timeout = Duration::from_secs(state.config.body_read_timeout_secs.max(1));
+    let body = match tokio::time::timeout(body_timeout, limited_body.collect()).await {
+        Ok(Ok(collected)) => collected.to_bytes(),
+        Ok(Err(err)) => {
+            if err.downcast_ref::<LengthLimitError>().is_some() {
+                state.rejected_body_too_large.fetch_add(1, Ordering::Relaxed);
+                return Response::builder()
+                    .status(StatusCode::PAYLOAD_TOO_LARGE)
+                    .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                    .body(RuntimeBody::full(Bytes::from_static(b"Payload Too Large")));
+            }
+            warn!(error = %err, "Failed to read request body");
+            return Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                .body(RuntimeBody::full(Bytes::from_static(
+                    b"Failed to read request body",
+                )));
+        }
+        Err(_) => {
+            state.timed_out_requests.fetch_add(1, Ordering::Relaxed);
+            return Response::builder()
+                .status(StatusCode::REQUEST_TIMEOUT)
+                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                .body(RuntimeBody::full(Bytes::from_static(b"Request Timeout")));
+        }
+    };
+
+    let php_req = PhpRequest {
+        method: method.as_str().to_string(),
+        uri,
+        path,
+        query,
+        body,
+        remote_addr: remote_ip,
+        headers,
+    };
+
+    // 5. Singleflight Request Coalescing (Cache Stampede Protection)
+    if let Some(cache_key) = cache_key {
+        let should_coalesce = is_prefix_cacheable || state.known_cacheable.contains_key(&cache_key);
+        if should_coalesce {
+            let did_execute = Arc::new(AtomicBool::new(false));
+            let did_execute_inner = Arc::clone(&did_execute);
+            let state_inner = Arc::clone(state);
+            let key_for_init = cache_key.clone();
+            let php_req_for_init = php_req.clone();
+
+            let res = state
+                .cache
+                .try_get_with(key_for_init, async move {
+                    did_execute_inner.store(true, Ordering::Relaxed);
+                    let output = execute_pool_with_timeout(&state_inner, php_req_for_init).await?;
+
+                    match output {
+                        PhpExecutionOutput::Full(php_resp) => {
+                            if let Some(ttl) = determine_cache_ttl(
+                                &php_resp,
+                                is_prefix_cacheable,
+                                state_inner.config.cache_ttl_secs,
+                            ) {
+                                Ok(Arc::new(build_cache_entry(php_resp, ttl)))
+                            } else {
+                                Err(SingleflightError::Uncacheable(php_resp))
+                            }
+                        }
+                        PhpExecutionOutput::Stream(_) => Err(SingleflightError::Streamed),
+                    }
+                })
+                .await;
+
+            return match res {
+                Ok(entry) => {
+                    let status_label = if did_execute.load(Ordering::Relaxed) {
+                        "MISS"
+                    } else {
+                        state.coalesced_hits.fetch_add(1, Ordering::Relaxed);
+                        "COALESCED"
+                    };
+                    build_cached_response(
+                        state,
+                        &entry,
+                        encoding,
+                        if_none_match.as_deref(),
+                        status_label,
+                    )
+                }
+                Err(arc_err) => match arc_err.as_ref() {
+                    SingleflightError::Uncacheable(php_resp) => {
+                        state.known_cacheable.invalidate(&cache_key).await;
+                        if did_execute.load(Ordering::Relaxed) {
+                            build_dynamic_response(state, php_resp.clone(), encoding, Some("BYPASS"))
+                                .await
+                        } else {
+                            execute_direct(state, php_req, encoding, Some("BYPASS")).await
+                        }
+                    }
+                    SingleflightError::Streamed => {
+                        state.known_cacheable.invalidate(&cache_key).await;
+                        execute_direct(state, php_req, encoding, None).await
+                    }
+                    SingleflightError::TimedOut => {
+                        state.timed_out_requests.fetch_add(1, Ordering::Relaxed);
+                        Response::builder()
+                            .status(StatusCode::GATEWAY_TIMEOUT)
+                            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                            .body(RuntimeBody::full(Bytes::from_static(b"Gateway Timeout")))
+                    }
+                    SingleflightError::WorkerFailed(msg) => {
+                        error!(error = %msg, "PHP worker execution failed");
+                        Response::builder()
+                            .status(StatusCode::BAD_GATEWAY)
+                            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                            .body(RuntimeBody::full(Bytes::from_static(
+                                b"PHP runtime worker error",
+                            )))
+                    }
+                },
+            };
+        }
+
+        // 6a. Cacheable GET request (auto-discovers Cache-Control on first response)
+        return match execute_pool_with_timeout(state, php_req).await {
+            Ok(PhpExecutionOutput::Full(php_resp)) => {
+                if let Some(ttl) =
+                    determine_cache_ttl(&php_resp, false, state.config.cache_ttl_secs)
+                {
+                    let entry = Arc::new(build_cache_entry(php_resp, ttl));
+                    state.known_cacheable.insert(cache_key.clone(), ()).await;
+                    state.cache.insert(cache_key, Arc::clone(&entry)).await;
+                    return build_cached_response(
+                        state,
+                        &entry,
+                        encoding,
+                        if_none_match.as_deref(),
+                        "MISS",
+                    );
+                }
+                build_dynamic_response(state, php_resp, encoding, None).await
+            }
+            Ok(PhpExecutionOutput::Stream(stream_resp)) => {
+                state.streamed_responses.fetch_add(1, Ordering::Relaxed);
+                build_stream_response(stream_resp)
+            }
+            Err(SingleflightError::TimedOut) => {
+                state.timed_out_requests.fetch_add(1, Ordering::Relaxed);
+                Response::builder()
+                    .status(StatusCode::GATEWAY_TIMEOUT)
+                    .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                    .body(RuntimeBody::full(Bytes::from_static(b"Gateway Timeout")))
+            }
+            Err(SingleflightError::WorkerFailed(msg)) => {
+                error!(error = %msg, "PHP worker execution failed");
+                Response::builder()
+                    .status(StatusCode::BAD_GATEWAY)
+                    .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                    .body(RuntimeBody::full(Bytes::from_static(
+                        b"PHP runtime worker error",
+                    )))
+            }
+            Err(_) => Response::builder()
+                .status(StatusCode::BAD_GATEWAY)
+                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                .body(RuntimeBody::full(Bytes::from_static(
+                    b"PHP runtime worker error",
+                ))),
+        };
+    }
+
+    // 6b. Non-cacheable dynamic PHP execution (POST/PUT/DELETE or authenticated/cookie GET)
+    execute_direct(state, php_req, encoding, None).await
+}
+
+async fn execute_pool_with_timeout(
+    state: &ServerState,
+    php_req: PhpRequest,
+) -> std::result::Result<PhpExecutionOutput, SingleflightError> {
+    if state.config.request_timeout_secs == 0 {
+        return state
+            .pool
+            .execute(php_req)
+            .await
+            .map_err(|e| SingleflightError::WorkerFailed(e.to_string()));
+    }
+    let timeout = Duration::from_secs(state.config.request_timeout_secs);
+    match tokio::time::timeout(timeout, state.pool.execute(php_req)).await {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(e)) => Err(SingleflightError::WorkerFailed(e.to_string())),
+        Err(_) => Err(SingleflightError::TimedOut),
+    }
+}
+
+async fn execute_direct(
+    state: &Arc<ServerState>,
+    php_req: PhpRequest,
+    encoding: ClientEncoding,
+    cache_status: Option<&'static str>,
+) -> Result<Response<RuntimeBody>, http::Error> {
+    match execute_pool_with_timeout(state, php_req).await {
+        Ok(PhpExecutionOutput::Full(own_resp)) => {
+            build_dynamic_response(state, own_resp, encoding, cache_status).await
+        }
+        Ok(PhpExecutionOutput::Stream(stream_resp)) => {
+            state.streamed_responses.fetch_add(1, Ordering::Relaxed);
+            build_stream_response(stream_resp)
+        }
+        Err(SingleflightError::TimedOut) => {
+            state.timed_out_requests.fetch_add(1, Ordering::Relaxed);
+            Response::builder()
+                .status(StatusCode::GATEWAY_TIMEOUT)
+                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                .body(RuntimeBody::full(Bytes::from_static(b"Gateway Timeout")))
+        }
+        Err(SingleflightError::WorkerFailed(msg)) => {
+            error!(error = %msg, "PHP worker execution failed");
+            Response::builder()
+                .status(StatusCode::BAD_GATEWAY)
+                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                .body(RuntimeBody::full(Bytes::from_static(
+                    b"PHP runtime worker error",
+                )))
+        }
+        Err(_) => Response::builder()
+            .status(StatusCode::BAD_GATEWAY)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(RuntimeBody::full(Bytes::from_static(
+                b"PHP runtime worker error",
+            ))),
+    }
+}
+
+/// Only unauthenticated GET requests without cookies or Authorization are eligible for shared edge caching.
+fn is_request_cacheable(method: &Method, headers: &HeaderMap) -> bool {
+    if method != Method::GET {
+        return false;
+    }
+    if headers.contains_key(header::AUTHORIZATION) || headers.contains_key(header::COOKIE) {
+        return false;
+    }
+    true
+}
+
+/// Partition cache entries by lowercased Host + request URI to prevent cross-tenant poisoning.
+fn build_cache_key(host: Option<&HeaderValue>, uri: &str) -> String {
+    let raw_host = host
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    let mut key = String::with_capacity(raw_host.len() + 1 + uri.len());
+    for b in raw_host.bytes() {
+        key.push(b.to_ascii_lowercase() as char);
+    }
+    key.push('\0');
+    key.push_str(uri);
+    key
+}
+
+fn determine_cache_ttl(
+    resp: &PhpResponse,
+    is_prefix_cacheable: bool,
+    default_ttl_secs: u64,
+) -> Option<Duration> {
+    if resp.status != 200 {
+        return None;
+    }
+
+    // Never cache responses that set cookies or vary on unsupported headers (or `*`)
+    for (k, v) in &resp.headers {
+        if k == &header::SET_COOKIE {
+            return None;
+        }
+        if k == &header::VARY {
+            let Ok(vary_str) = v.to_str() else {
+                return None;
+            };
+            for field in vary_str.split(',') {
+                let f = field.trim();
+                if f.is_empty() {
+                    continue;
+                }
+                if f == "*" || !f.eq_ignore_ascii_case("accept-encoding") {
+                    return None;
+                }
+            }
+        }
+    }
+
+    let mut has_cc = false;
+    let mut is_public = false;
+    let mut s_maxage: Option<u64> = None;
+    let mut max_age: Option<u64> = None;
+
+    for (k, v) in &resp.headers {
+        if k != &header::CACHE_CONTROL {
+            continue;
+        }
+        has_cc = true;
+        let Ok(cc) = v.to_str() else {
+            return None;
+        };
+        for token in cc.split(',') {
+            let t = token.trim().to_ascii_lowercase();
+            if t == "no-store"
+                || t == "private"
+                || t.starts_with("private=")
+                || t == "no-cache"
+                || t.starts_with("no-cache=")
+            {
+                return None;
+            }
+            if t == "public" {
+                is_public = true;
+            } else if let Some(val) = t.strip_prefix("s-maxage=") {
+                if let Ok(secs) = val.trim().trim_matches('"').parse::<u64>() {
+                    s_maxage = Some(secs);
+                }
+            } else if let Some(val) = t.strip_prefix("max-age=") {
+                if let Ok(secs) = val.trim().trim_matches('"').parse::<u64>() {
+                    max_age = Some(secs);
+                }
+            }
+        }
+    }
+
+    if has_cc {
+        if let Some(secs) = s_maxage {
+            return (secs > 0).then(|| Duration::from_secs(secs));
+        }
+        if let Some(secs) = max_age {
+            if secs == 0 {
+                return None;
+            }
+            if is_public || is_prefix_cacheable {
+                return Some(Duration::from_secs(secs));
+            }
+        }
+    }
+
+    if is_prefix_cacheable && default_ttl_secs > 0 {
+        return Some(Duration::from_secs(default_ttl_secs));
+    }
+
+    None
+}
+
+fn build_cache_entry(response: PhpResponse, ttl: Duration) -> CachedEntry {
+    let etag = response
+        .headers
+        .iter()
+        .find(|(k, _)| k == &header::ETAG)
+        .map(|(_, v)| v.clone());
+    let compressible = is_compressible(&response);
+
+    CachedEntry {
+        response,
+        ttl,
+        etag,
+        compressible,
+        zstd_body: OnceLock::new(),
+        gzip_body: OnceLock::new(),
+    }
+}
+
+fn build_cached_response(
+    state: &ServerState,
+    entry: &CachedEntry,
+    encoding: ClientEncoding,
+    if_none_match: Option<&str>,
+    cache_status: &'static str,
+) -> Result<Response<RuntimeBody>, http::Error> {
+    if let (Some(inm), Some(etag)) = (if_none_match, entry.etag.as_ref()) {
+        if let Ok(etag_str) = etag.to_str() {
+            if etag_matches(inm, etag_str) {
+                return Response::builder()
+                    .status(StatusCode::NOT_MODIFIED)
+                    .header(header::ETAG, etag.clone())
+                    .header("x-runtime-cache", cache_status)
+                    .body(RuntimeBody::full(Bytes::new()));
+            }
+        }
+    }
+
+    let (body, enc_header) = match encoding {
+        ClientEncoding::Zstd => match entry.zstd_body() {
+            Some(zb) => {
+                state.compressed_responses.fetch_add(1, Ordering::Relaxed);
+                (zb.clone(), Some("zstd"))
+            }
+            None => (entry.response.body.clone(), None),
+        },
+        ClientEncoding::Gzip => match entry.gzip_body() {
+            Some(gb) => {
+                state.compressed_responses.fetch_add(1, Ordering::Relaxed);
+                (gb.clone(), Some("gzip"))
+            }
+            None => (entry.response.body.clone(), None),
+        },
+        ClientEncoding::Identity => (entry.response.body.clone(), None),
+    };
+
+    assemble_http_response(
+        entry.response.status,
+        &entry.response.headers,
+        RuntimeBody::full(body),
+        Some(cache_status),
+        enc_header,
+    )
+}
+
+async fn build_dynamic_response(
+    state: &ServerState,
+    php_resp: PhpResponse,
+    encoding: ClientEncoding,
+    cache_status: Option<&'static str>,
+) -> Result<Response<RuntimeBody>, http::Error> {
+    let compressible = encoding != ClientEncoding::Identity && is_compressible(&php_resp);
+    let PhpResponse {
+        status,
+        headers,
+        body: raw,
+    } = php_resp;
+
+    let (body, enc_header) = if compressible {
+        let compressed = if raw.len() >= ASYNC_COMPRESS_THRESHOLD {
+            let raw_clone = raw.clone();
+            tokio::task::spawn_blocking(move || match encoding {
+                ClientEncoding::Zstd => compress_zstd(&raw_clone).map(|b| (b, "zstd")),
+                ClientEncoding::Gzip => compress_gzip(&raw_clone).map(|b| (b, "gzip")),
+                ClientEncoding::Identity => None,
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            match encoding {
+                ClientEncoding::Zstd => compress_zstd(&raw).map(|b| (b, "zstd")),
+                ClientEncoding::Gzip => compress_gzip(&raw).map(|b| (b, "gzip")),
+                ClientEncoding::Identity => None,
+            }
+        };
+
+        match compressed {
+            Some((encoded, enc_name)) => {
+                state.compressed_responses.fetch_add(1, Ordering::Relaxed);
+                (encoded, Some(enc_name))
+            }
+            None => (raw, None),
+        }
+    } else {
+        (raw, None)
+    };
+
+    assemble_http_response_owned(
+        status,
+        headers,
+        RuntimeBody::full(body),
+        cache_status,
+        enc_header,
+    )
+}
+
+fn build_stream_response(
+    stream_resp: PhpStreamResponse,
+) -> Result<Response<RuntimeBody>, http::Error> {
+    assemble_http_response_owned(
+        stream_resp.status,
+        stream_resp.headers,
+        RuntimeBody::stream(stream_resp.chunks),
+        None,
+        None,
+    )
+}
+
+fn assemble_http_response(
+    status_code: u16,
+    headers: &[(HeaderName, HeaderValue)],
+    body: RuntimeBody,
+    cache_status: Option<&'static str>,
+    content_encoding: Option<&'static str>,
+) -> Result<Response<RuntimeBody>, http::Error> {
+    assemble_http_response_owned(
+        status_code,
+        headers.iter().cloned(),
+        body,
+        cache_status,
+        content_encoding,
+    )
+}
+
+fn assemble_http_response_owned(
+    status_code: u16,
+    headers: impl IntoIterator<Item = (HeaderName, HeaderValue)>,
+    body: RuntimeBody,
+    cache_status: Option<&'static str>,
+    content_encoding: Option<&'static str>,
+) -> Result<Response<RuntimeBody>, http::Error> {
+    let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::OK);
+    let mut resp = Response::new(body);
+    *resp.status_mut() = status;
+
+    let dst = resp.headers_mut();
+    let mut has_content_type = false;
+    let mut has_vary = false;
+
+    for (name, value) in headers {
+        if name == header::TRANSFER_ENCODING || name == header::CONTENT_LENGTH {
+            continue;
+        }
+        if name == header::CONTENT_TYPE {
+            has_content_type = true;
+        } else if name == header::VARY {
+            has_vary = true;
+        }
+        dst.append(name, value);
+    }
+
+    if !has_content_type {
+        dst.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+    }
+    if let Some(enc) = content_encoding {
+        dst.insert(header::CONTENT_ENCODING, HeaderValue::from_static(enc));
+        if !has_vary {
+            dst.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        }
+    }
+    if let Some(cs) = cache_status {
+        dst.insert(
+            HeaderName::from_static("x-runtime-cache"),
+            HeaderValue::from_static(cs),
+        );
+    }
+
+    Ok(resp)
+}
+
+/// RFC 9110 Accept-Encoding negotiation with q-value support (rejects `q=0`).
+fn negotiate_encoding(header: Option<&HeaderValue>) -> ClientEncoding {
+    let Some(raw) = header.and_then(|v| v.to_str().ok()) else {
+        return ClientEncoding::Identity;
+    };
+
+    let mut zstd_q: Option<f32> = None;
+    let mut gzip_q: Option<f32> = None;
+
+    for part in raw.split(',') {
+        let mut segments = part.split(';');
+        let coding = match segments.next() {
+            Some(c) => c.trim().to_ascii_lowercase(),
+            None => continue,
+        };
+        if coding != "zstd" && coding != "gzip" {
+            continue;
+        }
+
+        let mut q: f32 = 1.0;
+        for param in segments {
+            let p = param.trim().to_ascii_lowercase();
+            if let Some(qval) = p.strip_prefix("q=") {
+                if let Ok(parsed) = qval.trim().parse::<f32>() {
+                    if parsed.is_finite() {
+                        q = parsed.clamp(0.0, 1.0);
+                    }
+                }
+            }
+        }
+
+        if coding == "zstd" {
+            zstd_q = Some(q);
+        } else if coding == "gzip" {
+            gzip_q = Some(q);
+        }
+    }
+
+    let zq = zstd_q.unwrap_or(0.0);
+    let gq = gzip_q.unwrap_or(0.0);
+
+    if zq > 0.0 && zq >= gq {
+        ClientEncoding::Zstd
+    } else if gq > 0.0 {
+        ClientEncoding::Gzip
+    } else {
+        ClientEncoding::Identity
+    }
+}
+
+fn etag_matches(if_none_match: &str, current_etag: &str) -> bool {
+    let target = current_etag.trim();
+    for candidate in if_none_match.split(',') {
+        let c = candidate.trim();
+        if c == "*" || c == target {
+            return true;
+        }
+        // Weak comparison per RFC 9110 §8.8.3.2
+        let c_opaque = c.strip_prefix("W/").unwrap_or(c);
+        let t_opaque = target.strip_prefix("W/").unwrap_or(target);
+        if c_opaque == t_opaque {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_compressible(resp: &PhpResponse) -> bool {
+    if resp.body.len() < COMPRESS_MIN_BYTES {
+        return false;
+    }
+    let mut compressible_ct = true;
+    for (k, v) in &resp.headers {
+        if k == &header::CONTENT_ENCODING {
+            return false;
+        }
+        if k == &header::CONTENT_TYPE {
+            if let Ok(s) = v.to_str() {
+                let ct = s.to_ascii_lowercase();
+                compressible_ct = ct.starts_with("application/json")
+                    || ct.starts_with("text/")
+                    || ct.starts_with("application/javascript")
+                    || ct.starts_with("application/xml")
+                    || ct.starts_with("image/svg+xml");
+            }
+        }
+    }
+    compressible_ct
+}
+
+fn compress_zstd(data: &[u8]) -> Option<Bytes> {
+    let encoded = zstd::bulk::compress(data, 1).ok()?;
+    if encoded.len() < data.len() {
+        Some(Bytes::from(encoded))
+    } else {
+        None
+    }
+}
+
+fn compress_gzip(data: &[u8]) -> Option<Bytes> {
+    let mut enc = GzEncoder::new(Vec::with_capacity(data.len() / 2), Compression::fast());
+    enc.write_all(data).ok()?;
+    let encoded = enc.finish().ok()?;
+    if encoded.len() < data.len() {
+        Some(Bytes::from(encoded))
+    } else {
+        None
+    }
+}
+
+async fn try_serve_static(
+    canonical_public_dir: &Path,
+    req_path: &str,
+    head_only: bool,
+    if_none_match: Option<&str>,
+) -> Option<Response<RuntimeBody>> {
+    let rel = req_path.trim_start_matches('/');
+    if rel.is_empty() {
+        return None;
+    }
+
+    let mut candidate = canonical_public_dir.to_path_buf();
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::Normal(part) => {
+                let name = part.to_str()?;
+                // Block dotfiles (.env, .git, .htaccess, etc.) except RFC 8615 .well-known
+                if name.starts_with('.') && name != ".well-known" {
+                    return None;
+                }
+                candidate.push(part);
+            }
+            _ => return None,
+        }
+    }
+
+    if candidate
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("php")
+                || ext.eq_ignore_ascii_case("phtml")
+                || ext.eq_ignore_ascii_case("phar")
+        })
+    {
+        return None;
+    }
+
+    // Resolve symlinks and enforce strict containment inside public_dir
+    let canonical = tokio::fs::canonicalize(&candidate).await.ok()?;
+    if !canonical.starts_with(canonical_public_dir) {
+        return None;
+    }
+
+    // Re-check extension after symlink resolution
+    if canonical
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("php")
+                || ext.eq_ignore_ascii_case("phtml")
+                || ext.eq_ignore_ascii_case("phar")
+        })
+    {
+        return None;
+    }
+
+    let meta = tokio::fs::metadata(&canonical).await.ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+
+    let file_len = meta.len();
+    let etag_str = meta
+        .modified()
+        .ok()
+        .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+        .map(|d| format!("W/\"{file_len}-{}-{}\"", d.as_secs(), d.subsec_nanos()));
+
+    if let (Some(inm), Some(etag)) = (if_none_match, etag_str.as_deref()) {
+        if etag_matches(inm, etag) {
+            return Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header(header::ETAG, etag)
+                .header(header::CACHE_CONTROL, "public, max-age=3600")
+                .body(RuntimeBody::full(Bytes::new()))
+                .ok();
+        }
+    }
+
+    let content_type = guess_mime(&canonical);
+    let body = if head_only {
+        RuntimeBody::full(Bytes::new())
+    } else if file_len <= STATIC_INLINE_MAX_BYTES {
+        RuntimeBody::full(Bytes::from(tokio::fs::read(&canonical).await.ok()?))
+    } else {
+        let mut file = tokio::fs::File::open(&canonical).await.ok()?;
+        let (tx, rx) = mpsc::channel::<Bytes>(8);
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; STATIC_STREAM_CHUNK_BYTES];
+            loop {
+                match file.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "Error streaming static file");
+                        break;
+                    }
+                }
+            }
+        });
+        RuntimeBody::stream(rx)
+    };
+
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_LENGTH, file_len.to_string())
+        .header(header::CACHE_CONTROL, "public, max-age=3600");
+
+    if let Some(etag) = etag_str {
+        builder = builder.header(header::ETAG, etag);
+    }
+
+    builder.body(body).ok()
+}
+
+fn guess_mime(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "json" => "application/json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "txt" => "text/plain; charset=utf-8",
+        "html" => "text/html; charset=utf-8",
+        "woff2" => "font/woff2",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn shutdown_future() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}
+
+/// Built-in high-concurrency mock upstream HTTP server for I/O latency benchmarking
+/// (simulates a 20ms downstream microservice or RDS query with 50k+ concurrent capacity).
+pub async fn serve_mock_upstream(listen_addr: SocketAddr, delay_ms: u64) -> Result<()> {
+    let listener = TcpListener::bind(listen_addr).await?;
+    let local_addr = listener.local_addr()?;
+    info!(listen = %local_addr, delay_ms, "Mock upstream I/O server listening");
+
+    let builder = Arc::new(AutoBuilder::new(TokioExecutor::new()));
+    let shutdown_signal = ShutdownSignal::install()?.wait();
+    tokio::pin!(shutdown_signal);
+
+    static PAYLOAD: &[u8] =
+        br#"{"user":{"id":42,"name":"Alice","plan":"enterprise","region":"us-east-1"}}"#;
+
+    loop {
+        tokio::select! {
+            _ = &mut shutdown_signal => break,
+            accepted = listener.accept() => {
+                let (stream, _) = match accepted {
+                    Ok(pair) => pair,
+                    Err(_) => continue,
+                };
+                let _ = stream.set_nodelay(true);
+                let io = TokioIo::new(stream);
+                let builder_clone = Arc::clone(&builder);
+
+                tokio::spawn(async move {
+                    let svc = service_fn(move |_req: Request<Incoming>| async move {
+                        if delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        }
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(RuntimeBody::full(Bytes::from_static(PAYLOAD)))
+                    });
+                    let _ = builder_clone.serve_connection(io, svc).await;
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn make_resp(status: u16, headers: Vec<(&'static str, &'static str)>) -> PhpResponse {
+        PhpResponse {
+            status,
+            headers: headers
+                .into_iter()
+                .map(|(k, v)| (HeaderName::from_static(k), HeaderValue::from_static(v)))
+                .collect(),
+            body: Bytes::from_static(b"hello world"),
+        }
+    }
+
+    #[test]
+    fn test_request_cacheability_bypasses_auth_and_cookies() {
+        let empty = HeaderMap::new();
+        assert!(is_request_cacheable(&Method::GET, &empty));
+        assert!(!is_request_cacheable(&Method::POST, &empty));
+
+        let mut with_auth = HeaderMap::new();
+        with_auth.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer abc"));
+        assert!(!is_request_cacheable(&Method::GET, &with_auth));
+
+        let mut with_cookie = HeaderMap::new();
+        with_cookie.insert(header::COOKIE, HeaderValue::from_static("session=123"));
+        assert!(!is_request_cacheable(&Method::GET, &with_cookie));
+    }
+
+    #[test]
+    fn test_cache_key_partitions_by_host() {
+        let h1 = HeaderValue::from_static("TenantA.Example.COM");
+        let h2 = HeaderValue::from_static("tenantb.example.com");
+        assert_ne!(
+            build_cache_key(Some(&h1), "/api/items"),
+            build_cache_key(Some(&h2), "/api/items")
+        );
+        assert_eq!(
+            build_cache_key(Some(&h1), "/api/items"),
+            build_cache_key(
+                Some(&HeaderValue::from_static("tenanta.example.com")),
+                "/api/items"
+            )
+        );
+    }
+
+    #[test]
+    fn test_determine_cache_ttl_safety_rules() {
+        // Set-Cookie must NEVER be cached even with public + prefix
+        let set_cookie = make_resp(
+            200,
+            vec![
+                ("cache-control", "public, max-age=60"),
+                ("set-cookie", "laravel_session=secret; HttpOnly"),
+            ],
+        );
+        assert_eq!(determine_cache_ttl(&set_cookie, true, 30), None);
+
+        // Vary: * or non-Accept-Encoding Vary must NEVER be cached
+        let vary_star = make_resp(
+            200,
+            vec![("cache-control", "public, max-age=60"), ("vary", "*")],
+        );
+        assert_eq!(determine_cache_ttl(&vary_star, true, 30), None);
+
+        let vary_origin = make_resp(
+            200,
+            vec![
+                ("cache-control", "public, max-age=60"),
+                ("vary", "Accept-Encoding, Origin"),
+            ],
+        );
+        assert_eq!(determine_cache_ttl(&vary_origin, true, 30), None);
+
+        // Vary: Accept-Encoding IS safe to cache
+        let vary_ae = make_resp(
+            200,
+            vec![
+                ("cache-control", "public, max-age=60"),
+                ("vary", "Accept-Encoding"),
+            ],
+        );
+        assert_eq!(
+            determine_cache_ttl(&vary_ae, false, 30),
+            Some(Duration::from_secs(60))
+        );
+
+        // private / no-store / no-cache / max-age=0 / s-maxage=0 must NOT be cached
+        for cc in [
+            "private, max-age=60",
+            "no-store",
+            "no-cache, public, max-age=60",
+            "public, max-age=0",
+            "public, s-maxage=0, max-age=60",
+        ] {
+            let r = make_resp(200, vec![("cache-control", cc)]);
+            assert_eq!(determine_cache_ttl(&r, true, 30), None, "cc={cc}");
+        }
+
+        // s-maxage takes precedence over max-age
+        let smax = make_resp(200, vec![("cache-control", "public, max-age=10, s-maxage=45")]);
+        assert_eq!(
+            determine_cache_ttl(&smax, false, 30),
+            Some(Duration::from_secs(45))
+        );
+    }
+
+    #[test]
+    fn test_negotiate_encoding_respects_q_values() {
+        assert_eq!(
+            negotiate_encoding(Some(&HeaderValue::from_static("gzip, zstd"))),
+            ClientEncoding::Zstd
+        );
+        assert_eq!(
+            negotiate_encoding(Some(&HeaderValue::from_static("zstd;q=0, gzip;q=0.8"))),
+            ClientEncoding::Gzip
+        );
+        assert_eq!(
+            negotiate_encoding(Some(&HeaderValue::from_static("zstd;q=0.5, gzip;q=1.0"))),
+            ClientEncoding::Gzip
+        );
+        assert_eq!(
+            negotiate_encoding(Some(&HeaderValue::from_static("zstd;q=0, gzip;q=0.0"))),
+            ClientEncoding::Identity
+        );
+    }
+
+    #[tokio::test]
+    async fn test_static_serving_blocks_dotfiles_php_and_symlink_escapes() {
+        let base = std::env::temp_dir().join(format!(
+            "runtime_http_static_test_{}",
+            std::process::id()
+        ));
+        let public = base.join("public");
+        let outside = base.join("secret.txt");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(public.join(".well-known")).unwrap();
+        fs::write(&outside, b"TOP_SECRET").unwrap();
+        fs::write(public.join(".env"), b"APP_KEY=secret").unwrap();
+        fs::write(public.join("index.php"), b"<?php echo 1;").unwrap();
+        fs::write(public.join("hello.txt"), b"hello").unwrap();
+        fs::write(public.join(".well-known/acme"), b"ok").unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, public.join("escape.txt")).unwrap();
+
+        let canon_pub = tokio::fs::canonicalize(&public).await.unwrap();
+
+        // Blocked cases
+        assert!(try_serve_static(&canon_pub, "/.env", false, None).await.is_none());
+        assert!(try_serve_static(&canon_pub, "/index.php", false, None).await.is_none());
+        assert!(try_serve_static(&canon_pub, "/../secret.txt", false, None).await.is_none());
+        #[cfg(unix)]
+        assert!(try_serve_static(&canon_pub, "/escape.txt", false, None).await.is_none());
+
+        // Allowed cases + ETag 304
+        let ok = try_serve_static(&canon_pub, "/hello.txt", false, None).await.unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let etag = ok.headers().get(header::ETAG).unwrap().to_str().unwrap().to_string();
+        let not_mod = try_serve_static(&canon_pub, "/hello.txt", false, Some(&etag)).await.unwrap();
+        assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
+
+        let well_known = try_serve_static(&canon_pub, "/.well-known/acme", false, None).await.unwrap();
+        assert_eq!(well_known.status(), StatusCode::OK);
+
+        // Large file (> 256 KiB) streams cleanly
+        let big_bytes = vec![b'A'; (STATIC_INLINE_MAX_BYTES as usize) + 4096];
+        fs::write(public.join("big.txt"), &big_bytes).unwrap();
+        let big_resp = try_serve_static(&canon_pub, "/big.txt", false, None).await.unwrap();
+        assert_eq!(big_resp.status(), StatusCode::OK);
+        assert_eq!(
+            big_resp.headers().get(header::CONTENT_LENGTH).unwrap(),
+            &big_bytes.len().to_string()
+        );
+        let collected = big_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(collected.len(), big_bytes.len());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_in_flight_guard_decrements_on_drop() {
+        let counter = AtomicUsize::new(0);
+        {
+            let _g1 = InFlightGuard::enter(&counter);
+            let _g2 = InFlightGuard::enter(&counter);
+            assert_eq!(counter.load(Ordering::Relaxed), 2);
+            drop(_g1);
+            assert_eq!(counter.load(Ordering::Relaxed), 1);
+        }
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+}

@@ -1,0 +1,131 @@
+# rust-php-runtime
+
+High-performance HTTP application server for **PHP** and **Laravel**, built in **Rust** (Tokio + Hyper HTTP/1.1 & HTTP/2) with an embedded, PGO-optimized **ZTS `libphp`** engine.
+
+No PHP-FPM, no Nginx/Caddy sidecar, and no Laravel Octane required — a single lightweight container binary handles HTTP parsing, static assets, edge caching, compression, streaming, and persistent PHP worker threads in-process.
+
+---
+
+## Key Features
+
+- **In-Process Embedded ZTS `libphp`** — Dedicated OS worker threads running persistent PHP workers compiled with Profile-Guided Optimization (PGO), OPcache, and JIT tracing.
+- **Zero-Octane Laravel Integration** — Hydrates `Illuminate\Http\Request` directly across the Rust/C bridge (including nested query/POST arrays, `multipart/form-data` file uploads with native `is_uploaded_file()` validation, and `Host`-derived server variables) and flushes per-request state (`auth`, `session`, `cookie`, `view`, `url`, `locale`, scoped instances, and uncommitted DB transactions) automatically.
+- **Native Streaming Downloads & SSE** — `BinaryFileResponse` (`response()->download()->deleteFileAfterSend()`), `StreamedResponse` (`response()->streamDownload()`), and `runtime_stream_start()` / `runtime_stream_chunk()` stream directly through Hyper without buffering payloads in PHP memory.
+- **PHP Fiber + Tokio Async I/O** — Optional async worker mode (`laravel-async-worker.php` / `async-bench-worker.php`) multiplexing concurrent PHP Fibers over a shared Tokio `reqwest` HTTP/2 client pool.
+- **Rust Edge Layer**
+  - Lock-free `/healthz` & `/up` probes (`GET` and `HEAD`).
+  - Hardened static file serving (`RUNTIME_PUBLIC_DIR`) with dotfile/symlink containment, `ETag` / `304 Not Modified`, and chunked streaming for large files.
+  - RFC-aware in-memory response cache (Host-partitioned, `Authorization` / `Cookie` / `Set-Cookie` / `Vary` safe, singleflight stampede coalescing, lazy `zstd` & `gzip` compression).
+- **Production Hardening**
+  - Bounded connections (`RUNTIME_MAX_CONNECTIONS`), HTTP/2 stream & header limits, body size cap (`413`), header/body read timeouts (`408`), and zero-syscall atomic per-request execution watchdog (`504`).
+  - Isolated admin listener (`127.0.0.1:9090` by default) for `/_runtime/stats`.
+  - Fail-fast worker startup barrier and graceful `SIGTERM`/`SIGINT` connection draining.
+  - Automatic cgroup v1/v2 CPU detection to prevent thread oversubscription in containers.
+
+---
+
+## Supported Versions & Bundled Extensions
+
+| Stack | Supported Versions |
+|---|---|
+| **PHP (ZTS)** | `8.2`, `8.3`, `8.4`, `8.5`, `8.6` |
+| **Laravel** | `12.x` (PHP `8.2–8.5`), `13.x` (PHP `8.3–8.6`) |
+
+**Bundled PHP Extensions:** `pdo_mysql`, `mysqli` (`mysqlnd`), `pdo_sqlite`, `redis` (`phpredis`), `zip`, `soap`, `intl`, `exif`, `sockets`, `bcmath`, `curl`, `mbstring`, `openssl`, `fileinfo`, `xml`, `dom`, `simplexml`, `pcntl`, `session`, `zlib`, `Zend OPcache`.
+
+---
+
+## Quick Start
+
+### 1. Build the Runtime Image
+
+```bash
+# Build for PHP 8.3 (change PHP_VERSION to 8.2, 8.3, 8.4, 8.5, or 8.6)
+docker build \
+  -f docker/Dockerfile.runtime \
+  --build-arg PHP_VERSION=8.3 \
+  -t rust-php-runtime:php8.3 .
+```
+
+### 2. Run an Existing Laravel App Locally (Docker Compose)
+
+```bash
+# Verify extensions and Laravel CLI
+docker run --rm -v /path/to/your-laravel-app:/var/www/app -w /var/www/app \
+  --entrypoint /usr/local/bin/php rust-php-runtime:php8.3 artisan about
+
+# Start the runtime on :8080 (admin stats on 127.0.0.1:9090/_runtime/stats)
+APP_DIR=/path/to/your-laravel-app \
+  docker compose -f docker/docker-compose.laravel.example.yml up
+```
+
+For standalone container builds, see [`docker/Dockerfile.laravel-app.example`](docker/Dockerfile.laravel-app.example).
+
+Custom PHP INI overrides can be mounted or copied into `/usr/local/etc/php/conf.d/99-custom.ini` (for example `memory_limit=512M` or `opcache.validate_timestamps=1` during local development).
+
+---
+
+## Configuration
+
+All flags can be configured via CLI arguments or environment variables:
+
+| Environment Variable | Default | Description |
+|---|---|---|
+| `RUNTIME_LISTEN` | `0.0.0.0:8080` | Public HTTP bind address |
+| `RUNTIME_ADMIN_LISTEN` | `127.0.0.1:9090` | Internal admin listener (`/_runtime/stats`, `/healthz`; set `off` to disable) |
+| `RUNTIME_SCRIPT` | `/app/worker.php` | Persistent PHP worker script (use `/app/laravel-worker.php` for Laravel) |
+| `LARAVEL_APP_DIR` | current dir | Path to Laravel application root |
+| `RUNTIME_PUBLIC_DIR` | *(unset)* | Serve static files directly from Rust (e.g. `/var/www/app/public`) |
+| `RUNTIME_WORKERS` | cgroup vCPUs | Dedicated ZTS PHP worker OS threads |
+| `RUNTIME_HTTP_THREADS` | `min(vCPUs, 2)` | Tokio async HTTP worker threads |
+| `RUNTIME_MAX_CONNECTIONS` | `4096` | Max concurrent TCP connections |
+| `RUNTIME_MAX_BODY_BYTES` | `10485760` (10 MiB) | Max HTTP request body size (`413` if exceeded) |
+| `RUNTIME_HEADER_READ_TIMEOUT` | `10` | HTTP/1.1 header read timeout (seconds) |
+| `RUNTIME_BODY_READ_TIMEOUT` | `15` | Request body read timeout in seconds (`408`) |
+| `RUNTIME_REQUEST_TIMEOUT` | `30` | Per-request PHP execution timeout in seconds (`504`; `0` = disabled) |
+| `RUNTIME_MAX_MEMORY_MB` | `128` | Recycle worker when Zend memory exceeds threshold (`0` = unlimited) |
+| `RUNTIME_MAX_REQUESTS` | `0` | Recycle worker after N requests (`0` = unlimited) |
+| `RUNTIME_GC_INTERVAL` | `250` | Out-of-band cycle GC + Zend heap trim cadence per worker |
+| `RUNTIME_CACHE_PREFIXES` | `/api/cached` | Comma-separated GET path prefixes eligible for edge caching (set `""` to disable) |
+| `RUNTIME_CACHE_TTL` | `10` | Default edge cache TTL (seconds) |
+| `RUNTIME_DRAIN_TIMEOUT` | `25` | Graceful `SIGTERM` connection drain timeout (seconds) |
+| `RUNTIME_EXPOSE_ERRORS` | `false` | Return raw PHP exception message in 500 body (`false` recommended in production) |
+| `RUNTIME_LOG_FORMAT` | `pretty` | `pretty` or `json` structured logging |
+
+---
+
+## Project Layout
+
+```text
+crates/
+  runtime-cli/       # CLI entrypoint, cgroup topology, tracing, mimalloc allocator
+  runtime-http/      # Hyper HTTP/1.1 & HTTP/2 server, edge cache, compression, static files, drain
+  runtime-php/       # ZTS worker pool, multipart parser, lazy Laravel hydration, Tokio async I/O
+  runtime-php-sys/   # Embedded libphp C SAPI bridge, interned strings, atomic timeout watchdog
+php/
+  laravel-worker.php       # Zero-Octane persistent Laravel worker (streaming + state resets)
+  laravel-async-worker.php # Concurrent PHP Fiber + Tokio async HTTP Laravel worker
+  bench-worker.php         # Pure PHP persistent worker
+  async-bench-worker.php   # Pure PHP Fiber + Tokio async I/O worker
+docker/
+  Dockerfile.runtime                  # Multi-stage PGO ZTS libphp + Rust runtime image
+  Dockerfile.laravel-app.example      # Drop-in Dockerfile for existing Laravel apps
+  docker-compose.laravel.example.yml  # Local Docker Compose test harness
+scripts/
+  verify-milestone1.sh  # Unit tests + 11 security/stability/drain integration checks
+  verify-matrix.sh      # Multi-version PHP (8.2–8.6) & Laravel (12–13) matrix verification
+```
+
+---
+
+## Verification & Testing
+
+All builds and tests run inside Docker (no local Rust or PHP toolchain required):
+
+```bash
+# Run Rust unit tests + 11 production-readiness integration checks
+PHP_VERSION=8.3 ./scripts/verify-milestone1.sh
+
+# Verify full PHP 8.2–8.6 and Laravel 12–13 compatibility matrix
+./scripts/verify-matrix.sh
+```

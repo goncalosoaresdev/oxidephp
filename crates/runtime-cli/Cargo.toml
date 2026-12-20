@@ -1,0 +1,19 @@
+[package]
+name = "runtime-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "runtime"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+mimalloc.workspace = true
+runtime-http = { path = "../runtime-http" }
+runtime-php = { path = "../runtime-php" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
