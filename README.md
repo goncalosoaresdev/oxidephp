@@ -1,5 +1,7 @@
 # rust-php-runtime
 
+[![CI](https://github.com/goncalosoaresdev/rust-php-runtime/actions/workflows/ci.yml/badge.svg)](https://github.com/goncalosoaresdev/rust-php-runtime/actions/workflows/ci.yml)
+
 High-performance HTTP application server for **PHP** and **Laravel**, built in **Rust** (Tokio + Hyper HTTP/1.1 & HTTP/2) with an embedded, PGO-optimized **ZTS `libphp`** engine.
 
 No PHP-FPM, no Nginx/Caddy sidecar, and no Laravel Octane required — a single lightweight container binary handles HTTP parsing, static assets, edge caching, compression, streaming, and persistent PHP worker threads in-process.

@@ -1,0 +1,80 @@
+name: Full PHP & Laravel Matrix (PGO)
+
+on:
+  schedule:
+    # Weekly Monday 03:00 UTC
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      enable_pgo:
+        description: "Build PHP with PGO (1 = yes, 0 = faster)"
+        required: false
+        default: "1"
+        type: choice
+        options:
+          - "1"
+          - "0"
+
+permissions:
+  contents: read
+
+jobs:
+  full-matrix:
+    name: PHP ${{ matrix.php }} / Laravel ${{ matrix.laravel }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - php: "8.2"
+            laravel: "12"
+          - php: "8.3"
+            laravel: "13"
+          - php: "8.4"
+            laravel: "13"
+          - php: "8.5"
+            laravel: "13"
+          - php: "8.6"
+            laravel: "13"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build & test PHP ${{ matrix.php }} (ENABLE_PGO=${{ inputs.enable_pgo || '1' }})
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.runtime
+          target: test
+          load: false
+          push: false
+          build-args: |
+            PHP_VERSION=${{ matrix.php }}
+            ENABLE_PGO=${{ inputs.enable_pgo || '1' }}
+          cache-from: type=gha,scope=matrix-pgo-php-${{ matrix.php }}
+          cache-to: type=gha,scope=matrix-pgo-php-${{ matrix.php }},mode=max
+
+      - name: Build runtime image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.runtime
+          load: true
+          push: false
+          tags: rust-php-runtime:php${{ matrix.php }}
+          build-args: |
+            PHP_VERSION=${{ matrix.php }}
+            ENABLE_PGO=${{ inputs.enable_pgo || '1' }}
+          cache-from: type=gha,scope=matrix-pgo-php-${{ matrix.php }}
+
+      - name: Verify Milestone 1 hardening checks
+        env:
+          PHP_VERSION: ${{ matrix.php }}
+          SKIP_BUILD: "1"
+        run: ./scripts/verify-milestone1.sh
+
+      - name: Verify PHP & Laravel ${{ matrix.laravel }}
+        run: |
+          SKIP_BUILD=1 PHP_VERSIONS="${{ matrix.php }}" LARAVEL_MATRIX="" ./scripts/verify-matrix.sh
+          PHP_VERSIONS="" LARAVEL_MATRIX="${{ matrix.laravel }}:${{ matrix.php }}" ./scripts/verify-matrix.sh

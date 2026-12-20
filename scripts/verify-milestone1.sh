@@ -3,6 +3,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PHP_VERSION="${PHP_VERSION:-8.4}"
+ENABLE_PGO="${ENABLE_PGO:-1}"
+SKIP_BUILD="${SKIP_BUILD:-0}"
 IMG="rust-php-runtime:php${PHP_VERSION}"
 NET_NAME="runtime-m1-verify-net"
 CURL_IMAGE="${CURL_IMAGE:-curlimages/curl:8.11.1}"
@@ -54,20 +56,26 @@ assert_not_contains() {
     echo "  PASS: ${label}"
 }
 
-echo "=== 1. Running Rust unit tests (cargo test --workspace) against PHP ${PHP_VERSION} ==="
-docker build \
-    -f "${ROOT_DIR}/docker/Dockerfile.runtime" \
-    --build-arg "PHP_VERSION=${PHP_VERSION}" \
-    --target test \
-    "${ROOT_DIR}"
+if [ "${SKIP_BUILD}" != "1" ]; then
+    echo "=== 1. Running Rust unit tests (cargo test --workspace) against PHP ${PHP_VERSION} ==="
+    docker build \
+        -f "${ROOT_DIR}/docker/Dockerfile.runtime" \
+        --build-arg "PHP_VERSION=${PHP_VERSION}" \
+        --build-arg "ENABLE_PGO=${ENABLE_PGO}" \
+        --target test \
+        "${ROOT_DIR}"
 
-echo ""
-echo "=== 2. Building hardened runtime image (${IMG}) ==="
-docker build \
-    -f "${ROOT_DIR}/docker/Dockerfile.runtime" \
-    --build-arg "PHP_VERSION=${PHP_VERSION}" \
-    -t "${IMG}" \
-    "${ROOT_DIR}"
+    echo ""
+    echo "=== 2. Building hardened runtime image (${IMG}) ==="
+    docker build \
+        -f "${ROOT_DIR}/docker/Dockerfile.runtime" \
+        --build-arg "PHP_VERSION=${PHP_VERSION}" \
+        --build-arg "ENABLE_PGO=${ENABLE_PGO}" \
+        -t "${IMG}" \
+        "${ROOT_DIR}"
+else
+    echo "=== 1-2. Skipping Docker build (SKIP_BUILD=1, using existing ${IMG}) ==="
+fi
 
 docker rm -f m1-app m1-expose m1-broken >/dev/null 2>&1 || true
 docker network rm "${NET_NAME}" >/dev/null 2>&1 || true

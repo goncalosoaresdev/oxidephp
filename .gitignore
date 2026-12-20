@@ -7,7 +7,8 @@
 .env.*
 !.env.example
 
-# Temporary & log files
+# Temporary, benchmark output & log files
+benchmarks/results/
 *.log
 *.tmp
 *.pid
