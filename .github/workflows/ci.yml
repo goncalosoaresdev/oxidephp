@@ -18,7 +18,7 @@ jobs:
     name: Lint (Shell & PHP Syntax)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Check shell script syntax
         run: |
@@ -48,7 +48,7 @@ jobs:
           - php: "8.4"
             laravel: "13"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: docker/setup-buildx-action@v3
 
