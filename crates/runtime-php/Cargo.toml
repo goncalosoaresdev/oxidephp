@@ -1,8 +1,11 @@
 [package]
 name = "runtime-php"
+description = "ZTS PHP worker pool, multipart upload parser, lazy Laravel hydration, and Tokio async I/O bridge"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
 [dependencies]
 anyhow.workspace = true

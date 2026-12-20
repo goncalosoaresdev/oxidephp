@@ -1,6 +1,8 @@
 # rust-php-runtime
 
 [![CI](https://github.com/goncalosoaresdev/rust-php-runtime/actions/workflows/ci.yml/badge.svg)](https://github.com/goncalosoaresdev/rust-php-runtime/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![PHP Versions](https://img.shields.io/badge/PHP-8.2%20--%208.6-777BB4.svg)](#supported-versions--bundled-extensions)
 
 High-performance HTTP application server for **PHP** and **Laravel**, built in **Rust** (Tokio + Hyper HTTP/1.1 & HTTP/2) with an embedded, PGO-optimized **ZTS `libphp`** engine.
 
@@ -131,3 +133,16 @@ PHP_VERSION=8.3 ./scripts/verify-milestone1.sh
 # Verify full PHP 8.2–8.6 and Laravel 12–13 compatibility matrix
 ./scripts/verify-matrix.sh
 ```
+
+---
+
+## Contributing & Community
+
+Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) and our [Code of Conduct](CODE_OF_CONDUCT.md) before opening a pull request.
+
+- **Security issues**: Please report vulnerabilities privately per [SECURITY.md](SECURITY.md).
+- **Changelog**: See [CHANGELOG.md](CHANGELOG.md).
+
+## License
+
+Licensed under the [MIT License](LICENSE).

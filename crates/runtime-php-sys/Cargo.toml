@@ -1,8 +1,11 @@
 [package]
 name = "runtime-php-sys"
+description = "Low-level C SAPI bridge and FFI bindings for embedded ZTS libphp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
 [build-dependencies]
 cc.workspace = true

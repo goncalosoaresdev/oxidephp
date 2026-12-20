@@ -1,8 +1,11 @@
 [package]
 name = "runtime-http"
+description = "Hyper HTTP/1.1 & HTTP/2 server, edge cache, compression, and static asset layer for rust-php-runtime"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
 [dependencies]
 anyhow.workspace = true

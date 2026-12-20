@@ -11,7 +11,12 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-authors = ["Runtime Contributors"]
+authors = ["Gonçalo Soares", "rust-php-runtime contributors"]
+repository = "https://github.com/goncalosoaresdev/rust-php-runtime"
+homepage = "https://github.com/goncalosoaresdev/rust-php-runtime"
+readme = "README.md"
+keywords = ["php", "laravel", "http", "runtime", "libphp"]
+categories = ["web-programming::http-server"]
 
 [workspace.dependencies]
 anyhow = "1.0"

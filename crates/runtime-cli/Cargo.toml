@@ -1,8 +1,11 @@
 [package]
 name = "runtime-cli"
+description = "CLI entrypoint for rust-php-runtime (Rust + embedded ZTS libphp HTTP server)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
 [[bin]]
 name = "runtime"

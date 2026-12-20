@@ -1,0 +1,64 @@
+name: Bug Report
+description: Report a bug, crash, memory leak, or compatibility issue
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! For security vulnerabilities, please use private reporting in [SECURITY.md](../../blob/main/SECURITY.md) instead of a public issue.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear summary of the bug and what you expected to happen.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: php_version
+    attributes:
+      label: PHP Version
+      options:
+        - "8.2"
+        - "8.3"
+        - "8.4"
+        - "8.5"
+        - "8.6"
+        - "Other"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: worker_mode
+    attributes:
+      label: Worker Mode
+      options:
+        - "laravel-worker.php (Sync Laravel)"
+        - "laravel-async-worker.php (Fiber Async Laravel)"
+        - "Custom PHP worker (runtime_handle_request)"
+        - "Custom Fiber PHP worker (runtime_poll_event)"
+    validations:
+      required: true
+
+  - type: input
+    id: framework_version
+    attributes:
+      label: Framework / Package Version (if applicable)
+      placeholder: "e.g. Laravel 13.48.0"
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction Steps
+      description: Minimal route, worker snippet, or curl command to reproduce the issue.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs & /_runtime/stats Output
+      render: shell
+      description: Paste container logs or `/_runtime/stats` JSON (redact any secrets).
