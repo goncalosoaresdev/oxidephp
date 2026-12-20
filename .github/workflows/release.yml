@@ -30,8 +30,14 @@ jobs:
       image_name: ${{ steps.set.outputs.image_name }}
     steps:
       - id: set
+        env:
+          INPUT_PHP_VERSIONS: ${{ inputs.php_versions }}
         run: |
-          VERSIONS='${{ inputs.php_versions || ''["8.2","8.3","8.4","8.5","8.6"]'' }}'
+          if [ -n "${INPUT_PHP_VERSIONS}" ]; then
+            VERSIONS="${INPUT_PHP_VERSIONS}"
+          else
+            VERSIONS='["8.2","8.3","8.4","8.5","8.6"]'
+          fi
           echo "php_versions=${VERSIONS}" >> "$GITHUB_OUTPUT"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             echo "release_tag=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
