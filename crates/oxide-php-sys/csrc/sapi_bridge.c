@@ -630,6 +630,81 @@ static inline void disarm_request_timeout(const WorkerTls *w) {
     }
 }
 
+typedef struct {
+    RuntimeHeader stack[32];
+    RuntimeHeader *items;
+    size_t len;
+    size_t cap;
+    zend_string *tmp_vals[64];
+    size_t tmp_vals_len;
+} ExtractedHeaders;
+
+static void extracted_headers_push(ExtractedHeaders *out, zend_string *key, zval *val) {
+    if (out->len >= out->cap) {
+        size_t next_cap = out->cap * 2;
+        RuntimeHeader *grown = (RuntimeHeader *)malloc(next_cap * sizeof(RuntimeHeader));
+        if (!grown) {
+            return;
+        }
+        memcpy(grown, out->items, out->len * sizeof(RuntimeHeader));
+        if (out->items != out->stack) {
+            free(out->items);
+        }
+        out->items = grown;
+        out->cap = next_cap;
+    }
+    if (Z_TYPE_P(val) == IS_STRING) {
+        out->items[out->len].name = ZSTR_VAL(key);
+        out->items[out->len].name_len = ZSTR_LEN(key);
+        out->items[out->len].value = Z_STRVAL_P(val);
+        out->items[out->len].value_len = Z_STRLEN_P(val);
+        out->len++;
+    } else if (out->tmp_vals_len < 64) {
+        zend_string *s = zval_get_string(val);
+        out->tmp_vals[out->tmp_vals_len++] = s;
+        out->items[out->len].name = ZSTR_VAL(key);
+        out->items[out->len].name_len = ZSTR_LEN(key);
+        out->items[out->len].value = ZSTR_VAL(s);
+        out->items[out->len].value_len = ZSTR_LEN(s);
+        out->len++;
+    }
+}
+
+static void extract_php_headers(HashTable *hdr_ht, ExtractedHeaders *out) {
+    out->items = out->stack;
+    out->len = 0;
+    out->cap = 32;
+    out->tmp_vals_len = 0;
+
+    if (!hdr_ht) {
+        return;
+    }
+    zend_string *key;
+    zval *val;
+    ZEND_HASH_FOREACH_STR_KEY_VAL(hdr_ht, key, val) {
+        if (!key) {
+            continue;
+        }
+        if (Z_TYPE_P(val) == IS_ARRAY) {
+            zval *item;
+            ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(val), item) {
+                extracted_headers_push(out, key, item);
+            } ZEND_HASH_FOREACH_END();
+        } else {
+            extracted_headers_push(out, key, val);
+        }
+    } ZEND_HASH_FOREACH_END();
+}
+
+static void free_extracted_headers(ExtractedHeaders *out) {
+    for (size_t i = 0; i < out->tmp_vals_len; i++) {
+        zend_string_release(out->tmp_vals[i]);
+    }
+    if (out->items != out->stack) {
+        free(out->items);
+    }
+}
+
 static void dispatch_retval_response(WorkerTls *w, zval *retval) {
     if (w->stream_active) {
         if (w->callbacks->finish_stream) {
@@ -666,94 +741,20 @@ static void dispatch_retval_response(WorkerTls *w, zval *retval) {
             }
         }
 
-        RuntimeHeader stack_headers[32];
-        RuntimeHeader *headers = stack_headers;
-        size_t headers_cap = 32;
-        size_t headers_len = 0;
-
-        zend_string *tmp_vals[64];
-        size_t tmp_vals_len = 0;
-
+        ExtractedHeaders eh;
         zval *z_headers = zend_hash_find(ht, g_k_headers);
-        if (z_headers && Z_TYPE_P(z_headers) == IS_ARRAY) {
-            zend_string *key;
-            zval *val;
-            ZEND_HASH_FOREACH_STR_KEY_VAL(Z_ARRVAL_P(z_headers), key, val) {
-                if (!key) {
-                    continue;
-                }
-                if (Z_TYPE_P(val) == IS_ARRAY) {
-                    zval *item;
-                    ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(val), item) {
-                        if (headers_len >= headers_cap) {
-                            size_t next_cap = headers_cap * 2;
-                            RuntimeHeader *grown = (RuntimeHeader *)malloc(next_cap * sizeof(RuntimeHeader));
-                            if (!grown) break;
-                            memcpy(grown, headers, headers_len * sizeof(RuntimeHeader));
-                            if (headers != stack_headers) free(headers);
-                            headers = grown;
-                            headers_cap = next_cap;
-                        }
-                        if (Z_TYPE_P(item) == IS_STRING) {
-                            headers[headers_len].name = ZSTR_VAL(key);
-                            headers[headers_len].name_len = ZSTR_LEN(key);
-                            headers[headers_len].value = Z_STRVAL_P(item);
-                            headers[headers_len].value_len = Z_STRLEN_P(item);
-                            headers_len++;
-                        } else if (tmp_vals_len < 64) {
-                            zend_string *s = zval_get_string(item);
-                            tmp_vals[tmp_vals_len++] = s;
-                            headers[headers_len].name = ZSTR_VAL(key);
-                            headers[headers_len].name_len = ZSTR_LEN(key);
-                            headers[headers_len].value = ZSTR_VAL(s);
-                            headers[headers_len].value_len = ZSTR_LEN(s);
-                            headers_len++;
-                        }
-                    } ZEND_HASH_FOREACH_END();
-                } else {
-                    if (headers_len >= headers_cap) {
-                        size_t next_cap = headers_cap * 2;
-                        RuntimeHeader *grown = (RuntimeHeader *)malloc(next_cap * sizeof(RuntimeHeader));
-                        if (!grown) break;
-                        memcpy(grown, headers, headers_len * sizeof(RuntimeHeader));
-                        if (headers != stack_headers) free(headers);
-                        headers = grown;
-                        headers_cap = next_cap;
-                    }
-                    if (Z_TYPE_P(val) == IS_STRING) {
-                        headers[headers_len].name = ZSTR_VAL(key);
-                        headers[headers_len].name_len = ZSTR_LEN(key);
-                        headers[headers_len].value = Z_STRVAL_P(val);
-                        headers[headers_len].value_len = Z_STRLEN_P(val);
-                        headers_len++;
-                    } else if (tmp_vals_len < 64) {
-                        zend_string *s = zval_get_string(val);
-                        tmp_vals[tmp_vals_len++] = s;
-                        headers[headers_len].name = ZSTR_VAL(key);
-                        headers[headers_len].name_len = ZSTR_LEN(key);
-                        headers[headers_len].value = ZSTR_VAL(s);
-                        headers[headers_len].value_len = ZSTR_LEN(s);
-                        headers_len++;
-                    }
-                }
-            } ZEND_HASH_FOREACH_END();
-        }
+        extract_php_headers((z_headers && Z_TYPE_P(z_headers) == IS_ARRAY) ? Z_ARRVAL_P(z_headers) : NULL, &eh);
 
         w->callbacks->send_response(
             w->rust_ctx,
             status,
-            headers,
-            headers_len,
+            eh.items,
+            eh.len,
             body,
             body_len
         );
 
-        for (size_t i = 0; i < tmp_vals_len; i++) {
-            zend_string_release(tmp_vals[i]);
-        }
-        if (headers != stack_headers) {
-            free(headers);
-        }
+        free_extracted_headers(&eh);
         if (tmp_body) {
             zend_string_release(tmp_body);
         }
@@ -833,6 +834,8 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_runtime_handle_request, 0, 1, _I
     ZEND_ARG_TYPE_INFO(0, handler, IS_CALLABLE, 0)
 ZEND_END_ARG_INFO()
 
+static void build_c_request_array(zval *req_arr, const RuntimeCRequest *creq);
+
 static PHP_FUNCTION(runtime_handle_request) {
     zend_fcall_info fci;
     zend_fcall_info_cache fcc;
@@ -856,19 +859,7 @@ static PHP_FUNCTION(runtime_handle_request) {
     }
 
     zval req_arr;
-    array_init_size(&req_arr, 7);
-    HashTable *req_ht = Z_ARRVAL(req_arr);
-
-    ht_set_interned_str(req_ht, g_k_method, creq.method, creq.method_len);
-    ht_set_interned_str(req_ht, g_k_uri, creq.uri, creq.uri_len);
-    ht_set_interned_str(req_ht, g_k_path, creq.path, creq.path_len);
-    ht_set_interned_str(req_ht, g_k_query, creq.query, creq.query_len);
-    ht_set_interned_str(req_ht, g_k_body, creq.body, creq.body_len);
-    ht_set_interned_str(req_ht, g_k_remote_addr, creq.remote_addr, creq.remote_addr_len);
-
-    zval hdr_arr;
-    kv_to_zval_array(&hdr_arr, creq.headers, creq.headers_len, 2);
-    zend_hash_add_new(req_ht, g_k_headers, &hdr_arr);
+    build_c_request_array(&req_arr, &creq);
 
     worker_out_reset(w);
     w->stream_active = 0;
@@ -1029,83 +1020,11 @@ static PHP_FUNCTION(runtime_stream_start) {
         status = 200;
     }
 
-    RuntimeHeader stack_headers[32];
-    RuntimeHeader *headers = stack_headers;
-    size_t headers_cap = 32;
-    size_t headers_len = 0;
-    zend_string *tmp_vals[64];
-    size_t tmp_vals_len = 0;
+    ExtractedHeaders eh;
+    extract_php_headers(hdr_ht, &eh);
 
-    if (hdr_ht) {
-        zend_string *key;
-        zval *val;
-        ZEND_HASH_FOREACH_STR_KEY_VAL(hdr_ht, key, val) {
-            if (!key) continue;
-            if (Z_TYPE_P(val) == IS_ARRAY) {
-                zval *item;
-                ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(val), item) {
-                    if (headers_len >= headers_cap) {
-                        size_t next_cap = headers_cap * 2;
-                        RuntimeHeader *grown = (RuntimeHeader *)malloc(next_cap * sizeof(RuntimeHeader));
-                        if (!grown) break;
-                        memcpy(grown, headers, headers_len * sizeof(RuntimeHeader));
-                        if (headers != stack_headers) free(headers);
-                        headers = grown;
-                        headers_cap = next_cap;
-                    }
-                    if (Z_TYPE_P(item) == IS_STRING) {
-                        headers[headers_len].name = ZSTR_VAL(key);
-                        headers[headers_len].name_len = ZSTR_LEN(key);
-                        headers[headers_len].value = Z_STRVAL_P(item);
-                        headers[headers_len].value_len = Z_STRLEN_P(item);
-                        headers_len++;
-                    } else if (tmp_vals_len < 64) {
-                        zend_string *s = zval_get_string(item);
-                        tmp_vals[tmp_vals_len++] = s;
-                        headers[headers_len].name = ZSTR_VAL(key);
-                        headers[headers_len].name_len = ZSTR_LEN(key);
-                        headers[headers_len].value = ZSTR_VAL(s);
-                        headers[headers_len].value_len = ZSTR_LEN(s);
-                        headers_len++;
-                    }
-                } ZEND_HASH_FOREACH_END();
-            } else {
-                if (headers_len >= headers_cap) {
-                    size_t next_cap = headers_cap * 2;
-                    RuntimeHeader *grown = (RuntimeHeader *)malloc(next_cap * sizeof(RuntimeHeader));
-                    if (!grown) break;
-                    memcpy(grown, headers, headers_len * sizeof(RuntimeHeader));
-                    if (headers != stack_headers) free(headers);
-                    headers = grown;
-                    headers_cap = next_cap;
-                }
-                if (Z_TYPE_P(val) == IS_STRING) {
-                    headers[headers_len].name = ZSTR_VAL(key);
-                    headers[headers_len].name_len = ZSTR_LEN(key);
-                    headers[headers_len].value = Z_STRVAL_P(val);
-                    headers[headers_len].value_len = Z_STRLEN_P(val);
-                    headers_len++;
-                } else if (tmp_vals_len < 64) {
-                    zend_string *s = zval_get_string(val);
-                    tmp_vals[tmp_vals_len++] = s;
-                    headers[headers_len].name = ZSTR_VAL(key);
-                    headers[headers_len].name_len = ZSTR_LEN(key);
-                    headers[headers_len].value = ZSTR_VAL(s);
-                    headers[headers_len].value_len = ZSTR_LEN(s);
-                    headers_len++;
-                }
-            }
-        } ZEND_HASH_FOREACH_END();
-    }
-
-    int ok = w->callbacks->start_stream(w->rust_ctx, (uint16_t)status, headers, headers_len);
-
-    for (size_t i = 0; i < tmp_vals_len; i++) {
-        zend_string_release(tmp_vals[i]);
-    }
-    if (headers != stack_headers) {
-        free(headers);
-    }
+    int ok = w->callbacks->start_stream(w->rust_ctx, (uint16_t)status, eh.items, eh.len);
+    free_extracted_headers(&eh);
 
     if (ok) {
         w->stream_active = 1;
@@ -1509,93 +1428,22 @@ static PHP_FUNCTION(runtime_finish_request) {
     }
     if (status < 100 || status > 599) status = 200;
 
-    RuntimeHeader stack_headers[32];
-    RuntimeHeader *headers = stack_headers;
-    size_t headers_cap = 32;
-    size_t headers_len = 0;
-    zend_string *tmp_vals[64];
-    size_t tmp_vals_len = 0;
-
-    if (hdr_ht) {
-        zend_string *key;
-        zval *val;
-        ZEND_HASH_FOREACH_STR_KEY_VAL(hdr_ht, key, val) {
-            if (!key) continue;
-            if (Z_TYPE_P(val) == IS_ARRAY) {
-                zval *item;
-                ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(val), item) {
-                    if (headers_len >= headers_cap) {
-                        size_t next_cap = headers_cap * 2;
-                        RuntimeHeader *grown = (RuntimeHeader *)malloc(next_cap * sizeof(RuntimeHeader));
-                        if (!grown) break;
-                        memcpy(grown, headers, headers_len * sizeof(RuntimeHeader));
-                        if (headers != stack_headers) free(headers);
-                        headers = grown;
-                        headers_cap = next_cap;
-                    }
-                    if (Z_TYPE_P(item) == IS_STRING) {
-                        headers[headers_len].name = ZSTR_VAL(key);
-                        headers[headers_len].name_len = ZSTR_LEN(key);
-                        headers[headers_len].value = Z_STRVAL_P(item);
-                        headers[headers_len].value_len = Z_STRLEN_P(item);
-                        headers_len++;
-                    } else if (tmp_vals_len < 64) {
-                        zend_string *s = zval_get_string(item);
-                        tmp_vals[tmp_vals_len++] = s;
-                        headers[headers_len].name = ZSTR_VAL(key);
-                        headers[headers_len].name_len = ZSTR_LEN(key);
-                        headers[headers_len].value = ZSTR_VAL(s);
-                        headers[headers_len].value_len = ZSTR_LEN(s);
-                        headers_len++;
-                    }
-                } ZEND_HASH_FOREACH_END();
-            } else {
-                if (headers_len >= headers_cap) {
-                    size_t next_cap = headers_cap * 2;
-                    RuntimeHeader *grown = (RuntimeHeader *)malloc(next_cap * sizeof(RuntimeHeader));
-                    if (!grown) break;
-                    memcpy(grown, headers, headers_len * sizeof(RuntimeHeader));
-                    if (headers != stack_headers) free(headers);
-                    headers = grown;
-                    headers_cap = next_cap;
-                }
-                if (Z_TYPE_P(val) == IS_STRING) {
-                    headers[headers_len].name = ZSTR_VAL(key);
-                    headers[headers_len].name_len = ZSTR_LEN(key);
-                    headers[headers_len].value = Z_STRVAL_P(val);
-                    headers[headers_len].value_len = Z_STRLEN_P(val);
-                    headers_len++;
-                } else if (tmp_vals_len < 64) {
-                    zend_string *s = zval_get_string(val);
-                    tmp_vals[tmp_vals_len++] = s;
-                    headers[headers_len].name = ZSTR_VAL(key);
-                    headers[headers_len].name_len = ZSTR_LEN(key);
-                    headers[headers_len].value = ZSTR_VAL(s);
-                    headers[headers_len].value_len = ZSTR_LEN(s);
-                    headers_len++;
-                }
-            }
-        } ZEND_HASH_FOREACH_END();
-    }
+    ExtractedHeaders eh;
+    extract_php_headers(hdr_ht, &eh);
 
     size_t mem_bytes = zend_memory_usage(false);
     int flags = w->callbacks->finish_request(
         w->rust_ctx,
         (uint64_t)req_id,
         (uint16_t)status,
-        headers,
-        headers_len,
+        eh.items,
+        eh.len,
         (const uint8_t *)body,
         body_len,
         mem_bytes
     );
 
-    for (size_t i = 0; i < tmp_vals_len; i++) {
-        zend_string_release(tmp_vals[i]);
-    }
-    if (headers != stack_headers) {
-        free(headers);
-    }
+    free_extracted_headers(&eh);
 
     if (flags & RUNTIME_AFTER_GC) {
         zend_gc_collect_cycles();
@@ -1656,74 +1504,8 @@ static PHP_FUNCTION(runtime_submit_http) {
         RETURN_LONG(0);
     }
 
-    RuntimeHeader stack_headers[32];
-    RuntimeHeader *headers = stack_headers;
-    size_t headers_cap = 32;
-    size_t headers_len = 0;
-    zend_string *tmp_vals[64];
-    size_t tmp_vals_len = 0;
-
-    if (hdr_ht) {
-        zend_string *key;
-        zval *val;
-        ZEND_HASH_FOREACH_STR_KEY_VAL(hdr_ht, key, val) {
-            if (!key) continue;
-            if (Z_TYPE_P(val) == IS_ARRAY) {
-                zval *item;
-                ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(val), item) {
-                    if (headers_len >= headers_cap) {
-                        size_t next_cap = headers_cap * 2;
-                        RuntimeHeader *grown = (RuntimeHeader *)malloc(next_cap * sizeof(RuntimeHeader));
-                        if (!grown) break;
-                        memcpy(grown, headers, headers_len * sizeof(RuntimeHeader));
-                        if (headers != stack_headers) free(headers);
-                        headers = grown;
-                        headers_cap = next_cap;
-                    }
-                    if (Z_TYPE_P(item) == IS_STRING) {
-                        headers[headers_len].name = ZSTR_VAL(key);
-                        headers[headers_len].name_len = ZSTR_LEN(key);
-                        headers[headers_len].value = Z_STRVAL_P(item);
-                        headers[headers_len].value_len = Z_STRLEN_P(item);
-                        headers_len++;
-                    } else if (tmp_vals_len < 64) {
-                        zend_string *s = zval_get_string(item);
-                        tmp_vals[tmp_vals_len++] = s;
-                        headers[headers_len].name = ZSTR_VAL(key);
-                        headers[headers_len].name_len = ZSTR_LEN(key);
-                        headers[headers_len].value = ZSTR_VAL(s);
-                        headers[headers_len].value_len = ZSTR_LEN(s);
-                        headers_len++;
-                    }
-                } ZEND_HASH_FOREACH_END();
-            } else {
-                if (headers_len >= headers_cap) {
-                    size_t next_cap = headers_cap * 2;
-                    RuntimeHeader *grown = (RuntimeHeader *)malloc(next_cap * sizeof(RuntimeHeader));
-                    if (!grown) break;
-                    memcpy(grown, headers, headers_len * sizeof(RuntimeHeader));
-                    if (headers != stack_headers) free(headers);
-                    headers = grown;
-                    headers_cap = next_cap;
-                }
-                if (Z_TYPE_P(val) == IS_STRING) {
-                    headers[headers_len].name = ZSTR_VAL(key);
-                    headers[headers_len].name_len = ZSTR_LEN(key);
-                    headers[headers_len].value = Z_STRVAL_P(val);
-                    headers[headers_len].value_len = Z_STRLEN_P(val);
-                    headers_len++;
-                } else if (tmp_vals_len < 64) {
-                    zend_string *s = zval_get_string(val);
-                    tmp_vals[tmp_vals_len++] = s;
-                    headers[headers_len].name = ZSTR_VAL(key);
-                    headers[headers_len].name_len = ZSTR_LEN(key);
-                    headers[headers_len].value = ZSTR_VAL(s);
-                    headers[headers_len].value_len = ZSTR_LEN(s);
-                    headers_len++;
-                }
-            }
-        } ZEND_HASH_FOREACH_END();
-    }
+    ExtractedHeaders eh;
+    extract_php_headers(hdr_ht, &eh);
 
     uint64_t op_id = w->callbacks->submit_http(
         w->rust_ctx,
@@ -1731,18 +1513,13 @@ static PHP_FUNCTION(runtime_submit_http) {
         method_len,
         url,
         url_len,
-        headers,
-        headers_len,
+        eh.items,
+        eh.len,
         (const uint8_t *)body,
         body_len
     );
 
-    for (size_t i = 0; i < tmp_vals_len; i++) {
-        zend_string_release(tmp_vals[i]);
-    }
-    if (headers != stack_headers) {
-        free(headers);
-    }
+    free_extracted_headers(&eh);
 
     RETURN_LONG((zend_long)op_id);
 }

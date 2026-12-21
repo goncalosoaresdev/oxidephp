@@ -12,13 +12,13 @@
 
 ## Verification
 
-- [ ] `bash -n scripts/*.sh benchmarks/*.sh` passes
+- [ ] `bash -n scripts/*.sh` passes
 - [ ] `php -l` passes on modified PHP workers
 - [ ] Rust unit tests (`cargo test --workspace`) pass
-- [ ] Integration checks (`scripts/verify-milestone1.sh` / `scripts/verify-matrix.sh`) pass
+- [ ] Integration checks (`scripts/verify-matrix.sh`) pass
 
 ## Checklist
 
 - [ ] Added or updated tests covering the change
 - [ ] Updated `README.md` / `CHANGELOG.md` if behavior or configuration changed
-- [ ] No secrets, `.env` files, or `benchmarks/results/` files committed
+- [ ] No secrets or `.env` files committed

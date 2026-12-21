@@ -22,7 +22,7 @@ jobs:
 
       - name: Check shell script syntax
         run: |
-          bash -n scripts/*.sh benchmarks/*.sh
+          bash -n scripts/*.sh
 
       - name: Check PHP worker syntax
         run: |
@@ -90,13 +90,7 @@ jobs:
             fi
           done
 
-      - name: Run security, stability & drain integration checks
-        env:
-          PHP_VERSION: ${{ matrix.php }}
-          SKIP_BUILD: "1"
-        run: ./scripts/verify-milestone1.sh
-
-      - name: Run PHP sync, SSE & Fiber async I/O checks
+      - name: Run PHP sync, SSE, Fiber & hardening checks
         env:
           SKIP_BUILD: "1"
           PHP_VERSIONS: ${{ matrix.php }}

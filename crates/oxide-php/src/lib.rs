@@ -62,7 +62,7 @@ pub fn detect_container_cpus() -> usize {
                     (quota_str.parse::<u64>(), period_str.parse::<u64>())
                 {
                     if quota > 0 && period > 0 {
-                        let cpus = ((quota + period - 1) / period) as usize;
+                        let cpus = quota.div_ceil(period) as usize;
                         return cpus.clamp(1, host_cpus);
                     }
                 }
@@ -985,7 +985,6 @@ fn populate_c_request(
         out.post_params_len = 0;
         out.uploaded_files = std::ptr::null();
         out.uploaded_files_len = 0;
-        out.is_form_urlencoded = 0;
         return;
     }
 
@@ -1113,7 +1112,6 @@ fn populate_c_request(
     out.post_params_len = c_post_params.len();
     out.uploaded_files = c_uploaded_files.as_ptr();
     out.uploaded_files_len = c_uploaded_files.len();
-    out.is_form_urlencoded = if is_form_urlencoded { 1 } else { 0 };
 }
 
 unsafe fn parse_c_headers(
@@ -1129,8 +1127,8 @@ unsafe fn parse_c_headers(
         if h.name.is_null() || h.value.is_null() {
             continue;
         }
-        let name_bytes = slice::from_raw_parts(h.name as *const u8, h.name_len);
-        let val_bytes = slice::from_raw_parts(h.value as *const u8, h.value_len);
+        let name_bytes = slice::from_raw_parts(h.name.cast::<u8>(), h.name_len);
+        let val_bytes = slice::from_raw_parts(h.value.cast::<u8>(), h.value_len);
         if let (Ok(hn), Ok(hv)) = (
             HeaderName::from_bytes(name_bytes),
             HeaderValue::from_bytes(val_bytes),
@@ -1367,7 +1365,7 @@ fn record_request_and_decide_housekeeping(state: &mut WorkerState, memory_bytes:
         return RUNTIME_AFTER_RECYCLE;
     }
 
-    if state.gc_interval > 0 && state.requests_on_worker % state.gc_interval == 0 {
+    if state.gc_interval > 0 && state.requests_on_worker.is_multiple_of(state.gc_interval) {
         state.stats.gc_runs.fetch_add(1, Ordering::Relaxed);
         return RUNTIME_AFTER_GC;
     }
@@ -1629,10 +1627,10 @@ unsafe extern "C" fn cb_submit_http(
     state.pending_io_ops += 1;
     state.stats.async_io_ops.fetch_add(1, Ordering::Relaxed);
 
-    let method_str = String::from_utf8_lossy(slice::from_raw_parts(method as *const u8, method_len))
+    let method_str = String::from_utf8_lossy(slice::from_raw_parts(method.cast::<u8>(), method_len))
         .into_owned();
     let url_str =
-        String::from_utf8_lossy(slice::from_raw_parts(url as *const u8, url_len)).into_owned();
+        String::from_utf8_lossy(slice::from_raw_parts(url.cast::<u8>(), url_len)).into_owned();
     let req_headers = parse_c_headers(headers, headers_len);
     let req_body = if !body.is_null() && body_len > 0 {
         Bytes::copy_from_slice(slice::from_raw_parts(body, body_len))
@@ -1727,7 +1725,7 @@ unsafe extern "C" fn cb_log_message(
     if message.is_null() || len == 0 {
         return;
     }
-    let msg = String::from_utf8_lossy(slice::from_raw_parts(message as *const u8, len));
+    let msg = String::from_utf8_lossy(slice::from_raw_parts(message.cast::<u8>(), len));
     if !rust_ctx.is_null() {
         let state = &*(rust_ctx as *const WorkerState);
         warn!(worker_id = state.worker_id, "[php] {}", msg.trim_end());
@@ -1828,7 +1826,6 @@ mod tests {
             post_params_len: 0,
             uploaded_files: std::ptr::null(),
             uploaded_files_len: 0,
-            is_form_urlencoded: 0,
         };
 
         // Pure PHP mode skips Laravel hydration completely
@@ -1886,7 +1883,6 @@ mod tests {
         assert_eq!(cookies, vec![("sid".to_string(), "xyz".to_string())]);
         assert_eq!(owned_header_keys, vec!["HTTP_X_CUSTOM_HEADER".to_string()]);
         assert!(creq.server_vars_len >= 14);
-        assert_eq!(creq.is_form_urlencoded, 1);
     }
 
     #[test]

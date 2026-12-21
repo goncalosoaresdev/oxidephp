@@ -2,10 +2,11 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-NET_NAME="runtime-matrix-verify-net"
+NET_NAME="oxidephp-verify-net"
 CURL_IMAGE="${CURL_IMAGE:-curlimages/curl:8.11.1}"
+TMP_DIR="$(mktemp -d)"
 
-# Officially supported PHP and Laravel matrix (as of Dec 2026)
+# Officially supported PHP and Laravel matrix
 PHP_VERSIONS="${PHP_VERSIONS-8.2 8.3 8.4 8.5 8.6}"
 LARAVEL_MATRIX="${LARAVEL_MATRIX-12:8.2 12:8.3 12:8.4 12:8.5 13:8.3 13:8.4 13:8.5 13:8.6}"
 ENABLE_PGO="${ENABLE_PGO:-1}"
@@ -14,8 +15,9 @@ SKIP_BUILD="${SKIP_BUILD:-0}"
 SUMMARY_LINES=()
 
 cleanup() {
-    docker rm -f matrix-mock-upstream matrix-test-app >/dev/null 2>&1 || true
+    docker rm -f matrix-mock-upstream matrix-test-app matrix-broken >/dev/null 2>&1 || true
     docker network rm "${NET_NAME}" >/dev/null 2>&1 || true
+    rm -rf "${TMP_DIR}"
 }
 trap cleanup EXIT
 
@@ -76,6 +78,154 @@ start_mock_upstream() {
         --listen 0.0.0.0:9000 \
         --mock-upstream-delay-ms 10 >/dev/null
     wait_ready matrix-mock-upstream "http://matrix-mock-upstream:9000/users/42"
+}
+
+assert_not_contains() {
+    local haystack="$1"
+    local needle="$2"
+    local ctx="$3"
+    if [[ "${haystack}" == *"${needle}"* ]]; then
+        echo "ASSERTION FAILED (${ctx}): did NOT expect '${needle}' in:"
+        echo "${haystack}"
+        return 1
+    fi
+}
+
+verify_hardening() {
+    local php_ver="$1"
+    local img="$2"
+
+    local hdir="${TMP_DIR}/hardening-${php_ver}"
+    mkdir -p "${hdir}/public/.well-known"
+    printf 'TOP_SECRET_OUTSIDE' > "${hdir}/outside_secret.txt"
+    printf 'APP_KEY=supersecret' > "${hdir}/public/.env"
+    printf '<?php echo "RAW_PHP_LEAK";' > "${hdir}/public/index.php"
+    printf 'ok-well-known' > "${hdir}/public/.well-known/health.txt"
+    printf 'body { color: #111; }' > "${hdir}/public/app.css"
+    ln -sf "${hdir}/outside_secret.txt" "${hdir}/public/escape.txt"
+    dd if=/dev/zero bs=1024 count=512 2>/dev/null | tr '\0' 'A' > "${hdir}/public/large.txt"
+
+    cat > "${hdir}/worker.php" <<'PHP'
+<?php
+declare(strict_types=1);
+$handler = static function (array $req): array {
+    $path = $req['path'];
+    $host = $req['headers']['host'] ?? 'no-host';
+    if ($path === '/api/cached/host') {
+        return ['status' => 200, 'headers' => ['content-type' => 'text/plain'], 'body' => "host={$host}"];
+    }
+    if ($path === '/api/cached/set-cookie') {
+        return ['status' => 200, 'headers' => ['content-type' => 'text/plain', 'set-cookie' => 'sid=abc; HttpOnly'], 'body' => 'cookie-body'];
+    }
+    if ($path === '/api/cached/vary-origin') {
+        return ['status' => 200, 'headers' => ['content-type' => 'text/plain', 'vary' => 'Origin'], 'body' => 'vary-body'];
+    }
+    if ($path === '/api/echo-len') {
+        return ['status' => 200, 'headers' => ['content-type' => 'text/plain'], 'body' => 'len=' . strlen($req['body'])];
+    }
+    if ($path === '/api/boom') {
+        throw new \RuntimeException('DB_PASSWORD=super_secret_do_not_leak');
+    }
+    if ($path === '/api/hang') {
+        while (true) { usleep(50000); }
+    }
+    if ($path === '/api/slow') {
+        usleep(700000);
+        return ['status' => 200, 'headers' => ['content-type' => 'text/plain'], 'body' => 'slow-completed'];
+    }
+    if ($path === '/api/large') {
+        return ['status' => 200, 'headers' => ['content-type' => 'text/plain'], 'body' => str_repeat('Hello OxidePHP compression! ', 100)];
+    }
+    return ['status' => 200, 'headers' => ['content-type' => 'text/plain'], 'body' => 'ok'];
+};
+while (oxide_handle_request($handler)) {}
+PHP
+
+    printf '<?php\nthrow new \\RuntimeException("broken boot");\n' > "${hdir}/broken.php"
+
+    # Fail-fast startup barrier on broken worker
+    docker rm -f matrix-broken >/dev/null 2>&1 || true
+    if docker run --name matrix-broken --rm \
+        -v "${hdir}/broken.php:/app/broken.php:ro" \
+        -e OXIDE_SCRIPT=/app/broken.php \
+        -e OXIDE_WORKERS=2 \
+        -e OXIDE_STARTUP_TIMEOUT=5 \
+        "${img}" >/dev/null 2>&1; then
+        echo "ASSERTION FAILED (php ${php_ver} startup barrier): expected non-zero exit"
+        return 1
+    fi
+
+    docker rm -f matrix-test-app >/dev/null 2>&1 || true
+    docker run -d --name matrix-test-app --network "${NET_NAME}" \
+        -v "${hdir}/worker.php:/app/h-worker.php:ro" \
+        -v "${hdir}/public:/var/www/public:ro" \
+        -v "${hdir}/outside_secret.txt:${hdir}/outside_secret.txt:ro" \
+        -e OXIDE_SCRIPT=/app/h-worker.php \
+        -e OXIDE_PUBLIC_DIR=/var/www/public \
+        -e OXIDE_WORKERS=2 \
+        -e OXIDE_ADMIN_LISTEN=0.0.0.0:9090 \
+        -e OXIDE_CACHE_PREFIXES=/api/cached \
+        -e OXIDE_MAX_BODY_BYTES=1024 \
+        -e OXIDE_REQUEST_TIMEOUT=2 \
+        -e OXIDE_DRAIN_TIMEOUT=10 \
+        "${img}" >/dev/null
+
+    wait_ready matrix-test-app "http://matrix-test-app:8080/healthz"
+
+    # HEAD healthz & body limit 413
+    assert_contains "$(curl_net -I "http://matrix-test-app:8080/healthz")" "200 OK" "php ${php_ver} HEAD /healthz"
+    assert_contains "$(curl_net -o /dev/null -w '%{http_code}' -X POST --data-binary "$(printf 'A%.0s' $(seq 1 2048))" "http://matrix-test-app:8080/api/echo-len")" "413" "php ${php_ver} 413 body limit"
+
+    # Edge cache security: Host partitioning, Authorization/Cookie/Set-Cookie/Vary bypass, q=0
+    local c_a1 c_a2 c_b1
+    c_a1="$(curl_net -i -H "Host: tenant-a.local" "http://matrix-test-app:8080/api/cached/host")"
+    c_a2="$(curl_net -i -H "Host: tenant-a.local" "http://matrix-test-app:8080/api/cached/host")"
+    c_b1="$(curl_net -i -H "Host: tenant-b.local" "http://matrix-test-app:8080/api/cached/host")"
+    assert_contains "${c_a1}" "x-oxide-cache: MISS" "php ${php_ver} tenant-a MISS"
+    assert_contains "${c_a2}" "x-oxide-cache: HIT" "php ${php_ver} tenant-a HIT"
+    assert_contains "${c_b1}" "x-oxide-cache: MISS" "php ${php_ver} tenant-b isolated"
+    assert_contains "${c_b1}" "host=tenant-b.local" "php ${php_ver} tenant-b body"
+    assert_not_contains "$(curl_net -i -H "Host: tenant-a.local" -H "Authorization: Bearer tok" "http://matrix-test-app:8080/api/cached/host")" "x-oxide-cache: HIT" "php ${php_ver} auth bypass"
+    assert_not_contains "$(curl_net -i -H "Host: tenant-a.local" -H "Cookie: sid=1" "http://matrix-test-app:8080/api/cached/host")" "x-oxide-cache: HIT" "php ${php_ver} cookie bypass"
+    curl_net "http://matrix-test-app:8080/api/cached/set-cookie" >/dev/null
+    assert_not_contains "$(curl_net -i "http://matrix-test-app:8080/api/cached/set-cookie")" "x-oxide-cache: HIT" "php ${php_ver} Set-Cookie uncached"
+    curl_net "http://matrix-test-app:8080/api/cached/vary-origin" >/dev/null
+    assert_not_contains "$(curl_net -i "http://matrix-test-app:8080/api/cached/vary-origin")" "x-oxide-cache: HIT" "php ${php_ver} Vary uncached"
+    assert_contains "$(curl_net -sI -H "Accept-Encoding: zstd;q=0, gzip;q=1" "http://matrix-test-app:8080/api/large")" "content-encoding: gzip" "php ${php_ver} q=0 fallback"
+
+    # Hardened static serving (dotfiles, symlink, .php blocked; .well-known, ETag 304, streaming allowed)
+    assert_not_contains "$(curl_net "http://matrix-test-app:8080/.env")" "APP_KEY" "php ${php_ver} dotfile blocked"
+    assert_not_contains "$(curl_net "http://matrix-test-app:8080/escape.txt")" "TOP_SECRET" "php ${php_ver} symlink blocked"
+    assert_not_contains "$(curl_net "http://matrix-test-app:8080/index.php")" "RAW_PHP_LEAK" "php ${php_ver} php static blocked"
+    assert_contains "$(curl_net "http://matrix-test-app:8080/.well-known/health.txt")" "ok-well-known" "php ${php_ver} .well-known allowed"
+    local etag
+    etag="$(curl_net -sI "http://matrix-test-app:8080/app.css" | grep -i '^etag:' | sed -E 's/^[Ee][Tt][Aa][Gg]:[[:space:]]*//' | tr -d '\r')"
+    assert_contains "$(curl_net -o /dev/null -w '%{http_code}' -H "If-None-Match: ${etag}" "http://matrix-test-app:8080/app.css")" "304" "php ${php_ver} static 304"
+    assert_contains "$(curl_net "http://matrix-test-app:8080/large.txt" | wc -c | tr -d ' ')" "524288" "php ${php_ver} static stream 512KiB"
+
+    # 500 error hiding + 504 watchdog timeout + recovery
+    local boom
+    boom="$(curl_net -i "http://matrix-test-app:8080/api/boom")"
+    assert_contains "${boom}" "500 Internal Server Error" "php ${php_ver} 500 status"
+    assert_not_contains "${boom}" "DB_PASSWORD" "php ${php_ver} 500 hides secret"
+    assert_contains "$(curl_net -o /dev/null -w '%{http_code}' --max-time 6 "http://matrix-test-app:8080/api/hang")" "504" "php ${php_ver} 504 timeout"
+    assert_contains "$(curl_net "http://matrix-test-app:8080/api/echo-len")" "len=0" "php ${php_ver} worker recovery"
+
+    # Graceful SIGTERM drain
+    curl_net "http://matrix-test-app:8080/api/slow" > "${hdir}/slow.out" &
+    local slow_pid=$!
+    sleep 0.2
+    docker kill -s SIGTERM matrix-test-app >/dev/null
+    wait "${slow_pid}"
+    assert_contains "$(cat "${hdir}/slow.out")" "slow-completed" "php ${php_ver} SIGTERM drain"
+    local exit_code
+    exit_code="$(docker wait matrix-test-app)"
+    if [ "${exit_code}" != "0" ]; then
+        echo "ASSERTION FAILED (php ${php_ver} SIGTERM exit): expected 0, got ${exit_code}"
+        docker logs matrix-test-app || true
+        return 1
+    fi
+    docker rm -f matrix-test-app >/dev/null 2>&1 || true
 }
 
 verify_php_version() {
@@ -180,7 +330,10 @@ verify_php_version() {
     assert_no_php_errors matrix-test-app "PHP ${php_ver} async fiber worker"
     docker rm -f matrix-test-app >/dev/null
 
-    SUMMARY_LINES+=("PASS | PHP ${exact_php} | sync + cache + zstd/gzip + SSE + Fibers/Tokio | ${img}")
+    # 4. Verify Hardening (startup barrier, 413, cache security, static files, 500 hiding, 504 timeout, SIGTERM drain)
+    verify_hardening "${php_ver}" "${img}"
+
+    SUMMARY_LINES+=("PASS | PHP ${exact_php} | sync + cache + zstd/gzip + SSE + Fibers/Tokio + hardening | ${img}")
     echo ">>> PASS: PHP ${exact_php}"
 }
 

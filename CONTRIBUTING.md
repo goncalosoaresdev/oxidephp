@@ -18,13 +18,10 @@ All builds, Rust unit tests, and PHP/Laravel integration checks run inside Docke
 ### Running Tests Locally
 
 ```bash
-# 1. Run Rust workspace unit tests + 11 security/stability/drain integration checks
-PHP_VERSION=8.3 ./scripts/verify-milestone1.sh
+# 1. Run Rust workspace unit tests against PHP 8.3
+docker build -f docker/Dockerfile.runtime --build-arg PHP_VERSION=8.3 --build-arg ENABLE_PGO=0 --target test .
 
-# 2. Fast iteration without PGO (skips PHP profile-guided rebuilds)
-PHP_VERSION=8.3 ENABLE_PGO=0 ./scripts/verify-milestone1.sh
-
-# 3. Verify PHP sync, SSE, Fiber async I/O & Laravel integration
+# 2. Verify PHP 8.3 (sync, SSE, Fiber, hardening) & Laravel 13 integration
 PHP_VERSIONS="8.3" LARAVEL_MATRIX="13:8.3" ENABLE_PGO=0 ./scripts/verify-matrix.sh
 ```
 
@@ -32,7 +29,7 @@ PHP_VERSIONS="8.3" LARAVEL_MATRIX="13:8.3" ENABLE_PGO=0 ./scripts/verify-matrix.
 
 ```bash
 # Shell scripts
-bash -n scripts/*.sh benchmarks/*.sh
+bash -n scripts/*.sh
 
 # PHP worker scripts
 docker run --rm -v "$(pwd):/src:ro" php:8.3-cli-alpine sh -c \
@@ -45,9 +42,8 @@ docker run --rm -v "$(pwd):/src:ro" php:8.3-cli-alpine sh -c \
 2. Keep pull requests focused and small when possible.
 3. Add unit or integration tests covering your change:
    - Rust tests belong in the relevant crate under `crates/*/src/`.
-   - End-to-end runtime security/stability checks belong in `scripts/verify-milestone1.sh`.
-4. Avoid committing generated benchmark outputs (`benchmarks/results/` is gitignored).
-5. Ensure CI passes on your PR (`Lint` + `Build, Unit Tests & Integration` across PHP 8.2, 8.3, and 8.4).
+   - End-to-end runtime security, stability, and Laravel checks belong in `scripts/verify-matrix.sh`.
+4. Ensure CI passes on your PR (`Lint` + `Build, Unit Tests & Integration` across PHP 8.2, 8.3, and 8.4).
 
 ## Architecture Overview
 

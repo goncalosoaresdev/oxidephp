@@ -255,11 +255,6 @@ struct RuntimeStatsResponse {
     in_flight: usize,
 }
 
-pub async fn serve(pool: WorkerPool, config: HttpServerConfig) -> Result<()> {
-    let shutdown = ShutdownSignal::install()?;
-    serve_with_shutdown(pool, config, shutdown).await
-}
-
 /// Pre-installed OS signal listener for SIGINT and SIGTERM.
 /// Must be created BEFORE `WorkerPool::start()` (`zend_signal_startup`) so PHP's
 /// Zend signal subsystem snapshots Tokio's signal handlers rather than `SIG_DFL`.
@@ -1042,10 +1037,10 @@ fn determine_cache_ttl(
 
     // Never cache responses that set cookies or vary on unsupported headers (or `*`)
     for (k, v) in &resp.headers {
-        if k == &header::SET_COOKIE {
+        if k == header::SET_COOKIE {
             return None;
         }
-        if k == &header::VARY {
+        if k == header::VARY {
             let Ok(vary_str) = v.to_str() else {
                 return None;
             };
@@ -1067,7 +1062,7 @@ fn determine_cache_ttl(
     let mut max_age: Option<u64> = None;
 
     for (k, v) in &resp.headers {
-        if k != &header::CACHE_CONTROL {
+        if k != header::CACHE_CONTROL {
             continue;
         }
         has_cc = true;
@@ -1123,7 +1118,7 @@ fn build_cache_entry(response: PhpResponse, ttl: Duration) -> CachedEntry {
     let etag = response
         .headers
         .iter()
-        .find(|(k, _)| k == &header::ETAG)
+        .find(|(k, _)| k == header::ETAG)
         .map(|(_, v)| v.clone());
     let compressible = is_compressible(&response);
 
@@ -1385,10 +1380,10 @@ fn is_compressible(resp: &PhpResponse) -> bool {
     }
     let mut compressible_ct = true;
     for (k, v) in &resp.headers {
-        if k == &header::CONTENT_ENCODING {
+        if k == header::CONTENT_ENCODING {
             return false;
         }
-        if k == &header::CONTENT_TYPE {
+        if k == header::CONTENT_TYPE {
             if let Ok(s) = v.to_str() {
                 let ct = s.to_ascii_lowercase();
                 compressible_ct = ct.starts_with("application/json")
@@ -1557,31 +1552,6 @@ fn guess_mime(path: &Path) -> &'static str {
         "html" => "text/html; charset=utf-8",
         "woff2" => "font/woff2",
         _ => "application/octet-stream",
-    }
-}
-
-async fn shutdown_future() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut sig) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            sig.recv().await;
-        } else {
-            std::future::pending::<()>().await;
-        }
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
     }
 }
 

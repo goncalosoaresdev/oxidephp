@@ -82,7 +82,6 @@ typedef struct {
     size_t post_params_len;
     const RuntimeUploadedFile *uploaded_files;
     size_t uploaded_files_len;
-    int is_form_urlencoded;
 } RuntimeCRequest;
 
 typedef struct {

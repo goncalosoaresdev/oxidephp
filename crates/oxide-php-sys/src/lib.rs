@@ -79,7 +79,6 @@ pub struct RuntimeCRequest {
     pub post_params_len: usize,
     pub uploaded_files: *const RuntimeUploadedFile,
     pub uploaded_files_len: usize,
-    pub is_form_urlencoded: c_int,
 }
 
 #[repr(C)]

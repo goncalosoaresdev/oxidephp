@@ -116,8 +116,7 @@ docker/
   Dockerfile.laravel-app.example      # Drop-in Dockerfile for existing Laravel apps
   docker-compose.laravel.example.yml  # Local Docker Compose test harness
 scripts/
-  verify-milestone1.sh  # Unit tests + 11 security/stability/drain integration checks
-  verify-matrix.sh      # Multi-version PHP (8.2–8.6) & Laravel (12–13) matrix verification
+  verify-matrix.sh      # End-to-end PHP (8.2–8.6), hardening & Laravel (12–13) verification
 ```
 
 ---
@@ -127,8 +126,11 @@ scripts/
 All builds and tests run inside Docker (no local Rust or PHP toolchain required):
 
 ```bash
-# Run Rust unit tests + 11 production-readiness integration checks
-PHP_VERSION=8.3 ./scripts/verify-milestone1.sh
+# Run Rust workspace unit tests against PHP 8.3
+docker build -f docker/Dockerfile.runtime --build-arg PHP_VERSION=8.3 --target test .
+
+# Verify PHP 8.3 (sync, SSE, Fiber, hardening) + Laravel 13
+PHP_VERSIONS="8.3" LARAVEL_MATRIX="13:8.3" ./scripts/verify-matrix.sh
 
 # Verify full PHP 8.2–8.6 and Laravel 12–13 compatibility matrix
 ./scripts/verify-matrix.sh

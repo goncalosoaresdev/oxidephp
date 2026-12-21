@@ -68,13 +68,7 @@ jobs:
             ENABLE_PGO=${{ inputs.enable_pgo || '1' }}
           cache-from: type=gha,scope=matrix-pgo-php-${{ matrix.php }}
 
-      - name: Verify Milestone 1 hardening checks
-        env:
-          PHP_VERSION: ${{ matrix.php }}
-          SKIP_BUILD: "1"
-        run: ./scripts/verify-milestone1.sh
-
-      - name: Verify PHP & Laravel ${{ matrix.laravel }}
+      - name: Verify PHP, hardening & Laravel ${{ matrix.laravel }}
         run: |
           SKIP_BUILD=1 PHP_VERSIONS="${{ matrix.php }}" LARAVEL_MATRIX="" ./scripts/verify-matrix.sh
           PHP_VERSIONS="" LARAVEL_MATRIX="${{ matrix.laravel }}:${{ matrix.php }}" ./scripts/verify-matrix.sh
