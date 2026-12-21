@@ -35,7 +35,7 @@ No PHP-FPM, no Nginx/Caddy sidecar, and no Laravel Octane required — a single 
 | **PHP (ZTS)** | `8.2`, `8.3`, `8.4`, `8.5`, `8.6` |
 | **Laravel** | `12.x` (PHP `8.2–8.5`), `13.x` (PHP `8.3–8.6`) |
 
-**Bundled PHP Extensions:** `pdo_mysql`, `mysqli` (`mysqlnd`), `pdo_sqlite`, `redis` (`phpredis`), `zip`, `soap`, `intl`, `exif`, `sockets`, `bcmath`, `curl`, `mbstring`, `openssl`, `fileinfo`, `xml`, `dom`, `simplexml`, `pcntl`, `session`, `zlib`, `Zend OPcache`.
+**Bundled PHP Extensions:** `pdo_mysql`, `mysqli` (`mysqlnd`), `pdo_sqlite`, `redis` (`phpredis`), `sodium` (+ `argon2i`/`argon2id` password hashing), `zip`, `soap`, `intl`, `exif`, `sockets`, `bcmath`, `curl`, `mbstring`, `openssl`, `fileinfo`, `xml`, `dom`, `simplexml`, `pcntl`, `session`, `zlib`, `Zend OPcache`.
 
 ---
 

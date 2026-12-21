@@ -24,9 +24,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     ca-certificates \
     clang \
+    libargon2-dev \
     libcurl4-openssl-dev \
     libicu-dev \
     libonig-dev \
+    libsodium-dev \
     libsqlite3-dev \
     libssl-dev \
     libxml2-dev \
@@ -72,6 +74,8 @@ RUN mkdir -p /usr/src/php \
         --enable-xml \
         --enable-dom \
         --with-openssl \
+        --with-password-argon2 \
+        --with-sodium \
         --with-zlib \
         --with-curl \
         --with-zip \
@@ -154,9 +158,11 @@ FROM debian:${DEBIAN_SUITE}-slim AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    libargon2-1 \
     libcurl4 \
     libicu72 \
     libonig5 \
+    libsodium23 \
     libsqlite3-0 \
     libssl3 \
     libxml2 \

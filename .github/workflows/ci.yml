@@ -104,16 +104,28 @@ jobs:
             CARGO_CGU=16
           cache-from: type=registry,ref=${{ steps.meta.outputs.cache_ref }}
 
-      - name: Verify bundled PHP extensions
+      - name: Verify bundled PHP extensions & Argon2id
         run: |
           EXTS="$(docker run --rm --entrypoint /usr/local/bin/php "oxidephp:php${{ matrix.php }}" -r 'echo implode(",", get_loaded_extensions());')"
           echo "Loaded extensions: ${EXTS}"
-          for ext in pdo_mysql mysqli pdo_sqlite redis zip soap intl exif sockets "Zend OPcache"; do
+          for ext in pdo_mysql mysqli pdo_sqlite redis sodium zip soap intl exif sockets "Zend OPcache"; do
             if [[ ",${EXTS}," != *",${ext},"* ]]; then
               echo "ERROR: Missing expected PHP extension: ${ext}"
               exit 1
             fi
           done
+          docker run --rm --entrypoint /usr/local/bin/php "oxidephp:php${{ matrix.php }}" -r '
+            if (!defined("PASSWORD_ARGON2ID") || !in_array("argon2id", password_algos(), true)) {
+              fwrite(STDERR, "ERROR: Argon2id password support missing\n");
+              exit(1);
+            }
+            $h = password_hash("oxidephp-test", PASSWORD_ARGON2ID);
+            if (!password_verify("oxidephp-test", $h)) {
+              fwrite(STDERR, "ERROR: Argon2id password_verify failed\n");
+              exit(1);
+            }
+            echo "Argon2id OK: " . implode(",", password_algos()) . "\n";
+          '
 
       - name: Run PHP sync, SSE, Fiber & hardening checks
         env:
