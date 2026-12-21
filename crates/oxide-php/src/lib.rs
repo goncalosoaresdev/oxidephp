@@ -1,3 +1,5 @@
+mod redis;
+
 use anyhow::{anyhow, Context, Result};
 use arc_swap::ArcSwapOption;
 use bytes::{Bytes, BytesMut};
@@ -11,8 +13,9 @@ use oxide_php_sys::{
     RUNTIME_AFTER_GC, RUNTIME_AFTER_RECYCLE, RUNTIME_AMQP_ACK, RUNTIME_AMQP_ERROR,
     RUNTIME_AMQP_NACK, RUNTIME_AMQP_REJECT, RUNTIME_AMQP_REJECT_REQUEUE, RUNTIME_AMQP_REQUEUE,
     RUNTIME_AMQP_TIMEOUT, RUNTIME_EVENT_IO_DONE, RUNTIME_EVENT_REQUEST, RUNTIME_EVENT_SHUTDOWN,
-    RUNTIME_IO_KIND_HTTP, RUNTIME_IO_KIND_SLEEP,
+    RUNTIME_IO_KIND_HTTP, RUNTIME_IO_KIND_REDIS, RUNTIME_IO_KIND_SLEEP,
 };
+use redis::AsyncRedisPool;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fmt;
@@ -187,63 +190,74 @@ fn resolve_c_headers(src: &[(StrRef, StrRef)], arena: &str, dst: &mut Vec<Runtim
     }
 }
 
-fn percent_decode_ref(input: &str, arena: &mut String) -> StrRef {
+fn percent_decode_ref(input: &str, arena: &mut String, scratch: &mut Vec<u8>) -> StrRef {
     if memchr::memchr2(b'%', b'+', input.as_bytes()).is_none() {
         return StrRef::from_str(input);
     }
     let bytes = input.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
+    scratch.clear();
+    scratch.reserve(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
             b'+' => {
-                decoded.push(b' ');
+                scratch.push(b' ');
                 i += 1;
             }
             b'%' if i + 2 < bytes.len() => {
                 if let (Some(h), Some(l)) = (from_hex(bytes[i + 1]), from_hex(bytes[i + 2])) {
-                    decoded.push((h << 4) | l);
+                    scratch.push((h << 4) | l);
                     i += 3;
                 } else {
-                    decoded.push(b'%');
+                    scratch.push(b'%');
                     i += 1;
                 }
             }
             b => {
-                decoded.push(b);
+                scratch.push(b);
                 i += 1;
             }
         }
     }
     let start = arena.len();
-    match std::str::from_utf8(&decoded) {
+    match std::str::from_utf8(scratch) {
         Ok(s) => arena.push_str(s),
-        Err(_) => arena.push_str(&String::from_utf8_lossy(&decoded)),
+        Err(_) => arena.push_str(&String::from_utf8_lossy(scratch)),
     }
     StrRef::Arena(start, arena.len())
 }
 
-fn parse_cookies(raw: &str, arena: &mut String, out: &mut Vec<(StrRef, StrRef)>) {
+fn parse_cookies(
+    raw: &str,
+    arena: &mut String,
+    scratch: &mut Vec<u8>,
+    out: &mut Vec<(StrRef, StrRef)>,
+) {
     for part in raw.split(';') {
         let trimmed = part.trim();
         if let Some((k, v)) = trimmed.split_once('=') {
             out.push((
                 StrRef::from_str(k.trim()),
-                percent_decode_ref(v.trim(), arena),
+                percent_decode_ref(v.trim(), arena, scratch),
             ));
         }
     }
 }
 
-fn parse_urlencoded(raw: &str, arena: &mut String, out: &mut Vec<(StrRef, StrRef)>) {
+fn parse_urlencoded(
+    raw: &str,
+    arena: &mut String,
+    scratch: &mut Vec<u8>,
+    out: &mut Vec<(StrRef, StrRef)>,
+) {
     for pair in raw.split('&') {
         if pair.is_empty() {
             continue;
         }
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         out.push((
-            percent_decode_ref(k, arena),
-            percent_decode_ref(v, arena),
+            percent_decode_ref(k, arena, scratch),
+            percent_decode_ref(v, arena, scratch),
         ));
     }
 }
@@ -516,7 +530,8 @@ fn parse_multipart_form_data(
 #[cfg(test)]
 fn percent_decode(input: &str) -> String {
     let mut arena = String::new();
-    let r = percent_decode_ref(input, &mut arena);
+    let mut scratch = Vec::new();
+    let r = percent_decode_ref(input, &mut arena, &mut scratch);
     match r {
         StrRef::Direct(_, _) => input.to_string(),
         StrRef::Arena(s, e) => arena[s..e].to_string(),
@@ -782,6 +797,7 @@ struct WorkerState {
     io_rx: Receiver<IoCompletion>,
     tokio_handle: tokio::runtime::Handle,
     http_client: reqwest::Client,
+    redis_pool: AsyncRedisPool,
     amqp_publisher: Option<Arc<dyn AmqpPublisher>>,
 
     stats: Arc<PoolStats>,
@@ -796,6 +812,7 @@ struct WorkerState {
     active_stream_tx: Option<mpsc::Sender<Bytes>>,
     active_stream_permit: Option<OwnedSemaphorePermit>,
     response_sent: bool,
+    php_request_counted: bool,
 
     /* AMQP consumer mode state */
     current_amqp_job: Option<AmqpJob>,
@@ -813,7 +830,9 @@ struct WorkerState {
 
     /* Reusable lazy Laravel hydration staging buffers (zero per-request heap allocs) */
     decode_arena: String,
+    decode_scratch: Vec<u8>,
     custom_header_spans: Vec<(usize, usize)>,
+    server_var_refs: Vec<(StrRef, StrRef)>,
     query_params: Vec<(StrRef, StrRef)>,
     cookies: Vec<(StrRef, StrRef)>,
     post_params: Vec<(StrRef, StrRef)>,
@@ -868,6 +887,8 @@ impl WorkerPool {
             .timeout(Duration::from_secs(config.request_timeout_secs.max(1)))
             .build()
             .context("Failed to build shared async reqwest HTTP client")?;
+        let redis_pool =
+            AsyncRedisPool::new(Duration::from_secs(config.request_timeout_secs.max(1)));
 
         let workers = config.workers.max(1);
         let default_ini = concat!(
@@ -911,6 +932,7 @@ impl WorkerPool {
             let gc_interval = config.gc_interval;
             let handle_clone = tokio_handle.clone();
             let client_clone = http_client.clone();
+            let redis_clone = redis_pool.clone();
             let publisher_clone = config.amqp_publisher.clone();
 
             let handle = thread::Builder::new()
@@ -926,6 +948,7 @@ impl WorkerPool {
                         io_rx,
                         tokio_handle: handle_clone,
                         http_client: client_clone,
+                        redis_pool: redis_clone,
                         amqp_publisher: publisher_clone,
                         stats: Arc::clone(&stats_clone),
                         ready_tx: Some(ready_tx_clone),
@@ -937,6 +960,7 @@ impl WorkerPool {
                         active_stream_tx: None,
                         active_stream_permit: None,
                         response_sent: false,
+                        php_request_counted: false,
                         current_amqp_job: None,
                         amqp_outcome_sent: false,
                         amqp_channel_closed: false,
@@ -948,7 +972,9 @@ impl WorkerPool {
                         last_io_completion: None,
                         http_channel_closed: false,
                         decode_arena: String::with_capacity(1024),
+                        decode_scratch: Vec::with_capacity(256),
                         custom_header_spans: Vec::with_capacity(8),
+                        server_var_refs: Vec::with_capacity(24),
                         query_params: Vec::with_capacity(8),
                         cookies: Vec::with_capacity(8),
                         post_params: Vec::with_capacity(8),
@@ -975,6 +1001,7 @@ impl WorkerPool {
                         finish_request: Some(cb_finish_request),
                         submit_sleep: Some(cb_submit_sleep),
                         submit_http: Some(cb_submit_http),
+                        submit_redis: Some(cb_submit_redis),
                         next_amqp_delivery: Some(cb_next_amqp_delivery),
                         finish_amqp_delivery: Some(cb_finish_amqp_delivery),
                         publish_amqp: Some(cb_publish_amqp),
@@ -1285,7 +1312,9 @@ fn populate_c_request(
     req: &PhpRequest,
     needs_laravel_hydration: bool,
     decode_arena: &mut String,
+    decode_scratch: &mut Vec<u8>,
     custom_header_spans: &mut Vec<(usize, usize)>,
+    server_var_refs: &mut Vec<(StrRef, StrRef)>,
     query_params: &mut Vec<(StrRef, StrRef)>,
     cookies: &mut Vec<(StrRef, StrRef)>,
     post_params: &mut Vec<(StrRef, StrRef)>,
@@ -1298,14 +1327,6 @@ fn populate_c_request(
     c_uploaded_files: &mut Vec<RuntimeUploadedFile>,
     out: &mut RuntimeCRequest,
 ) {
-    c_headers.clear();
-    c_headers.reserve(req.headers.len());
-    for (name, value) in req.headers.iter() {
-        if let Ok(v) = value.to_str() {
-            push_c_header(c_headers, name.as_str(), v);
-        }
-    }
-
     let method_str = req.method.as_str();
     let path_str = req.uri.path();
     let query_str = req.uri.query().unwrap_or("");
@@ -1327,10 +1348,17 @@ fn populate_c_request(
     out.body_len = req.body.len();
     out.remote_addr = req.remote_addr.as_ptr() as *const c_char;
     out.remote_addr_len = req.remote_addr.len();
-    out.headers = c_headers.as_ptr();
-    out.headers_len = c_headers.len();
 
     if !needs_laravel_hydration {
+        c_headers.clear();
+        c_headers.reserve(req.headers.len());
+        for (name, value) in req.headers.iter() {
+            if let Ok(v) = value.to_str() {
+                push_c_header(c_headers, name.as_str(), v);
+            }
+        }
+        out.headers = c_headers.as_ptr();
+        out.headers_len = c_headers.len();
         out.server_vars = std::ptr::null();
         out.server_vars_len = 0;
         out.query_params = std::ptr::null();
@@ -1344,32 +1372,46 @@ fn populate_c_request(
         return;
     }
 
+    // Laravel hydration reads creq->server_vars directly; skip redundant c_headers pass.
+    out.headers = std::ptr::null();
+    out.headers_len = 0;
+
     decode_arena.clear();
     if decode_arena.capacity() > DECODE_ARENA_SHRINK_THRESHOLD {
         decode_arena.shrink_to(1024);
     }
+    if decode_scratch.capacity() > DECODE_ARENA_SHRINK_THRESHOLD {
+        decode_scratch.clear();
+        decode_scratch.shrink_to(256);
+    }
     custom_header_spans.clear();
+    server_var_refs.clear();
     query_params.clear();
     cookies.clear();
     post_params.clear();
     uploaded_files.clear();
     c_server_vars.clear();
 
-    // Pass 1: append all arena-backed strings (custom HTTP_* keys, decoded query/cookie/POST values)
-    // BEFORE taking any raw pointers into decode_arena in Pass 2.
+    // Single pass over req.headers: stage CGI server vars and arena-backed strings BEFORE
+    // taking any raw pointers into decode_arena.
     let mut host_header: Option<&str> = None;
     let mut forwarded_https = false;
     let mut is_form_urlencoded = false;
     let mut multipart_boundary: Option<String> = None;
 
+    server_var_refs.reserve(req.headers.len() + 2);
     for (name, value) in req.headers.iter() {
         let Ok(v) = value.to_str() else {
             continue;
         };
         let n = name.as_str();
+        let val_ref = StrRef::from_str(v);
         if *name == http::header::HOST {
             host_header = Some(v);
+            server_var_refs.push((StrRef::from_str("HTTP_HOST"), val_ref));
         } else if *name == http::header::CONTENT_TYPE {
+            server_var_refs.push((StrRef::from_str("CONTENT_TYPE"), val_ref));
+            server_var_refs.push((StrRef::from_str("HTTP_CONTENT_TYPE"), val_ref));
             if v.len() >= 33
                 && v.as_bytes()[..33].eq_ignore_ascii_case(b"application/x-www-form-urlencoded")
             {
@@ -1379,13 +1421,18 @@ fn populate_c_request(
             {
                 multipart_boundary = extract_multipart_boundary(v);
             }
-        } else if *name != http::header::CONTENT_LENGTH {
+        } else if *name == http::header::CONTENT_LENGTH {
+            server_var_refs.push((StrRef::from_str("CONTENT_LENGTH"), val_ref));
+            server_var_refs.push((StrRef::from_str("HTTP_CONTENT_LENGTH"), val_ref));
+        } else {
             if *name == http::header::COOKIE {
-                parse_cookies(v, decode_arena, cookies);
+                parse_cookies(v, decode_arena, decode_scratch, cookies);
             } else if n == "x-forwarded-proto" && v.trim().eq_ignore_ascii_case("https") {
                 forwarded_https = true;
             }
-            if static_cgi_header_key(n).is_none() {
+            if let Some(static_key) = static_cgi_header_key(n) {
+                server_var_refs.push((StrRef::from_str(static_key), val_ref));
+            } else {
                 let start = decode_arena.len();
                 decode_arena.push_str("HTTP_");
                 for b in n.bytes() {
@@ -1395,13 +1442,15 @@ fn populate_c_request(
                         decode_arena.push(b.to_ascii_uppercase() as char);
                     }
                 }
-                custom_header_spans.push((start, decode_arena.len()));
+                let end = decode_arena.len();
+                custom_header_spans.push((start, end));
+                server_var_refs.push((StrRef::Arena(start, end), val_ref));
             }
         }
     }
 
     if !query_str.is_empty() {
-        parse_urlencoded(query_str, decode_arena, query_params);
+        parse_urlencoded(query_str, decode_arena, decode_scratch, query_params);
     }
 
     if let Some(boundary) = multipart_boundary {
@@ -1416,16 +1465,16 @@ fn populate_c_request(
         }
     } else if is_form_urlencoded && !req.body.is_empty() {
         if let Ok(body_str) = std::str::from_utf8(&req.body) {
-            parse_urlencoded(body_str, decode_arena, post_params);
+            parse_urlencoded(body_str, decode_arena, decode_scratch, post_params);
         }
     }
 
-    // Pass 2: decode_arena is now frozen — safe to populate all C FFI pointer tables.
+    // decode_arena is now frozen — materialize all C FFI pointer tables in tight linear loops.
     let (server_name, server_port) = host_header
         .map(|h| parse_host_and_port(h, forwarded_https))
         .unwrap_or(("localhost", "8080"));
 
-    c_server_vars.reserve(req.headers.len() + 12);
+    c_server_vars.reserve(server_var_refs.len() + 11);
     push_c_header(c_server_vars, "REQUEST_METHOD", method_str);
     push_c_header(c_server_vars, "REQUEST_URI", uri_str);
     push_c_header(c_server_vars, "PATH_INFO", path_str);
@@ -1437,33 +1486,18 @@ fn populate_c_request(
     push_c_header(c_server_vars, "SCRIPT_NAME", "/index.php");
     push_c_header(c_server_vars, "PHP_SELF", "/index.php");
 
-    let mut has_host = false;
-    let mut custom_idx = 0usize;
-
-    for (name, value) in req.headers.iter() {
-        let Ok(v) = value.to_str() else {
-            continue;
-        };
-        let n = name.as_str();
-        if *name == http::header::HOST {
-            has_host = true;
-            push_c_header(c_server_vars, "HTTP_HOST", v);
-        } else if *name == http::header::CONTENT_TYPE {
-            push_c_header(c_server_vars, "CONTENT_TYPE", v);
-            push_c_header(c_server_vars, "HTTP_CONTENT_TYPE", v);
-        } else if *name == http::header::CONTENT_LENGTH {
-            push_c_header(c_server_vars, "CONTENT_LENGTH", v);
-            push_c_header(c_server_vars, "HTTP_CONTENT_LENGTH", v);
-        } else if let Some(static_key) = static_cgi_header_key(n) {
-            push_c_header(c_server_vars, static_key, v);
-        } else {
-            let (start, end) = custom_header_spans[custom_idx];
-            custom_idx += 1;
-            push_c_header(c_server_vars, &decode_arena[start..end], v);
-        }
+    for &(k, v) in server_var_refs.iter() {
+        let (kp, kl) = k.resolve(decode_arena);
+        let (vp, vl) = v.resolve(decode_arena);
+        c_server_vars.push(RuntimeHeader {
+            name: kp,
+            name_len: kl,
+            value: vp,
+            value_len: vl,
+        });
     }
 
-    if !has_host {
+    if host_header.is_none() {
         push_c_header(c_server_vars, "HTTP_HOST", "localhost");
     }
 
@@ -1571,13 +1605,16 @@ unsafe extern "C" fn cb_next_request(
                 state.active_stream_tx = None;
                 state.active_stream_permit = None;
                 state.response_sent = false;
+                state.php_request_counted = false;
                 let req = &state.current_job.as_ref().unwrap().request;
 
                 populate_c_request(
                     req,
                     needs_laravel_hydration != 0,
                     &mut state.decode_arena,
+                    &mut state.decode_scratch,
                     &mut state.custom_header_spans,
+                    &mut state.server_var_refs,
                     &mut state.query_params,
                     &mut state.cookies,
                     &mut state.post_params,
@@ -1619,7 +1656,19 @@ unsafe extern "C" fn cb_send_response(
     };
 
     if let Some(job) = state.current_job.take() {
-        let _ = job.respond_to.send(PhpExecutionOutput::Full(PhpResponse {
+        let Job {
+            respond_to,
+            _permit,
+            ..
+        } = job;
+        // Retain the concurrency permit until cb_after_request so backpressure accounts
+        // for post-response $kernel->terminate() / flush work while the client gets bytes immediately.
+        state.active_stream_permit = Some(_permit);
+        if !state.php_request_counted {
+            state.php_request_counted = true;
+            state.stats.php_requests.fetch_add(1, Ordering::Relaxed);
+        }
+        let _ = respond_to.send(PhpExecutionOutput::Full(PhpResponse {
             status,
             headers: resp_headers,
             body: body_bytes,
@@ -1653,6 +1702,10 @@ unsafe extern "C" fn cb_start_stream(
     state.response_sent = true;
     state.active_stream_tx = Some(chunk_tx);
     state.active_stream_permit = Some(_permit);
+    if !state.php_request_counted {
+        state.php_request_counted = true;
+        state.stats.php_requests.fetch_add(1, Ordering::Relaxed);
+    }
 
     let send_ok = respond_to
         .send(PhpExecutionOutput::Stream(PhpStreamResponse {
@@ -1751,7 +1804,11 @@ unsafe extern "C" fn cb_after_request(rust_ctx: *mut c_void, memory_bytes: usize
 
 fn record_request_and_decide_housekeeping(state: &mut WorkerState, memory_bytes: usize) -> c_int {
     state.requests_on_worker += 1;
-    state.stats.php_requests.fetch_add(1, Ordering::Relaxed);
+    if state.php_request_counted {
+        state.php_request_counted = false;
+    } else {
+        state.stats.php_requests.fetch_add(1, Ordering::Relaxed);
+    }
     state.stats.record_worker_memory(state.worker_id, memory_bytes);
     state
         .stats
@@ -1828,7 +1885,9 @@ fn emit_new_request(
         req_ref,
         needs_laravel_hydration,
         &mut state.decode_arena,
+        &mut state.decode_scratch,
         &mut state.custom_header_spans,
+        &mut state.server_var_refs,
         &mut state.query_params,
         &mut state.cookies,
         &mut state.post_params,
@@ -2129,6 +2188,80 @@ unsafe extern "C" fn cb_submit_http(
     op_id
 }
 
+unsafe extern "C" fn cb_submit_redis(
+    rust_ctx: *mut c_void,
+    url: *const c_char,
+    url_len: usize,
+    args: *const RuntimeHeader,
+    args_len: usize,
+) -> u64 {
+    let state = &mut *(rust_ctx as *mut WorkerState);
+    if args.is_null() || args_len == 0 {
+        return 0;
+    }
+    if state.pending_io_ops >= MAX_PENDING_IO_OPS {
+        warn!(
+            worker_id = state.worker_id,
+            max_pending_io_ops = MAX_PENDING_IO_OPS,
+            "Rejecting async Redis op: per-worker pending I/O limit reached"
+        );
+        return 0;
+    }
+
+    let url_str = if !url.is_null() && url_len > 0 {
+        String::from_utf8_lossy(slice::from_raw_parts(url.cast::<u8>(), url_len)).into_owned()
+    } else {
+        std::env::var("OXIDE_REDIS_URL").unwrap_or_default()
+    };
+
+    let raw_args = slice::from_raw_parts(args, args_len);
+    let mut cmd_args = Vec::with_capacity(args_len);
+    for a in raw_args {
+        if a.value.is_null() || a.value_len == 0 {
+            cmd_args.push(Bytes::new());
+        } else {
+            cmd_args.push(Bytes::copy_from_slice(slice::from_raw_parts(
+                a.value.cast::<u8>(),
+                a.value_len,
+            )));
+        }
+    }
+
+    let op_id = state.next_op_id;
+    state.next_op_id = state.next_op_id.wrapping_add(1).max(1);
+    state.pending_io_ops += 1;
+    state.stats.async_io_ops.fetch_add(1, Ordering::Relaxed);
+
+    let io_tx = state.io_tx.clone();
+    let redis_pool = state.redis_pool.clone();
+
+    state.tokio_handle.spawn(async move {
+        let comp = match redis_pool.execute(&url_str, &cmd_args).await {
+            Ok(resp_bytes) => IoCompletion {
+                op_id,
+                kind: RUNTIME_IO_KIND_REDIS,
+                ok: true,
+                http_status: 0,
+                http_headers: Vec::new(),
+                body: resp_bytes,
+                error: String::new(),
+            },
+            Err(err_msg) => IoCompletion {
+                op_id,
+                kind: RUNTIME_IO_KIND_REDIS,
+                ok: false,
+                http_status: 0,
+                http_headers: Vec::new(),
+                body: Bytes::new(),
+                error: err_msg,
+            },
+        };
+        let _ = io_tx.send(comp);
+    });
+
+    op_id
+}
+
 /* ---------------- AMQP Consumer & Publisher Callbacks ---------------- */
 
 fn populate_c_amqp_delivery(
@@ -2403,8 +2536,9 @@ mod tests {
         assert_eq!(percent_decode("%ZZ"), "%ZZ");
 
         let mut arena = String::new();
+        let mut scratch = Vec::new();
         let mut params = Vec::new();
-        parse_urlencoded("a=1&b=hello+world&empty=&noval", &mut arena, &mut params);
+        parse_urlencoded("a=1&b=hello+world&empty=&noval", &mut arena, &mut scratch, &mut params);
         assert_eq!(
             refs_to_strings(&params, &arena),
             vec![
@@ -2419,8 +2553,9 @@ mod tests {
     #[test]
     fn test_parse_cookies() {
         let mut arena = String::new();
+        let mut scratch = Vec::new();
         let mut cookies = Vec::new();
-        parse_cookies("session=abc%20123; theme=dark; malformed", &mut arena, &mut cookies);
+        parse_cookies("session=abc%20123; theme=dark; malformed", &mut arena, &mut scratch, &mut cookies);
         assert_eq!(
             refs_to_strings(&cookies, &arena),
             vec![
@@ -2452,7 +2587,9 @@ mod tests {
         };
 
         let mut decode_arena = String::new();
+        let mut decode_scratch = Vec::new();
         let mut custom_header_spans = Vec::new();
+        let mut server_var_refs = Vec::new();
         let mut query_params = Vec::new();
         let mut cookies = Vec::new();
         let mut post_params = Vec::new();
@@ -2495,7 +2632,9 @@ mod tests {
             &req,
             false,
             &mut decode_arena,
+            &mut decode_scratch,
             &mut custom_header_spans,
+            &mut server_var_refs,
             &mut query_params,
             &mut cookies,
             &mut post_params,
@@ -2517,7 +2656,9 @@ mod tests {
             &req,
             true,
             &mut decode_arena,
+            &mut decode_scratch,
             &mut custom_header_spans,
+            &mut server_var_refs,
             &mut query_params,
             &mut cookies,
             &mut post_params,

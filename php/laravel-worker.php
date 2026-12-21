@@ -222,11 +222,11 @@ $handler = static function (Request $laravelRequest) use (
         $respHeaders = $response->headers->all();
         $body = (string) $response->getContent();
 
-        return [
-            'status'  => $status,
-            'headers' => $respHeaders,
-            'body'    => $body,
-        ];
+        // Flush the HTTP response to Rust/Hyper immediately so the client never waits
+        // on $kernel->terminate() or per-request state resets in the finally block.
+        oxide_send_response($status, $respHeaders, $body);
+
+        return null;
     } finally {
         if ($response !== null) {
             try {

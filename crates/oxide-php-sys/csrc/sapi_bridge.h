@@ -18,6 +18,7 @@ extern "C" {
 
 #define RUNTIME_IO_KIND_SLEEP  1
 #define RUNTIME_IO_KIND_HTTP   2
+#define RUNTIME_IO_KIND_REDIS  3
 
 #define RUNTIME_AMQP_ACK            0
 #define RUNTIME_AMQP_NACK           1
@@ -225,6 +226,13 @@ typedef struct {
         size_t headers_len,
         const uint8_t *body,
         size_t body_len
+    );
+    uint64_t (*submit_redis)(
+        void *rust_ctx,
+        const char *url,
+        size_t url_len,
+        const RuntimeHeader *args,
+        size_t args_len
     );
 
     /* AMQP consumer & publisher callbacks */

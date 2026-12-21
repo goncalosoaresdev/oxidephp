@@ -9,14 +9,208 @@ declare(strict_types=1);
  * - Isolates Laravel's static Container & Facade root per concurrent Fiber via a
  *   reusable pool of cloned Application sandboxes (swapped on every Fiber switch).
  * - Automatically plugs a Tokio-backed reqwest HTTP/2 handler into Laravel's `Http::`
- *   Guzzle facade so existing `Http::get()` calls suspend Fibers transparently!
+ *   Guzzle facade so existing `Http::get()` calls suspend Fibers transparently.
+ * - Registers the `'oxide'` async Tokio Redis driver (`OXIDE_ASYNC_REDIS=true` or
+ *   `REDIS_CLIENT=oxide`) and provides `oxide_async_redis()` for non-blocking Redis I/O.
  */
 
 $appDir = getenv('LARAVEL_APP_DIR') ?: getcwd();
 $maxFibers = max(1, (int) (getenv('OXIDE_MAX_FIBERS') ?: 64));
 $exposeErrors = in_array(strtolower((string) (getenv('OXIDE_EXPOSE_ERRORS') ?: 'false')), ['1', 'true', 'yes'], true);
+$enableAsyncRedis = in_array(strtolower((string) (getenv('OXIDE_ASYNC_REDIS') ?: 'false')), ['1', 'true', 'yes'], true);
+$defaultRedisUrl = getenv('OXIDE_REDIS_URL') ?: '';
 
 require $appDir . '/vendor/autoload.php';
+
+if (!function_exists('oxide_async_redis')) {
+    /**
+     * Execute a Redis command asynchronously over Rust's pooled Tokio RESP2 client,
+     * suspending the current PHP Fiber until the reply arrives.
+     *
+     * @param list<scalar|\Stringable> $command
+     */
+    function oxide_async_redis(array $command, ?string $url = null): mixed
+    {
+        $target = $url ?? (getenv('OXIDE_REDIS_URL') ?: 'redis://127.0.0.1:6379/0');
+        $opId = oxide_submit_redis($target, $command);
+        if ($opId <= 0) {
+            throw new \RuntimeException('Async Redis queue saturated or invalid command');
+        }
+        $ev = \Fiber::suspend($opId);
+        if (!($ev['ok'] ?? false)) {
+            throw new \RuntimeException((string) ($ev['error'] ?? 'Async Redis error'));
+        }
+        return $ev['result'] ?? null;
+    }
+}
+
+/**
+ * Fiber-suspending Laravel Redis connection backed by Rust's pooled Tokio RESP2 client.
+ */
+final class RuntimeAsyncRedisConnection extends \Illuminate\Redis\Connections\Connection
+{
+    private const MULTI_KEY_COMMANDS = [
+        'DEL' => true,
+        'UNLINK' => true,
+        'EXISTS' => true,
+        'MGET' => true,
+        'TOUCH' => true,
+    ];
+
+    private const NO_KEY_PREFIX_COMMANDS = [
+        'PING' => true,
+        'ECHO' => true,
+        'INFO' => true,
+        'DBSIZE' => true,
+        'FLUSHDB' => true,
+        'FLUSHALL' => true,
+        'TIME' => true,
+        'SELECT' => true,
+        'AUTH' => true,
+        'EVAL' => true,
+        'EVALSHA' => true,
+        'SCRIPT' => true,
+        'MULTI' => true,
+        'EXEC' => true,
+        'DISCARD' => true,
+    ];
+
+    public function __construct(
+        private string $url,
+        private string $prefix = '',
+    ) {
+        $this->client = null;
+    }
+
+    public function createSubscription($channels, \Closure $callback, $method = 'subscribe')
+    {
+        throw new \BadMethodCallException('Pub/sub subscriptions are not supported on the async Fiber Redis driver');
+    }
+
+    public function executeRaw(array $parameters)
+    {
+        return oxide_async_redis($parameters, $this->url);
+    }
+
+    public function get($key)
+    {
+        $result = $this->command('get', [$key]);
+        return $result !== null ? $result : null;
+    }
+
+    public function set($key, $value, $expireResolution = null, $expireTTL = null, $flag = null)
+    {
+        $args = [$key, $value];
+        if ($expireResolution !== null && $expireTTL !== null) {
+            $args[] = strtoupper((string) $expireResolution);
+            $args[] = (string) $expireTTL;
+        }
+        if ($flag !== null) {
+            $args[] = strtoupper((string) $flag);
+        }
+        return $this->command('set', $args);
+    }
+
+    public function command($method, array $parameters = [])
+    {
+        $cmd = strtoupper((string) $method);
+        $flat = [];
+        foreach ($parameters as $param) {
+            if (is_array($param)) {
+                foreach ($param as $k => $v) {
+                    if (is_string($k)) {
+                        $flat[] = $k;
+                    }
+                    $flat[] = $v;
+                }
+            } else {
+                $flat[] = $param;
+            }
+        }
+
+        if ($this->prefix !== '' && !isset(self::NO_KEY_PREFIX_COMMANDS[$cmd]) && $flat !== []) {
+            if (isset(self::MULTI_KEY_COMMANDS[$cmd])) {
+                foreach ($flat as $i => $key) {
+                    $flat[$i] = $this->prefix . (string) $key;
+                }
+            } elseif ($cmd === 'MSET' || $cmd === 'MSETNX') {
+                for ($i = 0, $n = count($flat); $i < $n; $i += 2) {
+                    $flat[$i] = $this->prefix . (string) $flat[$i];
+                }
+            } else {
+                $flat[0] = $this->prefix . (string) $flat[0];
+            }
+        }
+
+        $result = oxide_async_redis(array_merge([$cmd], $flat), $this->url);
+
+        if ($cmd === 'HGETALL' && is_array($result)) {
+            $assoc = [];
+            for ($i = 0, $n = count($result); $i + 1 < $n; $i += 2) {
+                $assoc[(string) $result[$i]] = $result[$i + 1];
+            }
+            return $assoc;
+        }
+
+        return $result;
+    }
+}
+
+final class RuntimeAsyncRedisConnector implements \Illuminate\Contracts\Redis\Connector
+{
+    public function __construct(private string $defaultUrl = '')
+    {
+    }
+
+    public function connect(array $config, array $options)
+    {
+        $url = (string) ($config['url'] ?? '');
+        if ($url === '') {
+            if ($this->defaultUrl !== '' && empty($config['host'])) {
+                $url = $this->defaultUrl;
+            } else {
+                $host = (string) ($config['host'] ?? '127.0.0.1');
+                $port = (int) ($config['port'] ?? 6379);
+                $db = (int) ($config['database'] ?? 0);
+                $user = (string) ($config['username'] ?? '');
+                $pass = (string) ($config['password'] ?? '');
+                $auth = '';
+                if ($pass !== '') {
+                    $auth = ($user !== '' ? rawurlencode($user) : '') . ':' . rawurlencode($pass) . '@';
+                }
+                $hostPart = str_contains($host, ':') ? "[{$host}]" : $host;
+                $url = "redis://{$auth}{$hostPart}:{$port}/{$db}";
+            }
+        }
+        $prefix = (string) ($options['prefix'] ?? $config['prefix'] ?? '');
+        return new RuntimeAsyncRedisConnection($url, $prefix);
+    }
+
+    public function connectToCluster(array $config, array $clusterOptions, array $options)
+    {
+        throw new \BadMethodCallException('Redis Cluster is not supported on the async Fiber Redis driver');
+    }
+}
+
+final class RuntimeAsyncRedisManager extends \Illuminate\Redis\RedisManager
+{
+    public function __construct(
+        $app,
+        string $driver,
+        array $config,
+        private string $defaultUrl = '',
+    ) {
+        parent::__construct($app, $driver, $config);
+    }
+
+    protected function connector()
+    {
+        if ($this->driver === 'oxide') {
+            return new RuntimeAsyncRedisConnector($this->defaultUrl);
+        }
+        return parent::connector();
+    }
+}
 
 /**
  * Drop-in Guzzle handler delegating outbound HTTP calls to Rust's shared Tokio reqwest pool.
@@ -98,7 +292,7 @@ $sharedAsyncGuzzleClient = new \GuzzleHttp\Client([
 /** @var list<array{app: \Illuminate\Foundation\Application, kernel: \Illuminate\Contracts\Http\Kernel}> $sandboxPool */
 $sandboxPool = [];
 
-$acquireSandbox = static function () use (&$sandboxPool, $baseApp, $sharedAsyncGuzzleClient): array {
+$acquireSandbox = static function () use (&$sandboxPool, $baseApp, $sharedAsyncGuzzleClient, $enableAsyncRedis, $defaultRedisUrl): array {
     if ($sandboxPool !== []) {
         return array_pop($sandboxPool);
     }
@@ -119,6 +313,31 @@ $acquireSandbox = static function () use (&$sandboxPool, $baseApp, $sharedAsyncG
         new RuntimeAsyncHttpFactory($sharedAsyncGuzzleClient, $dispatcher)
     );
     \Illuminate\Support\Facades\Facade::clearResolvedInstance(\Illuminate\Http\Client\Factory::class);
+
+    // Wire the 'oxide' non-blocking Tokio Redis driver (opt-in via OXIDE_ASYNC_REDIS=true or REDIS_CLIENT=oxide)
+    if ($sandbox->bound('config')) {
+        $cfg = $sandbox->make('config');
+        $redisConfig = (array) $cfg->get('database.redis', []);
+        $configuredClient = (string) ($redisConfig['client'] ?? 'phpredis');
+        if ($enableAsyncRedis || $configuredClient === 'oxide') {
+            $redisConfig['client'] = 'oxide';
+            if ($defaultRedisUrl !== '') {
+                $redisConfig['default']['url'] = $defaultRedisUrl;
+                if (isset($redisConfig['cache']) && is_array($redisConfig['cache'])) {
+                    $redisConfig['cache']['url'] = $defaultRedisUrl;
+                }
+            }
+            $cfg->set('database.redis', $redisConfig);
+            if (method_exists($sandbox, 'isDeferredService') && $sandbox->isDeferredService('redis')) {
+                $sandbox->loadDeferredProvider('redis');
+            }
+            $asyncRedisManager = new RuntimeAsyncRedisManager($sandbox, 'oxide', $redisConfig, $defaultRedisUrl);
+            $sandbox->instance('redis', $asyncRedisManager);
+            $sandbox->instance(\Illuminate\Contracts\Redis\Factory::class, $asyncRedisManager);
+            $sandbox->bind('redis.connection', static fn ($app) => $app->make('redis')->connection());
+            \Illuminate\Support\Facades\Facade::clearResolvedInstance('redis');
+        }
+    }
 
     $kernel = $sandbox->make(\Illuminate\Contracts\Http\Kernel::class);
     return ['app' => $sandbox, 'kernel' => $kernel];
@@ -211,45 +430,54 @@ $releaseSandbox = static function (array $ctx) use (&$sandboxPool, $defaultLocal
     $sandboxPool[] = $ctx;
 };
 
-$handler = static function (\Illuminate\Http\Request $laravelRequest, array $ctx) use ($activateSandbox): array {
+$handler = static function (int $reqId, \Illuminate\Http\Request $laravelRequest, array $ctx) use ($activateSandbox): bool {
     $app = $ctx['app'];
     $kernel = $ctx['kernel'];
 
     $activateSandbox($app, $laravelRequest);
 
-    $response = $kernel->handle($laravelRequest);
+    $response = null;
+    try {
+        $response = $kernel->handle($laravelRequest);
 
-    $status = $response->getStatusCode();
-    if ($response instanceof \Symfony\Component\HttpFoundation\BinaryFileResponse) {
-        $response->prepare($laravelRequest);
         $status = $response->getStatusCode();
-    }
-    $respHeaders = $response->headers->all();
+        if ($response instanceof \Symfony\Component\HttpFoundation\BinaryFileResponse) {
+            $response->prepare($laravelRequest);
+            $status = $response->getStatusCode();
+        }
+        $respHeaders = $response->headers->all();
 
-    if ($response instanceof \Symfony\Component\HttpFoundation\BinaryFileResponse
-        || $response instanceof \Symfony\Component\HttpFoundation\StreamedResponse) {
-        if ($status === 304 || $laravelRequest->getMethod() === 'HEAD') {
-            $body = '';
+        if ($response instanceof \Symfony\Component\HttpFoundation\BinaryFileResponse
+            || $response instanceof \Symfony\Component\HttpFoundation\StreamedResponse) {
+            if ($status === 304 || $laravelRequest->getMethod() === 'HEAD') {
+                $body = '';
+            } else {
+                ob_start();
+                try {
+                    $response->sendContent();
+                    $body = (string) ob_get_contents();
+                } finally {
+                    ob_end_clean();
+                }
+            }
         } else {
-            ob_start();
+            $body = (string) $response->getContent();
+        }
+
+        // Flush the HTTP response to Rust/Hyper immediately before $kernel->terminate()
+        // and sandbox cleanup so clients never wait on post-response work.
+        oxide_finish_request($reqId, $status, $respHeaders, $body);
+
+        return true;
+    } finally {
+        if ($response !== null) {
             try {
-                $response->sendContent();
-                $body = (string) ob_get_contents();
-            } finally {
-                ob_end_clean();
+                $kernel->terminate($laravelRequest, $response);
+            } catch (\Throwable $e) {
+                error_log(sprintf('Laravel async terminate error: %s: %s', $e::class, $e->getMessage()));
             }
         }
-    } else {
-        $body = (string) $response->getContent();
     }
-
-    $kernel->terminate($laravelRequest, $response);
-
-    return [
-        'status'  => $status,
-        'headers' => $respHeaders,
-        'body'    => $body,
-    ];
 };
 
 /** @var array<int, array{fiber: Fiber, req_id: int, ctx: array, req: \Illuminate\Http\Request}> $waiting */
@@ -267,17 +495,10 @@ while (($event = oxide_poll_laravel_event($activeCount, $maxFibers)) !== null) {
 
         try {
             $activateSandbox($ctx['app'], $laravelReq);
-            $opId = $fiber->start($laravelReq, $ctx);
+            $opId = $fiber->start($reqId, $laravelReq, $ctx);
             if ($fiber->isTerminated()) {
-                $resp = $fiber->getReturn();
                 $releaseSandbox($ctx);
                 $activeCount--;
-                oxide_finish_request(
-                    $reqId,
-                    (int) ($resp['status'] ?? 200),
-                    (array) ($resp['headers'] ?? []),
-                    (string) ($resp['body'] ?? '')
-                );
             } else {
                 $waiting[(int) $opId] = [
                     'fiber' => $fiber,
@@ -312,15 +533,8 @@ while (($event = oxide_poll_laravel_event($activeCount, $maxFibers)) !== null) {
             $activateSandbox($ctx['app'], $entry['req']);
             $nextOp = $fiber->resume($event);
             if ($fiber->isTerminated()) {
-                $resp = $fiber->getReturn();
                 $releaseSandbox($ctx);
                 $activeCount--;
-                oxide_finish_request(
-                    $reqId,
-                    (int) ($resp['status'] ?? 200),
-                    (array) ($resp['headers'] ?? []),
-                    (string) ($resp['body'] ?? '')
-                );
             } else {
                 $waiting[(int) $nextOp] = $entry;
             }

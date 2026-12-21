@@ -47,6 +47,7 @@ static zend_string *g_k_req_id = NULL;
 static zend_string *g_k_io = NULL;
 static zend_string *g_k_op_id = NULL;
 static zend_string *g_k_ok = NULL;
+static zend_string *g_k_result = NULL;
 static zend_string *g_k_error = NULL;
 static zend_string *g_k_name = NULL;
 static zend_string *g_k_tmp_name = NULL;
@@ -176,6 +177,7 @@ static PHP_MINIT_FUNCTION(runtime) {
     INIT_INTERNED(g_k_io, "io");
     INIT_INTERNED(g_k_op_id, "op_id");
     INIT_INTERNED(g_k_ok, "ok");
+    INIT_INTERNED(g_k_result, "result");
     INIT_INTERNED(g_k_error, "error");
     INIT_INTERNED(g_k_name, "name");
     INIT_INTERNED(g_k_tmp_name, "tmp_name");
@@ -609,6 +611,7 @@ typedef struct {
     int should_recycle;
     int shutting_down;
     int stream_active;
+    int response_sent;
     int in_request;
     volatile int timed_out;
     uint64_t request_timeout_secs;
@@ -907,6 +910,10 @@ static void dispatch_retval_response(WorkerTls *w, zval *retval) {
         return;
     }
 
+    if (w->response_sent) {
+        return;
+    }
+
     if (Z_TYPE_P(retval) == IS_ARRAY) {
         HashTable *ht = Z_ARRVAL_P(retval);
         uint16_t status = 200;
@@ -1054,6 +1061,7 @@ static PHP_FUNCTION(runtime_handle_request) {
 
     worker_out_reset(w);
     w->stream_active = 0;
+    w->response_sent = 0;
     w->capture_output = 1;
     SG(sapi_headers).http_response_code = 200;
 
@@ -1133,6 +1141,7 @@ static PHP_FUNCTION(runtime_handle_laravel_request) {
 
     worker_out_reset(w);
     w->stream_active = 0;
+    w->response_sent = 0;
     w->capture_output = 1;
     SG(sapi_headers).http_response_code = 200;
 
@@ -1183,6 +1192,53 @@ static PHP_FUNCTION(runtime_handle_laravel_request) {
     RETURN_BOOL(run_post_request_housekeeping(w, bailed_out));
 }
 
+/* -------- PHP Extension: runtime_send_response (Early Flush before cleanup) -------- */
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_runtime_send_response, 0, 0, _IS_BOOL, 0)
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, status, IS_LONG, 0, "200")
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, headers, IS_ARRAY, 0, "[]")
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, body, IS_STRING, 0, "\"\"")
+ZEND_END_ARG_INFO()
+
+static PHP_FUNCTION(runtime_send_response) {
+    zend_long status = 200;
+    HashTable *hdr_ht = NULL;
+    char *body = "";
+    size_t body_len = 0;
+
+    ZEND_PARSE_PARAMETERS_START(0, 3)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_LONG(status)
+        Z_PARAM_ARRAY_HT(hdr_ht)
+        Z_PARAM_STRING(body, body_len)
+    ZEND_PARSE_PARAMETERS_END();
+
+    WorkerTls *w = t_worker;
+    if (!w || !w->callbacks || !w->callbacks->send_response || w->stream_active || w->response_sent) {
+        RETURN_FALSE;
+    }
+
+    if (status < 100 || status > 599) {
+        status = 200;
+    }
+
+    ExtractedHeaders eh;
+    extract_php_headers(hdr_ht, &eh);
+
+    w->callbacks->send_response(
+        w->rust_ctx,
+        (uint16_t)status,
+        eh.items,
+        eh.len,
+        (const uint8_t *)body,
+        body_len
+    );
+    free_extracted_headers(&eh);
+
+    w->response_sent = 1;
+    RETURN_TRUE;
+}
+
 /* -------- PHP Extension: runtime_stream_start / runtime_stream_chunk -------- */
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_runtime_stream_start, 0, 0, _IS_BOOL, 0)
@@ -1201,7 +1257,7 @@ static PHP_FUNCTION(runtime_stream_start) {
     ZEND_PARSE_PARAMETERS_END();
 
     WorkerTls *w = t_worker;
-    if (!w || !w->callbacks || !w->callbacks->start_stream || w->stream_active) {
+    if (!w || !w->callbacks || !w->callbacks->start_stream || w->stream_active || w->response_sent) {
         RETURN_FALSE;
     }
 
@@ -1451,6 +1507,137 @@ static int hydrate_laravel_request_obj(WorkerTls *w, const RuntimeCRequest *creq
     return EG(exception) == NULL;
 }
 
+static size_t resp2_find_crlf(const uint8_t *buf, size_t len, size_t start) {
+    for (size_t i = start; i + 1 < len; i++) {
+        if (buf[i] == '\r' && buf[i + 1] == '\n') {
+            return i;
+        }
+    }
+    return (size_t)-1;
+}
+
+static int resp2_parse_i64(const uint8_t *buf, size_t start, size_t end, int64_t *out) {
+    if (start >= end) {
+        return 0;
+    }
+    int neg = 0;
+    size_t i = start;
+    if (buf[i] == '-') {
+        neg = 1;
+        i++;
+    } else if (buf[i] == '+') {
+        i++;
+    }
+    if (i >= end) {
+        return 0;
+    }
+    uint64_t acc = 0;
+    for (; i < end; i++) {
+        if (buf[i] < '0' || buf[i] > '9') {
+            return 0;
+        }
+        uint64_t digit = (uint64_t)(buf[i] - '0');
+        if (acc > (UINT64_MAX - digit) / 10) {
+            return 0;
+        }
+        acc = acc * 10 + digit;
+    }
+    if (neg) {
+        if (acc > ((uint64_t)INT64_MAX) + 1ULL) {
+            return 0;
+        }
+        *out = (acc == ((uint64_t)INT64_MAX) + 1ULL) ? INT64_MIN : -(int64_t)acc;
+    } else {
+        if (acc > (uint64_t)INT64_MAX) {
+            return 0;
+        }
+        *out = (int64_t)acc;
+    }
+    return 1;
+}
+
+static int decode_resp2_to_zval(const uint8_t *buf, size_t len, size_t *pos, zval *out, int depth) {
+    if (!buf || depth > 32 || *pos >= len) {
+        ZVAL_NULL(out);
+        return 0;
+    }
+
+    uint8_t prefix = buf[(*pos)++];
+    size_t crlf = resp2_find_crlf(buf, len, *pos);
+    if (crlf == (size_t)-1) {
+        ZVAL_NULL(out);
+        return 0;
+    }
+
+    if (prefix == '+' || prefix == '-') {
+        ZVAL_STRINGL(out, (const char *)(buf + *pos), crlf - *pos);
+        *pos = crlf + 2;
+        return 1;
+    }
+
+    if (prefix == ':') {
+        int64_t val = 0;
+        if (!resp2_parse_i64(buf, *pos, crlf, &val)) {
+            ZVAL_NULL(out);
+            return 0;
+        }
+        ZVAL_LONG(out, (zend_long)val);
+        *pos = crlf + 2;
+        return 1;
+    }
+
+    if (prefix == '$') {
+        int64_t blen = 0;
+        if (!resp2_parse_i64(buf, *pos, crlf, &blen)) {
+            ZVAL_NULL(out);
+            return 0;
+        }
+        *pos = crlf + 2;
+        if (blen < 0) {
+            ZVAL_NULL(out);
+            return 1;
+        }
+        size_t ulen = (size_t)blen;
+        if (ulen > len - *pos || (len - *pos - ulen) < 2) {
+            ZVAL_NULL(out);
+            return 0;
+        }
+        ZVAL_STRINGL(out, (const char *)(buf + *pos), ulen);
+        *pos += ulen + 2;
+        return 1;
+    }
+
+    if (prefix == '*') {
+        int64_t count = 0;
+        if (!resp2_parse_i64(buf, *pos, crlf, &count)) {
+            ZVAL_NULL(out);
+            return 0;
+        }
+        *pos = crlf + 2;
+        if (count < 0) {
+            ZVAL_NULL(out);
+            return 1;
+        }
+        array_init_size(out, (uint32_t)count);
+        HashTable *arr = Z_ARRVAL_P(out);
+        for (int64_t i = 0; i < count; i++) {
+            zval elem;
+            ZVAL_UNDEF(&elem);
+            if (!decode_resp2_to_zval(buf, len, pos, &elem, depth + 1)) {
+                zval_ptr_dtor(&elem);
+                zval_ptr_dtor(out);
+                ZVAL_NULL(out);
+                return 0;
+            }
+            zend_hash_next_index_insert_new(arr, &elem);
+        }
+        return 1;
+    }
+
+    ZVAL_NULL(out);
+    return 0;
+}
+
 static void poll_event_impl(INTERNAL_FUNCTION_PARAMETERS, int hydrate_laravel) {
     zend_long active_fibers = 0;
     zend_long max_fibers = 64;
@@ -1562,6 +1749,15 @@ static void poll_event_impl(INTERNAL_FUNCTION_PARAMETERS, int hydrate_laravel) {
                         ZVAL_EMPTY_STRING(&z_body);
                     }
                     zend_hash_add_new(ret_ht, g_k_body, &z_body);
+                } else if (ev.io_kind == RUNTIME_IO_KIND_REDIS) {
+                    zval z_res;
+                    ZVAL_UNDEF(&z_res);
+                    size_t pos = 0;
+                    if (!ev.io_body || ev.io_body_len == 0
+                        || !decode_resp2_to_zval(ev.io_body, ev.io_body_len, &pos, &z_res, 0)) {
+                        ZVAL_NULL(&z_res);
+                    }
+                    zend_hash_add_new(ret_ht, g_k_result, &z_res);
                 }
             } else {
                 zval z_err;
@@ -1712,6 +1908,84 @@ static PHP_FUNCTION(runtime_submit_http) {
     );
 
     free_extracted_headers(&eh);
+
+    RETURN_LONG((zend_long)op_id);
+}
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_runtime_submit_redis, 0, 2, IS_LONG, 0)
+    ZEND_ARG_TYPE_INFO(0, url, IS_STRING, 0)
+    ZEND_ARG_TYPE_INFO(0, command, IS_ARRAY, 0)
+ZEND_END_ARG_INFO()
+
+static PHP_FUNCTION(runtime_submit_redis) {
+    char *url = NULL;
+    size_t url_len = 0;
+    HashTable *cmd_ht = NULL;
+
+    ZEND_PARSE_PARAMETERS_START(2, 2)
+        Z_PARAM_STRING(url, url_len)
+        Z_PARAM_ARRAY_HT(cmd_ht)
+    ZEND_PARSE_PARAMETERS_END();
+
+    WorkerTls *w = t_worker;
+    if (!w || !w->callbacks || !w->callbacks->submit_redis || !cmd_ht) {
+        RETURN_LONG(0);
+    }
+
+    uint32_t count = zend_hash_num_elements(cmd_ht);
+    if (count == 0) {
+        RETURN_LONG(0);
+    }
+
+    RuntimeHeader stack_args[32];
+    zend_string *stack_tmps[32];
+    RuntimeHeader *args = stack_args;
+    zend_string **tmps = stack_tmps;
+    size_t args_len = 0;
+    size_t tmps_len = 0;
+
+    if (count > 32) {
+        args = (RuntimeHeader *)malloc((size_t)count * sizeof(RuntimeHeader));
+        tmps = (zend_string **)malloc((size_t)count * sizeof(zend_string *));
+        if (!args || !tmps) {
+            if (args && args != stack_args) free(args);
+            if (tmps && tmps != stack_tmps) free(tmps);
+            RETURN_LONG(0);
+        }
+    }
+
+    zval *item;
+    ZEND_HASH_FOREACH_VAL(cmd_ht, item) {
+        if (Z_TYPE_P(item) == IS_STRING) {
+            args[args_len].name = NULL;
+            args[args_len].name_len = 0;
+            args[args_len].value = Z_STRVAL_P(item);
+            args[args_len].value_len = Z_STRLEN_P(item);
+            args_len++;
+        } else {
+            zend_string *s = zval_get_string(item);
+            tmps[tmps_len++] = s;
+            args[args_len].name = NULL;
+            args[args_len].name_len = 0;
+            args[args_len].value = ZSTR_VAL(s);
+            args[args_len].value_len = ZSTR_LEN(s);
+            args_len++;
+        }
+    } ZEND_HASH_FOREACH_END();
+
+    uint64_t op_id = w->callbacks->submit_redis(
+        w->rust_ctx,
+        url,
+        url_len,
+        args,
+        args_len
+    );
+
+    for (size_t i = 0; i < tmps_len; i++) {
+        zend_string_release(tmps[i]);
+    }
+    if (args != stack_args) free(args);
+    if (tmps != stack_tmps) free(tmps);
 
     RETURN_LONG((zend_long)op_id);
 }
@@ -2158,6 +2432,7 @@ static PHP_FUNCTION(runtime_amqp_last_error) {
 static const zend_function_entry runtime_functions[] = {
     PHP_NAMED_FE(oxide_handle_request, PHP_FN(runtime_handle_request), arginfo_runtime_handle_request)
     PHP_NAMED_FE(oxide_handle_laravel_request, PHP_FN(runtime_handle_laravel_request), arginfo_runtime_handle_laravel_request)
+    PHP_NAMED_FE(oxide_send_response, PHP_FN(runtime_send_response), arginfo_runtime_send_response)
     PHP_NAMED_FE(oxide_stream_start, PHP_FN(runtime_stream_start), arginfo_runtime_stream_start)
     PHP_NAMED_FE(oxide_stream_chunk, PHP_FN(runtime_stream_chunk), arginfo_runtime_stream_chunk)
     PHP_NAMED_FE(oxide_poll_event, PHP_FN(runtime_poll_event), arginfo_runtime_poll_event)
@@ -2165,6 +2440,7 @@ static const zend_function_entry runtime_functions[] = {
     PHP_NAMED_FE(oxide_finish_request, PHP_FN(runtime_finish_request), arginfo_runtime_finish_request)
     PHP_NAMED_FE(oxide_submit_sleep, PHP_FN(runtime_submit_sleep), arginfo_runtime_submit_sleep)
     PHP_NAMED_FE(oxide_submit_http, PHP_FN(runtime_submit_http), arginfo_runtime_submit_http)
+    PHP_NAMED_FE(oxide_submit_redis, PHP_FN(runtime_submit_redis), arginfo_runtime_submit_redis)
     PHP_NAMED_FE(oxide_handle_amqp_delivery, PHP_FN(runtime_handle_amqp_delivery), arginfo_runtime_handle_amqp_delivery)
     PHP_NAMED_FE(oxide_amqp_publish, PHP_FN(runtime_amqp_publish), arginfo_runtime_amqp_publish)
     PHP_NAMED_FE(oxide_amqp_last_error, PHP_FN(runtime_amqp_last_error), arginfo_runtime_amqp_last_error)

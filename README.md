@@ -15,7 +15,7 @@ No PHP-FPM, no Nginx/Caddy sidecar, and no Laravel Octane required — a single 
 - **In-Process Embedded ZTS `libphp`** — Dedicated OS worker threads running persistent PHP workers compiled with Profile-Guided Optimization (PGO), OPcache, and JIT tracing.
 - **Zero-Octane Laravel Integration** — Hydrates `Illuminate\Http\Request` directly across the Rust/C bridge (including nested query/POST arrays, `multipart/form-data` file uploads with native `is_uploaded_file()` validation, and `Host`-derived server variables) and flushes per-request state (`auth`, `session`, `cookie`, `view`, `url`, `locale`, scoped instances, and uncommitted DB transactions) automatically.
 - **Native Streaming Downloads & SSE** — `BinaryFileResponse` (`response()->download()->deleteFileAfterSend()`), `StreamedResponse` (`response()->streamDownload()`), and `oxide_stream_start()` / `oxide_stream_chunk()` stream directly through Hyper without buffering payloads in PHP memory.
-- **PHP Fiber + Tokio Async I/O** — Optional async worker mode (`laravel-async-worker.php` / `async-bench-worker.php`) multiplexing concurrent PHP Fibers over a shared Tokio `reqwest` HTTP/2 client pool.
+- **PHP Fiber + Tokio Async I/O** — Optional async worker mode (`laravel-async-worker.php` / `async-bench-worker.php`) multiplexing concurrent PHP Fibers over shared Tokio `reqwest` HTTP/2 and pooled RESP2 Redis (`oxide_submit_redis()` / `OXIDE_ASYNC_REDIS=true`) clients.
 - **Native RabbitMQ / AMQP 0-9-1 Runtime (`oxide-amqp`)** — Run the same `oxidephp` binary as a dedicated AMQP consumer (`OXIDE_MODE=amqp`) with Rust/Tokio-managed background heartbeats, automatic reconnect/backoff, `basic.qos` prefetch, channel-scoped `ack`/`nack`/`requeue`/`reject`, poison-pill redelivery caps, graceful `SIGTERM` drain, `/healthz` + `/metrics`, and a dedicated pooled `oxide_amqp_publish()` bridge available in both HTTP and AMQP modes.
 - **Rust Edge Layer**
   - Lock-free `/healthz` & `/up` probes (`GET` and `HEAD`).
@@ -170,6 +170,8 @@ if (!$ok) {
 | `OXIDE_TRUSTED_PROXIES` | *(unset)* | Comma-separated proxy IPs/CIDRs for `X-Forwarded-For` client IP resolution (supports `private` and `*`) |
 | `OXIDE_FLUSH_HOOK` | *(unset)* | Optional PHP file returning `callable(Application): void` run after each Laravel request to reset custom singletons |
 | `OXIDE_SYNC_SUPERGLOBALS` | `false` | Opt-in per-request `$_SERVER`/`$_GET`/`$_POST`/`$_COOKIE`/`$_FILES` sync in `laravel-worker.php` for legacy SDKs |
+| `OXIDE_REDIS_URL` | *(unset)* | Default Redis URI (`redis://[user:pass@]host:port/db`) for `oxide_submit_redis()` / `oxide_async_redis()` |
+| `OXIDE_ASYNC_REDIS` | `false` | Automatically route Laravel's `Redis` / `Cache` facade through the Fiber-suspending Tokio Redis driver (`laravel-async-worker.php`) |
 
 ---
 

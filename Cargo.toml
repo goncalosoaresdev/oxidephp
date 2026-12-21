@@ -25,7 +25,7 @@ bytes = "1.9"
 cc = "1.2"
 clap = { version = "4.5", features = ["derive", "env"] }
 crossbeam-channel = "0.5"
-flate2 = "1.0"
+flate2 = { version = "1.0", default-features = false, features = ["zlib-rs"] }
 futures-lite = "2"
 http = "1.2"
 http-body-util = "0.1"

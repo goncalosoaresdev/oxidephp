@@ -3,6 +3,7 @@
 ARG PHP_VERSION=8.4
 ARG DEBIAN_SUITE=bookworm
 ARG ENABLE_PGO=1
+ARG TARGET_CPU=
 ARG PHPREDIS_VERSION=
 ARG CARGO_LTO=fat
 ARG CARGO_CGU=1
@@ -14,6 +15,7 @@ FROM php:${PHP_VERSION}-zts-${DEBIAN_SUITE} AS php-src
 FROM rust:1-${DEBIAN_SUITE} AS builder
 ARG PHP_VERSION
 ARG ENABLE_PGO
+ARG TARGET_CPU
 ARG PHPREDIS_VERSION
 ARG CARGO_LTO
 ARG CARGO_CGU
@@ -50,6 +52,10 @@ RUN mkdir -p /usr/src/php \
     && if ./configure --help | grep -q -- '--enable-opcache'; then OPCACHE_FLAG="--enable-opcache"; fi \
     && MAX_EXEC_TIMERS_FLAG="" \
     && if ./configure --help | grep -q -- '--enable-zend-max-execution-timers'; then MAX_EXEC_TIMERS_FLAG="--enable-zend-max-execution-timers"; fi \
+    && ARCH_CFLAG="" \
+    && if [ -n "${TARGET_CPU}" ]; then ARCH_CFLAG="-march=${TARGET_CPU}"; fi \
+    && PLT_CFLAG="" \
+    && if [ "$(uname -m)" = "x86_64" ]; then PLT_CFLAG="-fno-plt"; fi \
     && ./configure \
         --prefix=/usr/local \
         --with-config-file-path=/usr/local/etc/php \
@@ -84,7 +90,7 @@ RUN mkdir -p /usr/src/php \
         --with-mysqli=mysqlnd \
         --disable-cgi \
         --disable-phpdbg \
-        CFLAGS="-O3 -fno-omit-frame-pointer" \
+        CFLAGS="-O3 ${PLT_CFLAG} -fno-omit-frame-pointer ${ARCH_CFLAG}" \
     && if [ "${ENABLE_PGO}" = "1" ]; then \
         make -j"$(nproc)" prof-gen \
         && ./sapi/cli/php -d opcache.enable_cli=1 Zend/bench.php >/dev/null \
@@ -112,7 +118,11 @@ RUN REDIS_VER="${PHPREDIS_VERSION}" \
     && tar -xzf /tmp/redis.tgz -C /usr/src/phpredis --strip-components=1 \
     && cd /usr/src/phpredis \
     && /usr/local/bin/phpize \
-    && ./configure --with-php-config=/usr/local/bin/php-config --enable-redis \
+    && ARCH_CFLAG="" \
+    && if [ -n "${TARGET_CPU}" ]; then ARCH_CFLAG="-march=${TARGET_CPU}"; fi \
+    && PLT_CFLAG="" \
+    && if [ "$(uname -m)" = "x86_64" ]; then PLT_CFLAG="-fno-plt"; fi \
+    && CFLAGS="-O3 ${PLT_CFLAG} ${ARCH_CFLAG}" ./configure --with-php-config=/usr/local/bin/php-config --enable-redis \
     && make -j"$(nproc)" \
     && make install \
     && ldconfig \
@@ -136,14 +146,22 @@ RUN mkdir -p crates/oxide-php-sys/src crates/oxide-php/src crates/oxide-http/src
     && echo '' > crates/oxide-http/src/lib.rs \
     && echo '' > crates/oxide-amqp/src/lib.rs \
     && echo 'fn main() {}' > crates/oxide-cli/src/main.rs \
-    && CARGO_PROFILE_RELEASE_LTO="${CARGO_LTO}" \
+    && RUST_CPU_FLAG="" \
+    && if [ -n "${TARGET_CPU}" ]; then RUST_CPU_FLAG="-C target-cpu=${TARGET_CPU}"; fi \
+    && OXIDE_TARGET_CPU="${TARGET_CPU}" \
+       RUSTFLAGS="${RUST_CPU_FLAG}" \
+       CARGO_PROFILE_RELEASE_LTO="${CARGO_LTO}" \
        CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_CGU}" \
        cargo build --release --bin oxidephp
 
 # Layer 4: Build OxidePHP workspace crates (reuses Layer 3 pre-built dependencies)
 COPY crates ./crates
 RUN find crates -type f \( -name '*.rs' -o -name '*.c' -o -name '*.h' \) -exec touch {} + \
-    && CARGO_PROFILE_RELEASE_LTO="${CARGO_LTO}" \
+    && RUST_CPU_FLAG="" \
+    && if [ -n "${TARGET_CPU}" ]; then RUST_CPU_FLAG="-C target-cpu=${TARGET_CPU}"; fi \
+    && OXIDE_TARGET_CPU="${TARGET_CPU}" \
+       RUSTFLAGS="${RUST_CPU_FLAG}" \
+       CARGO_PROFILE_RELEASE_LTO="${CARGO_LTO}" \
        CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_CGU}" \
        cargo build --release --bin oxidephp
 
