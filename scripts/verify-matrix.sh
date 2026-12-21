@@ -352,6 +352,9 @@ verify_php_version() {
     assert_contains "${prom}" "oxide_up 1" "php ${php_ver} prometheus oxide_up"
     assert_contains "${prom}" 'oxide_http_responses_total{status_class="2xx"}' "php ${php_ver} prometheus status_class"
     assert_contains "${prom}" 'oxide_request_duration_seconds_bucket{le="+Inf"}' "php ${php_ver} prometheus latency histogram"
+    assert_contains "${prom}" 'oxide_php_memory_bytes ' "php ${php_ver} prometheus live php memory"
+    assert_contains "${prom}" 'oxide_php_worker_max_memory_bytes ' "php ${php_ver} prometheus max worker memory"
+    assert_contains "${prom}" 'oxide_process_resident_memory_bytes ' "php ${php_ver} prometheus process rss"
 
     assert_no_php_errors matrix-test-app "PHP ${php_ver} sync worker"
     docker rm -f matrix-test-app >/dev/null

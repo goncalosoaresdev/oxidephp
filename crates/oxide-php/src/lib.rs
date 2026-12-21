@@ -590,6 +590,7 @@ pub struct PoolStats {
     pub async_io_ops: AtomicU64,
     pub active_workers: AtomicUsize,
     pub peak_php_memory_bytes: AtomicUsize,
+    worker_memory_bytes: Box<[AtomicUsize]>,
 }
 
 #[derive(Debug, Clone)]
@@ -601,11 +602,39 @@ pub struct PoolStatsSnapshot {
     pub gc_runs: u64,
     pub async_io_ops: u64,
     pub active_workers: usize,
+    pub current_php_memory_bytes: usize,
+    pub worker_max_php_memory_bytes: usize,
     pub peak_php_memory_bytes: usize,
 }
 
 impl PoolStats {
+    fn with_workers(workers: usize) -> Self {
+        Self {
+            worker_memory_bytes: (0..workers)
+                .map(|_| AtomicUsize::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            ..Self::default()
+        }
+    }
+
+    #[inline]
+    fn record_worker_memory(&self, worker_id: usize, memory_bytes: usize) {
+        if let Some(slot) = self.worker_memory_bytes.get(worker_id) {
+            slot.store(memory_bytes, Ordering::Relaxed);
+        }
+    }
+
     pub fn snapshot(&self) -> PoolStatsSnapshot {
+        let mut current_total = 0usize;
+        let mut current_max = 0usize;
+        for slot in self.worker_memory_bytes.iter() {
+            let v = slot.load(Ordering::Relaxed);
+            current_total = current_total.saturating_add(v);
+            if v > current_max {
+                current_max = v;
+            }
+        }
         PoolStatsSnapshot {
             php_requests: self.php_requests.load(Ordering::Relaxed),
             cancelled_requests: self.cancelled_requests.load(Ordering::Relaxed),
@@ -614,6 +643,8 @@ impl PoolStats {
             gc_runs: self.gc_runs.load(Ordering::Relaxed),
             async_io_ops: self.async_io_ops.load(Ordering::Relaxed),
             active_workers: self.active_workers.load(Ordering::Relaxed),
+            current_php_memory_bytes: current_total,
+            worker_max_php_memory_bytes: current_max,
             peak_php_memory_bytes: self.peak_php_memory_bytes.load(Ordering::Relaxed),
         }
     }
@@ -753,7 +784,7 @@ impl WorkerPool {
         let (tx, rx) = bounded::<Job>(max_in_flight);
         let (ready_tx, ready_rx) = bounded::<Result<(), String>>(workers);
         let limiter = Arc::new(Semaphore::new(max_in_flight));
-        let stats = Arc::new(PoolStats::default());
+        let stats = Arc::new(PoolStats::with_workers(workers));
         let shutdown_called = Arc::new(AtomicBool::new(false));
         let mut handles = Vec::with_capacity(workers);
 
@@ -862,6 +893,7 @@ impl WorkerPool {
                         state.in_flight_jobs.clear();
                         state.pending_io_ops = 0;
                         state.requests_on_worker = 0;
+                        stats_clone.record_worker_memory(worker_id, 0);
                         cleanup_uploaded_files(&mut state.uploaded_files);
 
                         if shutdown_clone.load(Ordering::Acquire) || state.http_channel_closed {
@@ -907,6 +939,7 @@ impl WorkerPool {
                         }
                     }
 
+                    stats_clone.record_worker_memory(worker_id, 0);
                     stats_clone.active_workers.fetch_sub(1, Ordering::Release);
                 })
                 .context("Failed to spawn PHP worker thread")?;
@@ -1548,6 +1581,7 @@ unsafe extern "C" fn cb_after_request(rust_ctx: *mut c_void, memory_bytes: usize
 fn record_request_and_decide_housekeeping(state: &mut WorkerState, memory_bytes: usize) -> c_int {
     state.requests_on_worker += 1;
     state.stats.php_requests.fetch_add(1, Ordering::Relaxed);
+    state.stats.record_worker_memory(state.worker_id, memory_bytes);
     state
         .stats
         .peak_php_memory_bytes
@@ -1566,6 +1600,7 @@ fn record_request_and_decide_housekeeping(state: &mut WorkerState, memory_bytes:
             "Recycling PHP worker"
         );
         state.requests_on_worker = 0;
+        state.stats.record_worker_memory(state.worker_id, 0);
         state.stats.worker_recycles.fetch_add(1, Ordering::Relaxed);
         return RUNTIME_AFTER_RECYCLE;
     }
@@ -2214,5 +2249,26 @@ Content-Type: application/octet-stream\r\n\r\n",
 
         assert_eq!(res, (true, false));
         assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"chunk-1"));
+    }
+
+    #[test]
+    fn test_pool_stats_live_memory_tracks_sum_max_and_reset() {
+        let stats = PoolStats::with_workers(3);
+        stats.record_worker_memory(0, 10_000_000);
+        stats.record_worker_memory(1, 25_000_000);
+        stats.record_worker_memory(2, 15_000_000);
+        stats.peak_php_memory_bytes.fetch_max(25_000_000, Ordering::Relaxed);
+
+        let snap1 = stats.snapshot();
+        assert_eq!(snap1.current_php_memory_bytes, 50_000_000);
+        assert_eq!(snap1.worker_max_php_memory_bytes, 25_000_000);
+        assert_eq!(snap1.peak_php_memory_bytes, 25_000_000);
+
+        // Simulate worker 1 recycle: live gauges drop immediately while peak retains high-water mark
+        stats.record_worker_memory(1, 0);
+        let snap2 = stats.snapshot();
+        assert_eq!(snap2.current_php_memory_bytes, 25_000_000);
+        assert_eq!(snap2.worker_max_php_memory_bytes, 15_000_000);
+        assert_eq!(snap2.peak_php_memory_bytes, 25_000_000);
     }
 }

@@ -743,8 +743,24 @@ struct RuntimeStatsResponse {
     worker_recycles: u64,
     worker_restarts: u64,
     gc_runs: u64,
+    current_php_memory_mb: f64,
+    worker_max_php_memory_mb: f64,
     peak_php_memory_mb: f64,
+    process_rss_mb: Option<f64>,
     in_flight: usize,
+}
+
+/// Read current process resident set size (RSS) in bytes from Linux `/proc/self/status`.
+/// Only called on `/metrics` or `/_oxide/stats` scrapes (zero hot-path cost).
+fn read_process_rss_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
 }
 
 /// Pre-installed OS signal listener for SIGINT and SIGTERM.
@@ -1166,7 +1182,11 @@ fn build_stats_response(state: &ServerState) -> Result<Response<RuntimeBody>, ht
         worker_recycles: pool_stats.worker_recycles,
         worker_restarts: pool_stats.worker_restarts,
         gc_runs: pool_stats.gc_runs,
+        current_php_memory_mb: (pool_stats.current_php_memory_bytes as f64) / (1024.0 * 1024.0),
+        worker_max_php_memory_mb: (pool_stats.worker_max_php_memory_bytes as f64)
+            / (1024.0 * 1024.0),
         peak_php_memory_mb: (pool_stats.peak_php_memory_bytes as f64) / (1024.0 * 1024.0),
+        process_rss_mb: read_process_rss_bytes().map(|b| (b as f64) / (1024.0 * 1024.0)),
         in_flight: state.in_flight.load(Ordering::Relaxed),
     };
     let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
@@ -1305,7 +1325,13 @@ fn render_prometheus_metrics(state: &ServerState) -> String {
          # HELP oxide_php_gc_runs_total Out-of-band Zend cycle GC runs executed.\n\
          # TYPE oxide_php_gc_runs_total counter\n\
          oxide_php_gc_runs_total {}\n\
-         # HELP oxide_php_peak_memory_bytes Peak Zend heap memory observed across PHP workers in bytes.\n\
+         # HELP oxide_php_memory_bytes Current total Zend heap memory across all active PHP workers in bytes.\n\
+         # TYPE oxide_php_memory_bytes gauge\n\
+         oxide_php_memory_bytes {}\n\
+         # HELP oxide_php_worker_max_memory_bytes Current highest single-worker Zend heap memory among active PHP workers in bytes.\n\
+         # TYPE oxide_php_worker_max_memory_bytes gauge\n\
+         oxide_php_worker_max_memory_bytes {}\n\
+         # HELP oxide_php_peak_memory_bytes Peak single-worker Zend heap memory observed across PHP workers in bytes.\n\
          # TYPE oxide_php_peak_memory_bytes gauge\n\
          oxide_php_peak_memory_bytes {}",
         pool.active_workers,
@@ -1314,8 +1340,19 @@ fn render_prometheus_metrics(state: &ServerState) -> String {
         pool.worker_recycles,
         pool.worker_restarts,
         pool.gc_runs,
+        pool.current_php_memory_bytes,
+        pool.worker_max_php_memory_bytes,
         pool.peak_php_memory_bytes,
     );
+
+    if let Some(rss_bytes) = read_process_rss_bytes() {
+        let _ = writeln!(
+            out,
+            "# HELP oxide_process_resident_memory_bytes Current OS resident set size (RSS) of the OxidePHP process in bytes.\n\
+             # TYPE oxide_process_resident_memory_bytes gauge\n\
+             oxide_process_resident_memory_bytes {rss_bytes}"
+        );
+    }
 
     out
 }
