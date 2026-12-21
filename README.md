@@ -22,7 +22,8 @@ No PHP-FPM, no Nginx/Caddy sidecar, and no Laravel Octane required — a single 
   - RFC-aware in-memory response cache (Host-partitioned, `Authorization` / `Cookie` / `Set-Cookie` / `Vary` safe, singleflight stampede coalescing, lazy `zstd` & `gzip` compression).
 - **Production Hardening**
   - Bounded connections (`OXIDE_MAX_CONNECTIONS`), HTTP/2 stream & header limits, body size cap (`413`), header/body read timeouts (`408`), and zero-syscall atomic per-request execution watchdog (`504`).
-  - Isolated admin listener (`127.0.0.1:9090` by default) for `/_oxide/stats`.
+  - Isolated admin listener (`127.0.0.1:9090` by default) exposing JSON `/_oxide/stats` and Prometheus `/metrics` (with status-class counters and request latency histograms).
+  - Automatic `X-Request-Id` generation/propagation (to PHP `HTTP_X_REQUEST_ID` and HTTP responses) and configurable structured access logging (`OXIDE_ACCESS_LOG=off|errors|all`).
   - Fail-fast worker startup barrier and graceful `SIGTERM`/`SIGINT` connection draining.
   - Automatic cgroup v1/v2 CPU detection to prevent thread oversubscription in containers.
 
@@ -76,7 +77,7 @@ All flags can be configured via CLI arguments or environment variables:
 | Environment Variable | Default | Description |
 |---|---|---|
 | `OXIDE_LISTEN` | `0.0.0.0:8080` | Public HTTP bind address |
-| `OXIDE_ADMIN_LISTEN` | `127.0.0.1:9090` | Internal admin listener (`/_oxide/stats`, `/healthz`; set `off` to disable) |
+| `OXIDE_ADMIN_LISTEN` | `127.0.0.1:9090` | Internal admin listener (`/_oxide/stats`, `/metrics`, `/healthz`; set `off` to disable) |
 | `OXIDE_SCRIPT` | `/app/worker.php` | Persistent PHP worker script (use `/app/laravel-worker.php` for Laravel) |
 | `LARAVEL_APP_DIR` | current dir | Path to Laravel application root |
 | `OXIDE_PUBLIC_DIR` | *(unset)* | Serve static files directly from Rust (e.g. `/var/www/app/public`) |
@@ -95,6 +96,7 @@ All flags can be configured via CLI arguments or environment variables:
 | `OXIDE_DRAIN_TIMEOUT` | `25` | Graceful `SIGTERM` connection drain timeout (seconds) |
 | `OXIDE_EXPOSE_ERRORS` | `false` | Return raw PHP exception message in 500 body (`false` recommended in production) |
 | `OXIDE_LOG_FORMAT` | `pretty` | `pretty` or `json` structured logging |
+| `OXIDE_ACCESS_LOG` | `errors` | Structured HTTP access logs (`off`, `errors` for 5xx only, or `all`) |
 
 ---
 

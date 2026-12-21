@@ -106,6 +106,7 @@ fn static_cgi_header_key(name: &str) -> Option<&'static str> {
         7 if name.eq_ignore_ascii_case("referer") => Some("HTTP_REFERER"),
         10 if name.eq_ignore_ascii_case("user-agent") => Some("HTTP_USER_AGENT"),
         10 if name.eq_ignore_ascii_case("connection") => Some("HTTP_CONNECTION"),
+        12 if name.eq_ignore_ascii_case("x-request-id") => Some("HTTP_X_REQUEST_ID"),
         13 if name.eq_ignore_ascii_case("authorization") => Some("HTTP_AUTHORIZATION"),
         13 if name.eq_ignore_ascii_case("cache-control") => Some("HTTP_CACHE_CONTROL"),
         13 if name.eq_ignore_ascii_case("if-none-match") => Some("HTTP_IF_NONE_MATCH"),

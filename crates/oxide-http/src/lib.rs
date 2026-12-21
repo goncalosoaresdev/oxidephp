@@ -15,6 +15,7 @@ use moka::Expiry;
 use oxide_php::{PhpExecutionOutput, PhpRequest, PhpResponse, PhpStreamResponse, WorkerPool};
 use serde::Serialize;
 use std::convert::Infallible;
+use std::fmt::Write as _;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
@@ -22,7 +23,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{mpsc, watch, Semaphore};
@@ -32,6 +33,92 @@ const COMPRESS_MIN_BYTES: usize = 256;
 const ASYNC_COMPRESS_THRESHOLD: usize = 16 * 1024;
 const STATIC_INLINE_MAX_BYTES: u64 = 256 * 1024;
 const STATIC_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+const X_REQUEST_ID_NAME: HeaderName = HeaderName::from_static("x-request-id");
+const X_OXIDE_CACHE_NAME: HeaderName = HeaderName::from_static("x-oxide-cache");
+
+const LATENCY_BUCKET_LABELS: [&str; 12] = [
+    "0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10",
+];
+const LATENCY_BUCKET_BOUNDS_NANOS: [u64; 12] = [
+    1_000_000,
+    5_000_000,
+    10_000_000,
+    25_000_000,
+    50_000_000,
+    100_000_000,
+    250_000_000,
+    500_000_000,
+    1_000_000_000,
+    2_500_000_000,
+    5_000_000_000,
+    10_000_000_000,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AccessLogMode {
+    Off,
+    #[default]
+    Errors,
+    All,
+}
+
+struct RequestLatencyHistogram {
+    buckets: [AtomicU64; 12],
+    count: AtomicU64,
+    sum_nanos: AtomicU64,
+}
+
+impl RequestLatencyHistogram {
+    fn new() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            count: AtomicU64::new(0),
+            sum_nanos: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn observe(&self, duration: Duration) {
+        let nanos = duration.as_nanos().min(u64::MAX as u128) as u64;
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.sum_nanos.fetch_add(nanos, Ordering::Relaxed);
+        for (idx, &bound) in LATENCY_BUCKET_BOUNDS_NANOS.iter().enumerate() {
+            if nanos <= bound {
+                self.buckets[idx].fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+    }
+
+    fn snapshot(&self) -> ([u64; 12], u64, f64) {
+        let mut cumulative = [0u64; 12];
+        let mut running = 0u64;
+        for (i, bucket) in self.buckets.iter().enumerate() {
+            running = running.saturating_add(bucket.load(Ordering::Relaxed));
+            cumulative[i] = running;
+        }
+        let total = self.count.load(Ordering::Relaxed).max(running);
+        let sum_secs = (self.sum_nanos.load(Ordering::Relaxed) as f64) / 1_000_000_000.0;
+        (cumulative, total, sum_secs)
+    }
+}
+
+#[inline]
+fn is_valid_request_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 128
+        && raw.bytes().all(|b| (0x21..=0x7E).contains(&b))
+}
+
+fn generate_boot_req_id_prefix() -> u32 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let pid = std::process::id();
+    ((nanos ^ (nanos >> 32)) as u32) ^ pid.rotate_left(13)
+}
 
 /// Zero-boxing HTTP body supporting both buffered responses and live chunked/SSE streams.
 pub enum RuntimeBody {
@@ -99,6 +186,7 @@ pub struct HttpServerConfig {
     pub body_read_timeout_secs: u64,
     pub request_timeout_secs: u64,
     pub max_connections: usize,
+    pub access_log: AccessLogMode,
 }
 
 impl Default for HttpServerConfig {
@@ -117,6 +205,7 @@ impl Default for HttpServerConfig {
             body_read_timeout_secs: 15,
             request_timeout_secs: 30,
             max_connections: 4096,
+            access_log: AccessLogMode::Errors,
         }
     }
 }
@@ -196,6 +285,55 @@ struct ServerState {
     streamed_responses: AtomicU64,
     timed_out_requests: AtomicU64,
     rejected_body_too_large: AtomicU64,
+    status_2xx: AtomicU64,
+    status_3xx: AtomicU64,
+    status_4xx: AtomicU64,
+    status_5xx: AtomicU64,
+    latency: RequestLatencyHistogram,
+    req_id_prefix: u32,
+    req_id_seq: AtomicU64,
+}
+
+impl ServerState {
+    #[inline]
+    fn record_response(&self, status: u16, elapsed: Duration) {
+        match status {
+            200..=299 => {
+                self.status_2xx.fetch_add(1, Ordering::Relaxed);
+            }
+            300..=399 => {
+                self.status_3xx.fetch_add(1, Ordering::Relaxed);
+            }
+            400..=499 => {
+                self.status_4xx.fetch_add(1, Ordering::Relaxed);
+                if status == StatusCode::REQUEST_TIMEOUT.as_u16() {
+                    self.timed_out_requests.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            500..=599 => {
+                self.status_5xx.fetch_add(1, Ordering::Relaxed);
+                if status == StatusCode::GATEWAY_TIMEOUT.as_u16() {
+                    self.timed_out_requests.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            _ => {}
+        }
+        self.latency.observe(elapsed);
+    }
+
+    #[inline]
+    fn resolve_request_id(&self, headers: &HeaderMap) -> String {
+        if let Some(val) = headers.get(&X_REQUEST_ID_NAME) {
+            if let Ok(s) = val.to_str() {
+                let trimmed = s.trim();
+                if is_valid_request_id(trimmed) {
+                    return trimmed.to_string();
+                }
+            }
+        }
+        let seq = self.req_id_seq.fetch_add(1, Ordering::Relaxed);
+        format!("{:08x}-{:012x}", self.req_id_prefix, seq)
+    }
 }
 
 struct InFlightGuard<'a>(&'a AtomicUsize);
@@ -245,6 +383,10 @@ struct RuntimeStatsResponse {
     timed_out_requests: u64,
     rejected_body_too_large: u64,
     cancelled_requests: u64,
+    status_2xx: u64,
+    status_3xx: u64,
+    status_4xx: u64,
+    status_5xx: u64,
     php_requests: u64,
     async_io_ops: u64,
     active_workers: usize,
@@ -368,12 +510,19 @@ pub async fn serve_with_shutdown(
         streamed_responses: AtomicU64::new(0),
         timed_out_requests: AtomicU64::new(0),
         rejected_body_too_large: AtomicU64::new(0),
+        status_2xx: AtomicU64::new(0),
+        status_3xx: AtomicU64::new(0),
+        status_4xx: AtomicU64::new(0),
+        status_5xx: AtomicU64::new(0),
+        latency: RequestLatencyHistogram::new(),
+        req_id_prefix: generate_boot_req_id_prefix(),
+        req_id_seq: AtomicU64::new(1),
     });
 
     let (admin_shutdown_tx, admin_shutdown_rx) = watch::channel(false);
     let admin_handle = if let Some((al, _)) = admin_listener {
         let admin_local = al.local_addr()?;
-        info!(admin_listen = %admin_local, "Admin listener ready (/_oxide/stats, /healthz)");
+        info!(admin_listen = %admin_local, "Admin listener ready (/_oxide/stats, /metrics, /healthz)");
         let admin_state = Arc::clone(&state);
         Some(tokio::spawn(async move {
             serve_admin_listener(al, admin_state, admin_shutdown_rx).await;
@@ -393,6 +542,7 @@ pub async fn serve_with_shutdown(
         request_timeout_secs = config.request_timeout_secs,
         cache_prefixes = ?config.cache_prefixes,
         cache_ttl_secs = config.cache_ttl_secs,
+        access_log = ?config.access_log,
         "OxidePHP listening"
     );
 
@@ -573,6 +723,9 @@ fn handle_admin_request(
     if method == Method::GET && path == "/_oxide/stats" {
         return build_stats_response(state);
     }
+    if method == Method::GET && path == "/metrics" {
+        return build_prometheus_metrics_response(state);
+    }
     Response::builder()
         .status(StatusCode::NOT_FOUND)
         .header(header::CONTENT_TYPE, "application/json")
@@ -631,6 +784,10 @@ fn build_stats_response(state: &ServerState) -> Result<Response<RuntimeBody>, ht
         timed_out_requests: state.timed_out_requests.load(Ordering::Relaxed),
         rejected_body_too_large: state.rejected_body_too_large.load(Ordering::Relaxed),
         cancelled_requests: pool_stats.cancelled_requests,
+        status_2xx: state.status_2xx.load(Ordering::Relaxed),
+        status_3xx: state.status_3xx.load(Ordering::Relaxed),
+        status_4xx: state.status_4xx.load(Ordering::Relaxed),
+        status_5xx: state.status_5xx.load(Ordering::Relaxed),
         php_requests: pool_stats.php_requests,
         async_io_ops: pool_stats.async_io_ops,
         active_workers: pool_stats.active_workers,
@@ -647,40 +804,264 @@ fn build_stats_response(state: &ServerState) -> Result<Response<RuntimeBody>, ht
         .body(RuntimeBody::full(Bytes::from(bytes)))
 }
 
+fn render_prometheus_metrics(state: &ServerState) -> String {
+    let pool = state.pool.stats();
+    let up = if !state.draining.load(Ordering::Relaxed) && pool.active_workers > 0 {
+        1
+    } else {
+        0
+    };
+    let (buckets, hist_count, hist_sum) = state.latency.snapshot();
+    let mut out = String::with_capacity(4096);
+
+    let _ = writeln!(
+        out,
+        "# HELP oxide_info OxidePHP runtime build and PHP version information.\n\
+         # TYPE oxide_info gauge\n\
+         oxide_info{{php_version=\"{}\"}} 1",
+        oxide_php::php_version()
+    );
+    let _ = writeln!(
+        out,
+        "# HELP oxide_up Whether OxidePHP is healthy and accepting traffic (1 = up, 0 = draining/unhealthy).\n\
+         # TYPE oxide_up gauge\n\
+         oxide_up {up}"
+    );
+    let _ = writeln!(
+        out,
+        "# HELP oxide_requests_total Total HTTP requests received on the public listener.\n\
+         # TYPE oxide_requests_total counter\n\
+         oxide_requests_total {}",
+        state.total_requests.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        out,
+        "# HELP oxide_http_responses_total Completed HTTP responses partitioned by status class.\n\
+         # TYPE oxide_http_responses_total counter\n\
+         oxide_http_responses_total{{status_class=\"2xx\"}} {}\n\
+         oxide_http_responses_total{{status_class=\"3xx\"}} {}\n\
+         oxide_http_responses_total{{status_class=\"4xx\"}} {}\n\
+         oxide_http_responses_total{{status_class=\"5xx\"}} {}",
+        state.status_2xx.load(Ordering::Relaxed),
+        state.status_3xx.load(Ordering::Relaxed),
+        state.status_4xx.load(Ordering::Relaxed),
+        state.status_5xx.load(Ordering::Relaxed),
+    );
+    let _ = writeln!(
+        out,
+        "# HELP oxide_request_duration_seconds End-to-end HTTP request handling duration in seconds.\n\
+         # TYPE oxide_request_duration_seconds histogram"
+    );
+    for (label, count) in LATENCY_BUCKET_LABELS.iter().zip(buckets.iter()) {
+        let _ = writeln!(
+            out,
+            "oxide_request_duration_seconds_bucket{{le=\"{label}\"}} {count}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "oxide_request_duration_seconds_bucket{{le=\"+Inf\"}} {hist_count}\n\
+         oxide_request_duration_seconds_sum {hist_sum:.6}\n\
+         oxide_request_duration_seconds_count {hist_count}"
+    );
+    let _ = writeln!(
+        out,
+        "# HELP oxide_in_flight_requests Currently executing HTTP requests.\n\
+         # TYPE oxide_in_flight_requests gauge\n\
+         oxide_in_flight_requests {}\n\
+         # HELP oxide_active_connections Currently open public TCP connections.\n\
+         # TYPE oxide_active_connections gauge\n\
+         oxide_active_connections {}",
+        state.in_flight.load(Ordering::Relaxed),
+        state.active_connections.load(Ordering::Relaxed),
+    );
+    let _ = writeln!(
+        out,
+        "# HELP oxide_edge_hits_total Requests served directly by the Rust edge layer (healthz, static, stats).\n\
+         # TYPE oxide_edge_hits_total counter\n\
+         oxide_edge_hits_total {}\n\
+         # HELP oxide_cache_hits_total Responses served from the Rust in-memory edge cache.\n\
+         # TYPE oxide_cache_hits_total counter\n\
+         oxide_cache_hits_total {}\n\
+         # HELP oxide_coalesced_hits_total Requests coalesced via singleflight cache stampede protection.\n\
+         # TYPE oxide_coalesced_hits_total counter\n\
+         oxide_coalesced_hits_total {}\n\
+         # HELP oxide_compressed_responses_total Responses compressed with zstd or gzip.\n\
+         # TYPE oxide_compressed_responses_total counter\n\
+         oxide_compressed_responses_total {}\n\
+         # HELP oxide_streamed_responses_total Streaming/SSE/download responses sent via Hyper chunks.\n\
+         # TYPE oxide_streamed_responses_total counter\n\
+         oxide_streamed_responses_total {}",
+        state.edge_hits.load(Ordering::Relaxed),
+        state.cache_hits.load(Ordering::Relaxed),
+        state.coalesced_hits.load(Ordering::Relaxed),
+        state.compressed_responses.load(Ordering::Relaxed),
+        state.streamed_responses.load(Ordering::Relaxed),
+    );
+    let _ = writeln!(
+        out,
+        "# HELP oxide_timed_out_requests_total Requests terminated with 408/504 timeout.\n\
+         # TYPE oxide_timed_out_requests_total counter\n\
+         oxide_timed_out_requests_total {}\n\
+         # HELP oxide_rejected_body_too_large_total Requests rejected with 413 Payload Too Large.\n\
+         # TYPE oxide_rejected_body_too_large_total counter\n\
+         oxide_rejected_body_too_large_total {}\n\
+         # HELP oxide_cancelled_requests_total Queued PHP jobs skipped because the client disconnected.\n\
+         # TYPE oxide_cancelled_requests_total counter\n\
+         oxide_cancelled_requests_total {}",
+        state.timed_out_requests.load(Ordering::Relaxed),
+        state.rejected_body_too_large.load(Ordering::Relaxed),
+        pool.cancelled_requests,
+    );
+    let _ = writeln!(
+        out,
+        "# HELP oxide_php_workers_active Active embedded ZTS PHP worker OS threads.\n\
+         # TYPE oxide_php_workers_active gauge\n\
+         oxide_php_workers_active {}\n\
+         # HELP oxide_php_requests_total Total requests executed by PHP workers.\n\
+         # TYPE oxide_php_requests_total counter\n\
+         oxide_php_requests_total {}\n\
+         # HELP oxide_php_async_io_ops_total Total non-blocking Tokio async I/O operations submitted by PHP Fibers.\n\
+         # TYPE oxide_php_async_io_ops_total counter\n\
+         oxide_php_async_io_ops_total {}\n\
+         # HELP oxide_php_worker_recycles_total PHP worker recycles triggered by memory or request limits.\n\
+         # TYPE oxide_php_worker_recycles_total counter\n\
+         oxide_php_worker_recycles_total {}\n\
+         # HELP oxide_php_gc_runs_total Out-of-band Zend cycle GC runs executed.\n\
+         # TYPE oxide_php_gc_runs_total counter\n\
+         oxide_php_gc_runs_total {}\n\
+         # HELP oxide_php_peak_memory_bytes Peak Zend heap memory observed across PHP workers in bytes.\n\
+         # TYPE oxide_php_peak_memory_bytes gauge\n\
+         oxide_php_peak_memory_bytes {}",
+        pool.active_workers,
+        pool.php_requests,
+        pool.async_io_ops,
+        pool.worker_recycles,
+        pool.gc_runs,
+        pool.peak_php_memory_bytes,
+    );
+
+    out
+}
+
+fn build_prometheus_metrics_response(
+    state: &ServerState,
+) -> Result<Response<RuntimeBody>, http::Error> {
+    let body = render_prometheus_metrics(state);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )
+        .body(RuntimeBody::full(Bytes::from(body)))
+}
+
 async fn handle_request(
     state: Arc<ServerState>,
     req: Request<Incoming>,
     remote_ip: Arc<str>,
 ) -> Result<Response<RuntimeBody>, http::Error> {
+    let start = Instant::now();
     state.total_requests.fetch_add(1, Ordering::Relaxed);
     let _in_flight_guard = InFlightGuard::enter(&state.in_flight);
 
-    dispatch_request(&state, req, remote_ip).await
+    // 1. Zero-allocation Rust Edge Fast-Path: Health Check (GET and HEAD)
+    if (req.method() == Method::GET || req.method() == Method::HEAD)
+        && matches!(req.uri().path(), "/healthz" | "/up")
+    {
+        state.edge_hits.fetch_add(1, Ordering::Relaxed);
+        let res = build_healthz_response(&state, req.method() == Method::HEAD);
+        if let Ok(ref resp) = res {
+            state.record_response(resp.status().as_u16(), start.elapsed());
+        }
+        return res;
+    }
+
+    let log_mode = state.config.access_log;
+    let req_method = req.method().clone();
+    let req_path = if log_mode != AccessLogMode::Off {
+        Some(req.uri().path().to_string())
+    } else {
+        None
+    };
+
+    let request_id = state.resolve_request_id(req.headers());
+    let mut res = dispatch_request(&state, req, Arc::clone(&remote_ip), &request_id).await;
+    let elapsed = start.elapsed();
+
+    if let Ok(ref mut resp) = res {
+        let status = resp.status().as_u16();
+        state.record_response(status, elapsed);
+
+        if !resp.headers().contains_key(&X_REQUEST_ID_NAME) {
+            if let Ok(hv) = HeaderValue::from_str(&request_id) {
+                resp.headers_mut().insert(X_REQUEST_ID_NAME, hv);
+            }
+        }
+
+        let should_log = match log_mode {
+            AccessLogMode::Off => false,
+            AccessLogMode::Errors => status >= 500,
+            AccessLogMode::All => true,
+        };
+        if should_log {
+            let cache_hdr = resp
+                .headers()
+                .get(&X_OXIDE_CACHE_NAME)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("-");
+            let duration_ms = elapsed.as_secs_f64() * 1000.0;
+            let path_display = req_path.as_deref().unwrap_or("-");
+            if status >= 500 {
+                warn!(
+                    request_id = %request_id,
+                    method = %req_method,
+                    path = path_display,
+                    status,
+                    duration_ms = format_args!("{duration_ms:.2}"),
+                    remote_ip = %remote_ip,
+                    cache = cache_hdr,
+                    "HTTP request completed"
+                );
+            } else {
+                info!(
+                    request_id = %request_id,
+                    method = %req_method,
+                    path = path_display,
+                    status,
+                    duration_ms = format_args!("{duration_ms:.2}"),
+                    remote_ip = %remote_ip,
+                    cache = cache_hdr,
+                    "HTTP request completed"
+                );
+            }
+        }
+    }
+
+    res
 }
 
 async fn dispatch_request(
     state: &Arc<ServerState>,
     req: Request<Incoming>,
     remote_ip: Arc<str>,
+    request_id: &str,
 ) -> Result<Response<RuntimeBody>, http::Error> {
-    // 1. Zero-allocation Rust Edge Fast-Path: Health Check (GET and HEAD)
     {
         let method = req.method();
         let path_str = req.uri().path();
-        if (method == Method::GET || method == Method::HEAD)
-            && (path_str == "/healthz" || path_str == "/up")
-        {
-            state.edge_hits.fetch_add(1, Ordering::Relaxed);
-            return build_healthz_response(state, method == Method::HEAD);
-        }
 
-        // 2. Rust Edge Fast-Path: Live Runtime Stats (opt-in on main listener; always on admin port)
-        if state.config.expose_stats_on_main
-            && method == Method::GET
-            && path_str == "/_oxide/stats"
-        {
-            state.edge_hits.fetch_add(1, Ordering::Relaxed);
-            return build_stats_response(state);
+        // 2. Rust Edge Fast-Path: Live Runtime Stats & Prometheus Metrics (opt-in on main listener)
+        if state.config.expose_stats_on_main && method == Method::GET {
+            if path_str == "/_oxide/stats" {
+                state.edge_hits.fetch_add(1, Ordering::Relaxed);
+                return build_stats_response(state);
+            }
+            if path_str == "/metrics" {
+                state.edge_hits.fetch_add(1, Ordering::Relaxed);
+                return build_prometheus_metrics_response(state);
+            }
         }
 
         // 3. Rust Edge Fast-Path: Static File Serving (dotfile + symlink safe, streams large files)
@@ -760,11 +1141,20 @@ async fn dispatch_request(
             .iter()
             .any(|prefix| path.starts_with(prefix));
 
-    let mut headers = Vec::with_capacity(req.headers().len());
+    let mut headers = Vec::with_capacity(req.headers().len() + 1);
+    let mut has_request_id = false;
     for (name, value) in req.headers() {
         if let Ok(v) = value.to_str() {
-            headers.push((name.as_str().to_string(), v.to_string()));
+            if name == X_REQUEST_ID_NAME {
+                has_request_id = true;
+                headers.push((name.as_str().to_string(), request_id.to_string()));
+            } else {
+                headers.push((name.as_str().to_string(), v.to_string()));
+            }
         }
+    }
+    if !has_request_id {
+        headers.push(("x-request-id".to_string(), request_id.to_string()));
     }
 
     // Bounded + time-limited request body read
@@ -789,7 +1179,6 @@ async fn dispatch_request(
                 )));
         }
         Err(_) => {
-            state.timed_out_requests.fetch_add(1, Ordering::Relaxed);
             return Response::builder()
                 .status(StatusCode::REQUEST_TIMEOUT)
                 .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
@@ -913,13 +1302,10 @@ async fn dispatch_request(
                 state.streamed_responses.fetch_add(1, Ordering::Relaxed);
                 build_stream_response(stream_resp)
             }
-            Err(SingleflightError::TimedOut) => {
-                state.timed_out_requests.fetch_add(1, Ordering::Relaxed);
-                Response::builder()
-                    .status(StatusCode::GATEWAY_TIMEOUT)
-                    .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-                    .body(RuntimeBody::full(Bytes::from_static(b"Gateway Timeout")))
-            }
+            Err(SingleflightError::TimedOut) => Response::builder()
+                .status(StatusCode::GATEWAY_TIMEOUT)
+                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                .body(RuntimeBody::full(Bytes::from_static(b"Gateway Timeout"))),
             Err(SingleflightError::WorkerFailed(msg)) => {
                 error!(error = %msg, "PHP worker execution failed");
                 Response::builder()
@@ -975,13 +1361,10 @@ async fn execute_direct(
             state.streamed_responses.fetch_add(1, Ordering::Relaxed);
             build_stream_response(stream_resp)
         }
-        Err(SingleflightError::TimedOut) => {
-            state.timed_out_requests.fetch_add(1, Ordering::Relaxed);
-            Response::builder()
-                .status(StatusCode::GATEWAY_TIMEOUT)
-                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-                .body(RuntimeBody::full(Bytes::from_static(b"Gateway Timeout")))
-        }
+        Err(SingleflightError::TimedOut) => Response::builder()
+            .status(StatusCode::GATEWAY_TIMEOUT)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(RuntimeBody::full(Bytes::from_static(b"Gateway Timeout"))),
         Err(SingleflightError::WorkerFailed(msg)) => {
             error!(error = %msg, "PHP worker execution failed");
             Response::builder()
@@ -1793,5 +2176,32 @@ mod tests {
             assert_eq!(counter.load(Ordering::Relaxed), 1);
         }
         assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_latency_histogram_buckets_are_cumulative() {
+        let h = RequestLatencyHistogram::new();
+        h.observe(Duration::from_micros(500)); // <= 0.001s (idx 0)
+        h.observe(Duration::from_millis(8)); // <= 0.01s (idx 2)
+        h.observe(Duration::from_millis(300)); // <= 0.5s (idx 7)
+        h.observe(Duration::from_secs(15)); // > 10s (+Inf only)
+
+        let (buckets, total, sum_secs) = h.snapshot();
+        assert_eq!(total, 4);
+        assert_eq!(buckets[0], 1);
+        assert_eq!(buckets[1], 1);
+        assert_eq!(buckets[2], 2);
+        assert_eq!(buckets[7], 3);
+        assert_eq!(buckets[11], 3);
+        assert!(sum_secs > 15.3 && sum_secs < 15.4);
+    }
+
+    #[test]
+    fn test_request_id_validation() {
+        assert!(is_valid_request_id("req-abc-123_XYZ.9"));
+        assert!(!is_valid_request_id(""));
+        assert!(!is_valid_request_id("bad\r\nid"));
+        assert!(!is_valid_request_id("has space"));
+        assert!(!is_valid_request_id(&"a".repeat(129)));
     }
 }

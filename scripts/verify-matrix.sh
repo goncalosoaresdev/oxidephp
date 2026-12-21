@@ -206,13 +206,18 @@ PHP
     assert_contains "$(curl_net -o /dev/null -w '%{http_code}' -H "If-None-Match: ${etag}" "http://matrix-test-app:8080/app.css")" "304" "php ${php_ver} static 304"
     assert_contains "$(curl_net "http://matrix-test-app:8080/large.txt" | wc -c | tr -d ' ')" "524288" "php ${php_ver} static stream 512KiB"
 
-    # 500 error hiding + 504 watchdog timeout + recovery
-    local boom
-    boom="$(curl_net -i "http://matrix-test-app:8080/api/boom")"
+    # 500 error hiding + 504 watchdog timeout + recovery + 5xx Prometheus metric & error access log
+    local boom hmetrics
+    boom="$(curl_net -i -H "X-Request-Id: trace-boom-42" "http://matrix-test-app:8080/api/boom")"
     assert_contains "${boom}" "500 Internal Server Error" "php ${php_ver} 500 status"
+    assert_contains "${boom}" "x-request-id: trace-boom-42" "php ${php_ver} 500 echoes x-request-id"
     assert_not_contains "${boom}" "DB_PASSWORD" "php ${php_ver} 500 hides secret"
     assert_contains "$(curl_net -o /dev/null -w '%{http_code}' --max-time 6 "http://matrix-test-app:8080/api/hang")" "504" "php ${php_ver} 504 timeout"
     assert_contains "$(curl_net "http://matrix-test-app:8080/api/echo-len")" "len=0" "php ${php_ver} worker recovery"
+    hmetrics="$(curl_net "http://matrix-test-app:9090/metrics")"
+    assert_contains "${hmetrics}" 'oxide_http_responses_total{status_class="5xx"}' "php ${php_ver} metrics 5xx counter"
+    assert_contains "${hmetrics}" 'oxide_timed_out_requests_total 1' "php ${php_ver} metrics timeout counter"
+    assert_contains "$(docker logs matrix-test-app 2>&1)" "trace-boom-42" "php ${php_ver} error access log includes request_id"
 
     # Graceful SIGTERM drain
     curl_net "http://matrix-test-app:8080/api/slow" > "${hdir}/slow.out" &
@@ -276,15 +281,23 @@ verify_php_version() {
     health="$(curl_net "http://matrix-test-app:8080/healthz")"
     assert_contains "${health}" '"status":"ok"' "php ${php_ver} /healthz"
 
-    # Stats must NOT be exposed on public :8080 by default
+    # Stats & Prometheus metrics must NOT be exposed on public :8080 by default
     main_stats_code="$(curl_net -o /dev/null -w '%{http_code}' "http://matrix-test-app:8080/_oxide/stats")"
     if [ "${main_stats_code}" != "404" ]; then
         echo "ASSERTION FAILED (php ${php_ver} public stats hidden): expected 404, got ${main_stats_code}"
         return 1
     fi
+    local main_metrics_code
+    main_metrics_code="$(curl_net -o /dev/null -w '%{http_code}' "http://matrix-test-app:8080/metrics")"
+    if [ "${main_metrics_code}" != "404" ]; then
+        echo "ASSERTION FAILED (php ${php_ver} public metrics hidden): expected 404, got ${main_metrics_code}"
+        return 1
+    fi
 
-    json="$(curl_net "http://matrix-test-app:8080/api/json")"
-    assert_contains "${json}" "\"php_version\":\"${exact_php}\"" "php ${php_ver} /api/json"
+    local json_hdr
+    json_hdr="$(curl_net -i "http://matrix-test-app:8080/api/json")"
+    assert_contains "${json_hdr}" "\"php_version\":\"${exact_php}\"" "php ${php_ver} /api/json"
+    assert_contains "${json_hdr}" "x-request-id: " "php ${php_ver} auto-generated x-request-id"
 
     compute="$(curl_net "http://matrix-test-app:8080/api/compute")"
     assert_contains "${compute}" '"sum":' "php ${php_ver} /api/compute"
@@ -305,6 +318,14 @@ verify_php_version() {
 
     stats="$(curl_net "http://matrix-test-app:9090/_oxide/stats")"
     assert_contains "${stats}" "\"php_version\":\"${exact_php}\"" "php ${php_ver} admin /_oxide/stats"
+    assert_contains "${stats}" '"status_2xx":' "php ${php_ver} stats status_2xx"
+
+    local prom
+    prom="$(curl_net "http://matrix-test-app:9090/metrics")"
+    assert_contains "${prom}" "oxide_info{php_version=\"${exact_php}\"} 1" "php ${php_ver} prometheus oxide_info"
+    assert_contains "${prom}" "oxide_up 1" "php ${php_ver} prometheus oxide_up"
+    assert_contains "${prom}" 'oxide_http_responses_total{status_class="2xx"}' "php ${php_ver} prometheus status_class"
+    assert_contains "${prom}" 'oxide_request_duration_seconds_bucket{le="+Inf"}' "php ${php_ver} prometheus latency histogram"
 
     assert_no_php_errors matrix-test-app "PHP ${php_ver} sync worker"
     docker rm -f matrix-test-app >/dev/null
