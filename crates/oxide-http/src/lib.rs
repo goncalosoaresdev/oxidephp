@@ -18,7 +18,8 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::fmt::Write as _;
-use std::net::SocketAddr;
+use std::io::SeekFrom;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::Deref;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
@@ -26,7 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{mpsc, watch, Semaphore};
 use tracing::{error, info, warn};
@@ -41,6 +42,155 @@ const STATIC_CACHE_TTL_SECS: u64 = 5;
 
 const X_REQUEST_ID_NAME: HeaderName = HeaderName::from_static("x-request-id");
 const X_OXIDE_CACHE_NAME: HeaderName = HeaderName::from_static("x-oxide-cache");
+const X_FORWARDED_FOR_NAME: HeaderName = HeaderName::from_static("x-forwarded-for");
+const TRACEPARENT_NAME: HeaderName = HeaderName::from_static("traceparent");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IpCidr {
+    V4 { net: u32, mask: u32 },
+    V6 { net: u128, mask: u128 },
+    Any,
+}
+
+impl IpCidr {
+    fn from_v4(addr: Ipv4Addr, prefix: u8) -> Self {
+        let mask = if prefix == 0 {
+            0
+        } else {
+            !0u32 << (32 - prefix)
+        };
+        Self::V4 {
+            net: u32::from(addr) & mask,
+            mask,
+        }
+    }
+
+    fn from_v6(addr: Ipv6Addr, prefix: u8) -> Self {
+        let mask = if prefix == 0 {
+            0
+        } else {
+            !0u128 << (128 - prefix)
+        };
+        Self::V6 {
+            net: u128::from(addr) & mask,
+            mask,
+        }
+    }
+
+    #[inline]
+    fn contains(&self, ip: IpAddr) -> bool {
+        match (*self, ip) {
+            (IpCidr::Any, _) => true,
+            (IpCidr::V4 { net, mask }, IpAddr::V4(v4)) => (u32::from(v4) & mask) == net,
+            (IpCidr::V6 { net, mask }, IpAddr::V6(v6)) => (u128::from(v6) & mask) == net,
+            // Handle IPv4-mapped IPv6 peer addresses (::ffff:10.0.0.1) against IPv4 CIDRs
+            (IpCidr::V4 { net, mask }, IpAddr::V6(v6)) => v6
+                .to_ipv4_mapped()
+                .is_some_and(|v4| (u32::from(v4) & mask) == net),
+            _ => false,
+        }
+    }
+}
+
+/// Trusted reverse-proxy IP/CIDR list for safe `X-Forwarded-For` client IP resolution.
+#[derive(Debug, Clone, Default)]
+pub struct TrustedProxies {
+    cidrs: Vec<IpCidr>,
+}
+
+impl TrustedProxies {
+    pub fn parse(specs: &[String]) -> Result<Self> {
+        let mut cidrs = Vec::new();
+        for raw in specs {
+            let s = raw.trim();
+            if s.is_empty() {
+                continue;
+            }
+            if s == "*" {
+                cidrs.push(IpCidr::Any);
+                continue;
+            }
+            if s.eq_ignore_ascii_case("private") {
+                cidrs.push(IpCidr::from_v4(Ipv4Addr::new(127, 0, 0, 0), 8));
+                cidrs.push(IpCidr::from_v4(Ipv4Addr::new(10, 0, 0, 0), 8));
+                cidrs.push(IpCidr::from_v4(Ipv4Addr::new(172, 16, 0, 0), 12));
+                cidrs.push(IpCidr::from_v4(Ipv4Addr::new(192, 168, 0, 0), 16));
+                cidrs.push(IpCidr::from_v6(Ipv6Addr::LOCALHOST, 128));
+                cidrs.push(IpCidr::from_v6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7));
+                cidrs.push(IpCidr::from_v6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10));
+                continue;
+            }
+            if let Some((ip_part, prefix_part)) = s.split_once('/') {
+                let ip: IpAddr = ip_part
+                    .trim()
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("Invalid IP in trusted proxy CIDR '{s}'"))?;
+                let prefix: u8 = prefix_part
+                    .trim()
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("Invalid prefix length in CIDR '{s}'"))?;
+                match ip {
+                    IpAddr::V4(v4) if prefix <= 32 => cidrs.push(IpCidr::from_v4(v4, prefix)),
+                    IpAddr::V6(v6) if prefix <= 128 => cidrs.push(IpCidr::from_v6(v6, prefix)),
+                    _ => anyhow::bail!("Prefix length out of range in CIDR '{s}'"),
+                }
+            } else {
+                let ip: IpAddr = s
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("Invalid trusted proxy IP '{s}'"))?;
+                match ip {
+                    IpAddr::V4(v4) => cidrs.push(IpCidr::from_v4(v4, 32)),
+                    IpAddr::V6(v6) => cidrs.push(IpCidr::from_v6(v6, 128)),
+                }
+            }
+        }
+        Ok(Self { cidrs })
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.cidrs.is_empty()
+    }
+
+    #[inline]
+    fn is_trusted(&self, ip: IpAddr) -> bool {
+        self.cidrs.iter().any(|c| c.contains(ip))
+    }
+
+    /// Resolve the real client IP using the standard anti-spoofing rightmost-untrusted
+    /// walk over `X-Forwarded-For`, only when the direct TCP peer is trusted.
+    #[inline]
+    fn resolve_client_ip(
+        &self,
+        peer_ip: IpAddr,
+        peer_ip_str: &Arc<str>,
+        headers: &HeaderMap,
+    ) -> Arc<str> {
+        if self.cidrs.is_empty() || !self.is_trusted(peer_ip) {
+            return Arc::clone(peer_ip_str);
+        }
+        let mut leftmost_valid: Option<&str> = None;
+        for val in headers.get_all(&X_FORWARDED_FOR_NAME).iter().rev() {
+            let Ok(raw) = val.to_str() else {
+                continue;
+            };
+            for part in raw.rsplit(',') {
+                let candidate = part.trim();
+                let Ok(parsed) = candidate.parse::<IpAddr>() else {
+                    continue;
+                };
+                leftmost_valid = Some(candidate);
+                if !self.is_trusted(parsed) {
+                    return Arc::from(candidate);
+                }
+            }
+        }
+        match leftmost_valid {
+            Some(ip) => Arc::from(ip),
+            None => Arc::clone(peer_ip_str),
+        }
+    }
+}
 
 const HEALTHZ_OK_BODY: &[u8] = br#"{"status":"ok"}"#;
 const HEALTHZ_OK_LEN: HeaderValue = HeaderValue::from_static("15");
@@ -319,6 +469,7 @@ pub struct HttpServerConfig {
     pub request_timeout_secs: u64,
     pub max_connections: usize,
     pub access_log: AccessLogMode,
+    pub trusted_proxies: TrustedProxies,
 }
 
 impl Default for HttpServerConfig {
@@ -338,6 +489,7 @@ impl Default for HttpServerConfig {
             request_timeout_secs: 30,
             max_connections: 4096,
             access_log: AccessLogMode::Errors,
+            trusted_proxies: TrustedProxies::default(),
         }
     }
 }
@@ -589,6 +741,7 @@ struct RuntimeStatsResponse {
     active_workers: usize,
     active_connections: usize,
     worker_recycles: u64,
+    worker_restarts: u64,
     gc_runs: u64,
     peak_php_memory_mb: f64,
     in_flight: usize,
@@ -818,7 +971,8 @@ pub async fn serve_with_shutdown(
         let conn_guard = ActiveConnGuard::enter(Arc::clone(&state));
         let builder_clone = Arc::clone(&builder);
         let watcher = graceful.watcher();
-        let remote_ip: Arc<str> = Arc::from(remote_addr.ip().to_string());
+        let peer_ip = remote_addr.ip();
+        let remote_ip: Arc<str> = Arc::from(peer_ip.to_string());
 
         tokio::spawn(async move {
             let _conn_permit = permit;
@@ -826,7 +980,7 @@ pub async fn serve_with_shutdown(
             let svc = service_fn(move |req: Request<Incoming>| {
                 let st = Arc::clone(&state_clone);
                 let ip = Arc::clone(&remote_ip);
-                async move { handle_request(st, req, ip).await }
+                async move { handle_request(st, req, peer_ip, ip).await }
             });
 
             let conn = builder_clone.serve_connection(io, svc);
@@ -1010,6 +1164,7 @@ fn build_stats_response(state: &ServerState) -> Result<Response<RuntimeBody>, ht
         active_workers: pool_stats.active_workers,
         active_connections: state.active_connections.load(Ordering::Relaxed),
         worker_recycles: pool_stats.worker_recycles,
+        worker_restarts: pool_stats.worker_restarts,
         gc_runs: pool_stats.gc_runs,
         peak_php_memory_mb: (pool_stats.peak_php_memory_bytes as f64) / (1024.0 * 1024.0),
         in_flight: state.in_flight.load(Ordering::Relaxed),
@@ -1144,6 +1299,9 @@ fn render_prometheus_metrics(state: &ServerState) -> String {
          # HELP oxide_php_worker_recycles_total PHP worker recycles triggered by memory or request limits.\n\
          # TYPE oxide_php_worker_recycles_total counter\n\
          oxide_php_worker_recycles_total {}\n\
+         # HELP oxide_php_worker_restarts_total Unexpected PHP worker exits automatically recovered by the supervisor.\n\
+         # TYPE oxide_php_worker_restarts_total counter\n\
+         oxide_php_worker_restarts_total {}\n\
          # HELP oxide_php_gc_runs_total Out-of-band Zend cycle GC runs executed.\n\
          # TYPE oxide_php_gc_runs_total counter\n\
          oxide_php_gc_runs_total {}\n\
@@ -1154,6 +1312,7 @@ fn render_prometheus_metrics(state: &ServerState) -> String {
         pool.php_requests,
         pool.async_io_ops,
         pool.worker_recycles,
+        pool.worker_restarts,
         pool.gc_runs,
         pool.peak_php_memory_bytes,
     );
@@ -1177,7 +1336,8 @@ fn build_prometheus_metrics_response(
 async fn handle_request(
     state: Arc<ServerState>,
     req: Request<Incoming>,
-    remote_ip: Arc<str>,
+    peer_ip: IpAddr,
+    peer_ip_str: Arc<str>,
 ) -> Result<Response<RuntimeBody>, http::Error> {
     let start = Instant::now();
     state.total_requests.fetch_add(1, Ordering::Relaxed);
@@ -1202,12 +1362,21 @@ async fn handle_request(
     } else {
         None
     };
+    let traceparent = if log_mode != AccessLogMode::Off {
+        req.headers().get(&TRACEPARENT_NAME).cloned()
+    } else {
+        None
+    };
 
+    let client_ip = state
+        .config
+        .trusted_proxies
+        .resolve_client_ip(peer_ip, &peer_ip_str, req.headers());
     let (request_id, req_id_in_headers) = state.resolve_request_id(req.headers());
     let mut res = dispatch_request(
         &state,
         req,
-        Arc::clone(&remote_ip),
+        Arc::clone(&client_ip),
         &request_id,
         req_id_in_headers,
     )
@@ -1232,25 +1401,33 @@ async fn handle_request(
             let duration_ms = elapsed.as_secs_f64() * 1000.0;
             let path_display = req_uri.as_ref().map(|u| u.path()).unwrap_or("-");
             let req_id_display = request_id.to_str().unwrap_or("-");
+            let trace_display = traceparent
+                .as_ref()
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| is_valid_request_id(s.trim()))
+                .map(str::trim)
+                .unwrap_or("-");
             if status >= 500 {
                 warn!(
                     request_id = req_id_display,
+                    traceparent = trace_display,
                     method = %req_method,
                     path = path_display,
                     status,
                     duration_ms = format_args!("{duration_ms:.2}"),
-                    remote_ip = %remote_ip,
+                    remote_ip = %client_ip,
                     cache = cache_hdr,
                     "HTTP request completed"
                 );
             } else {
                 info!(
                     request_id = req_id_display,
+                    traceparent = trace_display,
                     method = %req_method,
                     path = path_display,
                     status,
                     duration_ms = format_args!("{duration_ms:.2}"),
-                    remote_ip = %remote_ip,
+                    remote_ip = %client_ip,
                     cache = cache_hdr,
                     "HTTP request completed"
                 );
@@ -1288,12 +1465,17 @@ async fn dispatch_request(
             }
         }
 
-        // 3. Rust Edge Fast-Path: Static File Serving (zero-syscall miss + in-memory compressed cache)
+        // 3. Rust Edge Fast-Path: Static File Serving (zero-syscall miss + RAM cache + Range)
         if (method == Method::GET || method == Method::HEAD) && path_str != "/" {
             if let Some(public_idx) = &state.public_dir_index {
                 if public_idx.might_contain(path_str) {
                     let head_only = method == Method::HEAD;
-                    let encoding = if head_only {
+                    let range_hdr = if head_only {
+                        None
+                    } else {
+                        req.headers().get(header::RANGE).and_then(|v| v.to_str().ok())
+                    };
+                    let encoding = if head_only || range_hdr.is_some() {
                         ClientEncoding::Identity
                     } else {
                         negotiate_encoding(req.headers().get(header::ACCEPT_ENCODING))
@@ -1303,9 +1485,9 @@ async fn dispatch_request(
                         .get(header::IF_NONE_MATCH)
                         .and_then(|v| v.to_str().ok());
                     if let Some(cached) = state.static_cache.get(path_str).await {
-                        if let Some(resp) =
-                            build_static_cached_response(state, &cached, head_only, encoding, inm)
-                        {
+                        if let Some(resp) = build_static_cached_response(
+                            state, &cached, head_only, encoding, inm, range_hdr,
+                        ) {
                             state.edge_hits.fetch_add(1, Ordering::Relaxed);
                             return Ok(resp);
                         }
@@ -1316,6 +1498,7 @@ async fn dispatch_request(
                         head_only,
                         encoding,
                         inm,
+                        range_hdr,
                     )
                     .await
                     {
@@ -2170,14 +2353,101 @@ fn is_blocked_php_extension(path: &Path) -> bool {
         })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ByteRange {
+    None,
+    Satisfiable { start: u64, end: u64 },
+    Unsatisfiable,
+}
+
+/// Parse a single RFC 9110 `Range: bytes=...` header. Multi-range headers fall back to full 200 OK.
+fn parse_single_byte_range(raw: &str, total_len: u64) -> ByteRange {
+    let trimmed = raw.trim();
+    if !starts_with_ignore_ascii_case(trimmed, "bytes=") {
+        return ByteRange::None;
+    }
+    let spec = trimmed[6..].trim();
+    if spec.is_empty() || spec.contains(',') {
+        return ByteRange::None;
+    }
+    let Some((start_s, end_s)) = spec.split_once('-') else {
+        return ByteRange::None;
+    };
+    let start_s = start_s.trim();
+    let end_s = end_s.trim();
+
+    if total_len == 0 {
+        return ByteRange::Unsatisfiable;
+    }
+
+    if start_s.is_empty() {
+        // Suffix range: bytes=-N
+        let Ok(suffix) = end_s.parse::<u64>() else {
+            return ByteRange::None;
+        };
+        if suffix == 0 {
+            return ByteRange::Unsatisfiable;
+        }
+        let start = total_len.saturating_sub(suffix);
+        return ByteRange::Satisfiable {
+            start,
+            end: total_len - 1,
+        };
+    }
+
+    let Ok(start) = start_s.parse::<u64>() else {
+        return ByteRange::None;
+    };
+    if start >= total_len {
+        return ByteRange::Unsatisfiable;
+    }
+
+    if end_s.is_empty() {
+        return ByteRange::Satisfiable {
+            start,
+            end: total_len - 1,
+        };
+    }
+
+    let Ok(end_raw) = end_s.parse::<u64>() else {
+        return ByteRange::None;
+    };
+    if end_raw < start {
+        return ByteRange::Unsatisfiable;
+    }
+    ByteRange::Satisfiable {
+        start,
+        end: end_raw.min(total_len - 1),
+    }
+}
+
+fn build_range_unsatisfiable(total_len: u64) -> Option<Response<RuntimeBody>> {
+    let mut resp = Response::new(RuntimeBody::full(Bytes::new()));
+    *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+    let h = resp.headers_mut();
+    if let Ok(cr) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
+        h.insert(header::CONTENT_RANGE, cr);
+    }
+    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    Some(resp)
+}
+
 fn build_static_cached_response(
     state: &ServerState,
     entry: &StaticCachedFile,
     head_only: bool,
     encoding: ClientEncoding,
     if_none_match: Option<&str>,
+    range_hdr: Option<&str>,
 ) -> Option<Response<RuntimeBody>> {
-    build_static_entry_response(Some(state), entry, head_only, encoding, if_none_match)
+    build_static_entry_response(
+        Some(state),
+        entry,
+        head_only,
+        encoding,
+        if_none_match,
+        range_hdr,
+    )
 }
 
 fn build_static_entry_response(
@@ -2186,6 +2456,7 @@ fn build_static_entry_response(
     head_only: bool,
     encoding: ClientEncoding,
     if_none_match: Option<&str>,
+    range_hdr: Option<&str>,
 ) -> Option<Response<RuntimeBody>> {
     if let (Some(inm), Some(etag)) = (if_none_match, entry.etag.as_ref()) {
         if let Ok(etag_str) = etag.to_str() {
@@ -2199,6 +2470,42 @@ fn build_static_entry_response(
                     HeaderValue::from_static("public, max-age=3600"),
                 );
                 return Some(resp);
+            }
+        }
+    }
+
+    if !head_only {
+        if let Some(raw_range) = range_hdr {
+            let total_len = entry.bytes.len() as u64;
+            match parse_single_byte_range(raw_range, total_len) {
+                ByteRange::Unsatisfiable => return build_range_unsatisfiable(total_len),
+                ByteRange::Satisfiable { start, end } => {
+                    let s = start as usize;
+                    let e = (end as usize) + 1;
+                    let slice = entry.bytes.slice(s..e);
+                    let mut resp = Response::new(RuntimeBody::full(slice));
+                    *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+                    let h = resp.headers_mut();
+                    h.reserve(6);
+                    h.insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static(entry.content_type),
+                    );
+                    h.insert(header::CONTENT_LENGTH, content_length_header(e - s));
+                    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                    if let Ok(cr) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_len}")) {
+                        h.insert(header::CONTENT_RANGE, cr);
+                    }
+                    h.insert(
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static("public, max-age=3600"),
+                    );
+                    if let Some(etag) = entry.etag.as_ref() {
+                        h.insert(header::ETAG, etag.clone());
+                    }
+                    return Some(resp);
+                }
+                ByteRange::None => {}
             }
         }
     }
@@ -2231,12 +2538,13 @@ fn build_static_entry_response(
 
     let mut resp = Response::new(RuntimeBody::full(body));
     let h = resp.headers_mut();
-    h.reserve(6);
+    h.reserve(7);
     h.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static(entry.content_type),
     );
     h.insert(header::CONTENT_LENGTH, wire_len);
+    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     h.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=3600"),
@@ -2267,6 +2575,7 @@ async fn try_serve_static(
         head_only,
         ClientEncoding::Identity,
         if_none_match,
+        None,
     )
     .await
 }
@@ -2278,6 +2587,7 @@ async fn try_serve_static_cached(
     head_only: bool,
     encoding: ClientEncoding,
     if_none_match: Option<&str>,
+    range_hdr: Option<&str>,
 ) -> Option<Response<RuntimeBody>> {
     let rel = req_path.trim_start_matches('/');
     if rel.is_empty() {
@@ -2392,7 +2702,7 @@ async fn try_serve_static_cached(
                     .insert(req_path.to_string(), Arc::clone(&entry))
                     .await;
             }
-            return build_static_entry_response(state, &entry, false, encoding, None);
+            return build_static_entry_response(state, &entry, false, encoding, None, range_hdr);
         }
         StaticLookup::Stream {
             canonical,
@@ -2400,14 +2710,34 @@ async fn try_serve_static_cached(
             file_len,
             etag,
         } => {
+            let (status, start_offset, bytes_to_send, content_range) = match range_hdr
+                .map(|r| parse_single_byte_range(r, file_len))
+                .unwrap_or(ByteRange::None)
+            {
+                ByteRange::Unsatisfiable => return build_range_unsatisfiable(file_len),
+                ByteRange::Satisfiable { start, end } => (
+                    StatusCode::PARTIAL_CONTENT,
+                    start,
+                    end - start + 1,
+                    Some(format!("bytes {start}-{end}/{file_len}")),
+                ),
+                ByteRange::None => (StatusCode::OK, 0, file_len, None),
+            };
+
             let mut file = tokio::fs::File::open(&canonical).await.ok()?;
+            if start_offset > 0 {
+                file.seek(SeekFrom::Start(start_offset)).await.ok()?;
+            }
             let (tx, rx) = mpsc::channel::<Bytes>(8);
             tokio::spawn(async move {
+                let mut remaining = bytes_to_send;
                 let mut buf = vec![0u8; STATIC_STREAM_CHUNK_BYTES];
-                loop {
-                    match file.read(&mut buf).await {
+                while remaining > 0 {
+                    let max_read = (remaining as usize).min(buf.len());
+                    match file.read(&mut buf[..max_read]).await {
                         Ok(0) => break,
                         Ok(n) => {
+                            remaining = remaining.saturating_sub(n as u64);
                             if tx.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
                                 break;
                             }
@@ -2419,7 +2749,20 @@ async fn try_serve_static_cached(
                     }
                 }
             });
-            (RuntimeBody::stream(rx), content_type, file_len, etag)
+
+            let mut builder = Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, content_type)
+                .header(header::CONTENT_LENGTH, bytes_to_send.to_string())
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CACHE_CONTROL, "public, max-age=3600");
+            if let Some(cr) = content_range {
+                builder = builder.header(header::CONTENT_RANGE, cr);
+            }
+            if let Some(et) = etag {
+                builder = builder.header(header::ETAG, et);
+            }
+            return builder.body(RuntimeBody::stream(rx)).ok();
         }
     };
 
@@ -2427,6 +2770,7 @@ async fn try_serve_static_cached(
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CONTENT_LENGTH, file_len.to_string())
+        .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CACHE_CONTROL, "public, max-age=3600");
 
     if let Some(etag) = etag_str {
@@ -2781,6 +3125,7 @@ mod tests {
             false,
             ClientEncoding::Zstd,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -2796,6 +3141,7 @@ mod tests {
             "/app.css",
             false,
             ClientEncoding::Gzip,
+            None,
             None,
         )
         .await
@@ -2820,6 +3166,116 @@ mod tests {
         )
         .unwrap();
         assert_eq!(second_decoded, second_payload);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_trusted_proxies_and_anti_spoofing() {
+        let tp = TrustedProxies::parse(&["private".to_string()]).unwrap();
+        let peer_proxy: IpAddr = "10.0.1.5".parse().unwrap();
+        let peer_proxy_str: Arc<str> = Arc::from("10.0.1.5");
+        let peer_public: IpAddr = "198.51.100.9".parse().unwrap();
+        let peer_public_str: Arc<str> = Arc::from("198.51.100.9");
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            X_FORWARDED_FOR_NAME,
+            HeaderValue::from_static("1.2.3.4, 203.0.113.42, 10.0.0.99"),
+        );
+
+        // From trusted proxy: skips trusted 10.0.0.99, returns rightmost untrusted 203.0.113.42 (ignores spoofed 1.2.3.4)
+        assert_eq!(
+            &*tp.resolve_client_ip(peer_proxy, &peer_proxy_str, &hdrs),
+            "203.0.113.42"
+        );
+        // From untrusted public peer: ignores X-Forwarded-For completely
+        assert_eq!(
+            &*tp.resolve_client_ip(peer_public, &peer_public_str, &hdrs),
+            "198.51.100.9"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_static_byte_ranges_inline_and_streamed() {
+        assert_eq!(
+            parse_single_byte_range("bytes=0-9", 100),
+            ByteRange::Satisfiable { start: 0, end: 9 }
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=90-", 100),
+            ByteRange::Satisfiable { start: 90, end: 99 }
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=-10", 100),
+            ByteRange::Satisfiable { start: 90, end: 99 }
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=200-300", 100),
+            ByteRange::Unsatisfiable
+        );
+
+        let base = std::env::temp_dir().join(format!(
+            "runtime_http_range_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("small.txt"), b"0123456789ABCDEF").unwrap();
+        let big: Vec<u8> = (0..((STATIC_INLINE_MAX_BYTES as usize) + 2048))
+            .map(|i| b'A' + (i % 26) as u8)
+            .collect();
+        fs::write(base.join("big.bin"), &big).unwrap();
+
+        let canon = tokio::fs::canonicalize(&base).await.unwrap();
+
+        // Inline 206 Partial Content
+        let r1 = try_serve_static_cached(
+            None,
+            &canon,
+            "/small.txt",
+            false,
+            ClientEncoding::Identity,
+            None,
+            Some("bytes=4-9"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r1.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(r1.headers().get(header::CONTENT_RANGE).unwrap(), "bytes 4-9/16");
+        let b1 = r1.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&b1[..], b"456789");
+
+        // Inline 416 Range Not Satisfiable
+        let r416 = try_serve_static_cached(
+            None,
+            &canon,
+            "/small.txt",
+            false,
+            ClientEncoding::Identity,
+            None,
+            Some("bytes=99-120"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r416.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(r416.headers().get(header::CONTENT_RANGE).unwrap(), "bytes */16");
+
+        // Streamed (> 256 KiB) 206 Partial Content with seek + exact byte count
+        let r_big = try_serve_static_cached(
+            None,
+            &canon,
+            "/big.bin",
+            false,
+            ClientEncoding::Identity,
+            None,
+            Some("bytes=1000-1099"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_big.status(), StatusCode::PARTIAL_CONTENT);
+        let b_big = r_big.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&b_big[..], &big[1000..1100]);
 
         let _ = fs::remove_dir_all(&base);
     }

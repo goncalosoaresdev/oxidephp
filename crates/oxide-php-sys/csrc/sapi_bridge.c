@@ -68,6 +68,8 @@ static zend_string *g_hdr_authorization = NULL;
 static zend_string *g_hdr_cache_control = NULL;
 static zend_string *g_hdr_if_none_match = NULL;
 static zend_string *g_hdr_x_request_id = NULL;
+static zend_string *g_hdr_traceparent = NULL;
+static zend_string *g_hdr_tracestate = NULL;
 static zend_string *g_hdr_x_forwarded_for = NULL;
 static zend_string *g_hdr_x_forwarded_host = NULL;
 static zend_string *g_hdr_x_forwarded_proto = NULL;
@@ -97,6 +99,8 @@ static zend_string *g_srv_http_authorization = NULL;
 static zend_string *g_srv_http_cache_control = NULL;
 static zend_string *g_srv_http_if_none_match = NULL;
 static zend_string *g_srv_http_x_request_id = NULL;
+static zend_string *g_srv_http_traceparent = NULL;
+static zend_string *g_srv_http_tracestate = NULL;
 static zend_string *g_srv_http_x_forwarded_for = NULL;
 static zend_string *g_srv_http_x_forwarded_host = NULL;
 static zend_string *g_srv_http_x_forwarded_proto = NULL;
@@ -169,6 +173,8 @@ static PHP_MINIT_FUNCTION(runtime) {
     INIT_INTERNED(g_hdr_cache_control, "cache-control");
     INIT_INTERNED(g_hdr_if_none_match, "if-none-match");
     INIT_INTERNED(g_hdr_x_request_id, "x-request-id");
+    INIT_INTERNED(g_hdr_traceparent, "traceparent");
+    INIT_INTERNED(g_hdr_tracestate, "tracestate");
     INIT_INTERNED(g_hdr_x_forwarded_for, "x-forwarded-for");
     INIT_INTERNED(g_hdr_x_forwarded_host, "x-forwarded-host");
     INIT_INTERNED(g_hdr_x_forwarded_proto, "x-forwarded-proto");
@@ -197,6 +203,8 @@ static PHP_MINIT_FUNCTION(runtime) {
     INIT_INTERNED(g_srv_http_cache_control, "HTTP_CACHE_CONTROL");
     INIT_INTERNED(g_srv_http_if_none_match, "HTTP_IF_NONE_MATCH");
     INIT_INTERNED(g_srv_http_x_request_id, "HTTP_X_REQUEST_ID");
+    INIT_INTERNED(g_srv_http_traceparent, "HTTP_TRACEPARENT");
+    INIT_INTERNED(g_srv_http_tracestate, "HTTP_TRACESTATE");
     INIT_INTERNED(g_srv_http_x_forwarded_for, "HTTP_X_FORWARDED_FOR");
     INIT_INTERNED(g_srv_http_x_forwarded_host, "HTTP_X_FORWARDED_HOST");
     INIT_INTERNED(g_srv_http_x_forwarded_proto, "HTTP_X_FORWARDED_PROTO");
@@ -248,6 +256,10 @@ static inline zend_string *lookup_interned_header_key(const char *name, size_t l
         case 10:
             if (name[0] == 'u' && memcmp(name, "user-agent", 10) == 0) return g_hdr_user_agent;
             if (name[0] == 'c' && memcmp(name, "connection", 10) == 0) return g_hdr_connection;
+            if (name[0] == 't' && memcmp(name, "tracestate", 10) == 0) return g_hdr_tracestate;
+            break;
+        case 11:
+            if (memcmp(name, "traceparent", 11) == 0) return g_hdr_traceparent;
             break;
         case 12:
             if (name[0] == 'c' && memcmp(name, "content-type", 12) == 0) return g_hdr_content_type;
@@ -321,7 +333,11 @@ static inline zend_string *lookup_interned_server_key(const char *name, size_t l
             if (name[0] == 'H') {
                 if (memcmp(name, "HTTP_USER_AGENT", 15) == 0) return g_srv_http_user_agent;
                 if (memcmp(name, "HTTP_CONNECTION", 15) == 0) return g_srv_http_connection;
+                if (memcmp(name, "HTTP_TRACESTATE", 15) == 0) return g_srv_http_tracestate;
             }
+            break;
+        case 16:
+            if (memcmp(name, "HTTP_TRACEPARENT", 16) == 0) return g_srv_http_traceparent;
             break;
         case 17:
             if (name[0] == 'H') {

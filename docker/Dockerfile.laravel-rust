@@ -6,6 +6,7 @@ ARG LARAVEL_VERSION=13
 # Build the Laravel application using the exact target runtime's PHP binary & extensions
 FROM ${RUNTIME_IMAGE} AS laravel-app
 ARG LARAVEL_VERSION
+USER root
 
 COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
 
@@ -72,12 +73,12 @@ EOF
 
 RUN cd /src/app && php artisan config:cache && php artisan route:cache
 
-# Final minimal Laravel image on OxidePHP (Zero Octane)
+# Final minimal Laravel image on OxidePHP (Zero Octane, runs as non-root `oxide`)
 FROM ${RUNTIME_IMAGE} AS laravel-rust
 
-COPY --from=laravel-app /src/app /var/www/laravel
-COPY php/laravel-worker.php /app/laravel-worker.php
-COPY php/laravel-async-worker.php /app/laravel-async-worker.php
+COPY --chown=oxide:oxide --from=laravel-app /src/app /var/www/laravel
+COPY --chown=oxide:oxide php/laravel-worker.php /app/laravel-worker.php
+COPY --chown=oxide:oxide php/laravel-async-worker.php /app/laravel-async-worker.php
 
 WORKDIR /var/www/laravel
 ENV LARAVEL_APP_DIR=/var/www/laravel

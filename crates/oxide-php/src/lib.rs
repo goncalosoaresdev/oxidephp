@@ -107,6 +107,8 @@ fn static_cgi_header_key(name: &str) -> Option<&'static str> {
         "user-agent" => Some("HTTP_USER_AGENT"),
         "connection" => Some("HTTP_CONNECTION"),
         "x-request-id" => Some("HTTP_X_REQUEST_ID"),
+        "traceparent" => Some("HTTP_TRACEPARENT"),
+        "tracestate" => Some("HTTP_TRACESTATE"),
         "authorization" => Some("HTTP_AUTHORIZATION"),
         "cache-control" => Some("HTTP_CACHE_CONTROL"),
         "if-none-match" => Some("HTTP_IF_NONE_MATCH"),
@@ -583,6 +585,7 @@ pub struct PoolStats {
     pub php_requests: AtomicU64,
     pub cancelled_requests: AtomicU64,
     pub worker_recycles: AtomicU64,
+    pub worker_restarts: AtomicU64,
     pub gc_runs: AtomicU64,
     pub async_io_ops: AtomicU64,
     pub active_workers: AtomicUsize,
@@ -594,6 +597,7 @@ pub struct PoolStatsSnapshot {
     pub php_requests: u64,
     pub cancelled_requests: u64,
     pub worker_recycles: u64,
+    pub worker_restarts: u64,
     pub gc_runs: u64,
     pub async_io_ops: u64,
     pub active_workers: usize,
@@ -606,6 +610,7 @@ impl PoolStats {
             php_requests: self.php_requests.load(Ordering::Relaxed),
             cancelled_requests: self.cancelled_requests.load(Ordering::Relaxed),
             worker_recycles: self.worker_recycles.load(Ordering::Relaxed),
+            worker_restarts: self.worker_restarts.load(Ordering::Relaxed),
             gc_runs: self.gc_runs.load(Ordering::Relaxed),
             async_io_ops: self.async_io_ops.load(Ordering::Relaxed),
             active_workers: self.active_workers.load(Ordering::Relaxed),
@@ -701,7 +706,7 @@ pub struct WorkerPool {
     limiter: Arc<Semaphore>,
     handles: Mutex<Vec<JoinHandle<()>>>,
     stats: Arc<PoolStats>,
-    shutdown_called: AtomicBool,
+    shutdown_called: Arc<AtomicBool>,
 }
 
 impl WorkerPool {
@@ -749,6 +754,7 @@ impl WorkerPool {
         let (ready_tx, ready_rx) = bounded::<Result<(), String>>(workers);
         let limiter = Arc::new(Semaphore::new(max_in_flight));
         let stats = Arc::new(PoolStats::default());
+        let shutdown_called = Arc::new(AtomicBool::new(false));
         let mut handles = Vec::with_capacity(workers);
 
         let max_memory_bytes = config.max_memory_mb.saturating_mul(1024 * 1024);
@@ -761,6 +767,7 @@ impl WorkerPool {
             let rx_clone = rx.clone();
             let ready_tx_clone = ready_tx.clone();
             let stats_clone = Arc::clone(&stats);
+            let shutdown_clone = Arc::clone(&shutdown_called);
             let script_clone = script_cstr.clone();
             let max_requests = config.max_requests;
             let gc_interval = config.gc_interval;
@@ -825,23 +832,81 @@ impl WorkerPool {
                         submit_http: Some(cb_submit_http),
                     };
 
-                    let state_ptr = (&mut *state as *mut WorkerState) as *mut c_void;
-                    let rc = unsafe {
-                        runtime_php_run_worker(
-                            script_clone.as_ptr(),
-                            state_ptr,
-                            &callbacks,
-                            &worker_options,
-                        )
-                    };
-                    if let Some(rtx) = state.ready_tx.take() {
-                        let _ = rtx.send(Err(format!(
-                            "PHP worker {worker_id} exited before becoming ready (rc={rc})"
-                        )));
+                    const MAX_RAPID_CRASHES: u32 = 5;
+                    let mut rapid_crashes: u32 = 0;
+
+                    loop {
+                        let run_started = Instant::now();
+                        let state_ptr = (&mut *state as *mut WorkerState) as *mut c_void;
+                        let rc = unsafe {
+                            runtime_php_run_worker(
+                                script_clone.as_ptr(),
+                                state_ptr,
+                                &callbacks,
+                                &worker_options,
+                            )
+                        };
+
+                        // Fail fast during initial startup readiness barrier
+                        if let Some(rtx) = state.ready_tx.take() {
+                            let _ = rtx.send(Err(format!(
+                                "PHP worker {worker_id} exited before becoming ready (rc={rc})"
+                            )));
+                            break;
+                        }
+
+                        // Clean up any leftover per-request resources on unexpected exit
+                        state.active_stream_tx.take();
+                        state.active_stream_permit.take();
+                        state.current_job.take();
+                        state.in_flight_jobs.clear();
+                        state.pending_io_ops = 0;
+                        state.requests_on_worker = 0;
+                        cleanup_uploaded_files(&mut state.uploaded_files);
+
+                        if shutdown_clone.load(Ordering::Acquire) || state.http_channel_closed {
+                            break;
+                        }
+
+                        if run_started.elapsed() >= Duration::from_secs(10) {
+                            rapid_crashes = 0;
+                        } else {
+                            rapid_crashes += 1;
+                        }
+
+                        if rapid_crashes > MAX_RAPID_CRASHES {
+                            error!(
+                                worker_id,
+                                rc,
+                                rapid_crashes,
+                                "PHP worker exceeded rapid restart limit; stopping worker thread"
+                            );
+                            break;
+                        }
+
+                        let backoff_ms = (100u64 << rapid_crashes.saturating_sub(1).min(4)).min(2000);
+                        stats_clone.worker_restarts.fetch_add(1, Ordering::Relaxed);
+                        warn!(
+                            worker_id,
+                            rc,
+                            rapid_crashes,
+                            backoff_ms,
+                            "PHP worker exited unexpectedly; respawning fresh ZTS context"
+                        );
+
+                        // Interruptible backoff sleep so SIGTERM exits immediately
+                        let sleep_deadline = Instant::now() + Duration::from_millis(backoff_ms);
+                        while Instant::now() < sleep_deadline {
+                            if shutdown_clone.load(Ordering::Acquire) {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(25));
+                        }
+                        if shutdown_clone.load(Ordering::Acquire) {
+                            break;
+                        }
                     }
-                    if rc != 0 {
-                        error!(worker_id, rc, "PHP worker exited with error");
-                    }
+
                     stats_clone.active_workers.fetch_sub(1, Ordering::Release);
                 })
                 .context("Failed to spawn PHP worker thread")?;
@@ -856,7 +921,7 @@ impl WorkerPool {
             limiter,
             handles: Mutex::new(handles),
             stats,
-            shutdown_called: AtomicBool::new(false),
+            shutdown_called,
         };
 
         // Fail-fast startup readiness barrier: wait for every worker to finish booting

@@ -215,6 +215,13 @@ COPY php/async-bench-worker.php /app/async-worker.php
 COPY php/laravel-worker.php /app/laravel-worker.php
 COPY php/laravel-async-worker.php /app/laravel-async-worker.php
 
+# Run as non-root user (uid=1000) by default for container security hardening.
+# Downstream Dockerfiles calling install-oxide-extensions can switch to USER root temporarily.
+RUN groupadd --gid 1000 oxide \
+    && useradd --uid 1000 --gid 1000 --shell /usr/sbin/nologin --create-home oxide \
+    && chown -R oxide:oxide /app \
+    && chmod 1777 /tmp
+
 # Keep mimalloc lock-free speed while promptly returning unused OS pages for low container RSS
 ENV MIMALLOC_EAGER_COMMIT=0
 ENV MIMALLOC_PURGE_DELAY=10
@@ -227,5 +234,7 @@ ENV OXIDE_MAX_MEMORY_MB=128
 ENV OXIDE_GC_INTERVAL=250
 
 EXPOSE 8080
+
+USER oxide
 
 ENTRYPOINT ["/usr/local/bin/oxidephp"]

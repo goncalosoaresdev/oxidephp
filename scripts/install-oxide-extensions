@@ -271,6 +271,10 @@ if [ "${#TO_INSTALL[@]}" -eq 0 ]; then
   exit 0
 fi
 
+if [ "$(id -u)" -ne 0 ]; then
+  die "Must run as root (OxidePHP defaults to non-root user 'oxide'; add 'USER root' before RUN install-oxide-extensions, then 'USER oxide' after)"
+fi
+
 [ -n "${EXTRA_BUILD_DEPS}" ] && ALL_BUILD_DEPS="${ALL_BUILD_DEPS} ${EXTRA_BUILD_DEPS}"
 [ -n "${EXTRA_RUNTIME_DEPS}" ] && ALL_RUNTIME_DEPS="${ALL_RUNTIME_DEPS} ${EXTRA_RUNTIME_DEPS}"
 

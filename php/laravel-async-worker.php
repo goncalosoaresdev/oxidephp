@@ -126,6 +126,17 @@ $acquireSandbox = static function () use (&$sandboxPool, $baseApp, $sharedAsyncG
 
 $defaultLocale = $baseApp->getLocale();
 
+// Optional user-supplied per-request flush hook (PHP file returning callable(Application): void)
+$customFlushHook = null;
+$flushHookPath = getenv('OXIDE_FLUSH_HOOK');
+if (is_string($flushHookPath) && $flushHookPath !== '') {
+    $loadedHook = require $flushHookPath;
+    if (!is_callable($loadedHook)) {
+        throw new \RuntimeException("OXIDE_FLUSH_HOOK ({$flushHookPath}) must return a callable");
+    }
+    $customFlushHook = $loadedHook;
+}
+
 $activateSandbox = static function (\Illuminate\Foundation\Application $sandbox, \Illuminate\Http\Request $req): void {
     \Illuminate\Container\Container::setInstance($sandbox);
     \Illuminate\Support\Facades\Facade::setFacadeApplication($sandbox);
@@ -136,7 +147,7 @@ $activateSandbox = static function (\Illuminate\Foundation\Application $sandbox,
     }
 };
 
-$releaseSandbox = static function (array $ctx) use (&$sandboxPool, $defaultLocale): void {
+$releaseSandbox = static function (array $ctx) use (&$sandboxPool, $defaultLocale, $customFlushHook): void {
     $app = $ctx['app'];
     $app->forgetScopedInstances();
     if ($app->resolved('auth')) {
@@ -193,6 +204,9 @@ $releaseSandbox = static function (array $ctx) use (&$sandboxPool, $defaultLocal
     }
     if ($app->getLocale() !== $defaultLocale) {
         $app->setLocale($defaultLocale);
+    }
+    if ($customFlushHook !== null) {
+        $customFlushHook($app);
     }
     $sandboxPool[] = $ctx;
 };

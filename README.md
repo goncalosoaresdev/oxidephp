@@ -18,12 +18,13 @@ No PHP-FPM, no Nginx/Caddy sidecar, and no Laravel Octane required — a single 
 - **PHP Fiber + Tokio Async I/O** — Optional async worker mode (`laravel-async-worker.php` / `async-bench-worker.php`) multiplexing concurrent PHP Fibers over a shared Tokio `reqwest` HTTP/2 client pool.
 - **Rust Edge Layer**
   - Lock-free `/healthz` & `/up` probes (`GET` and `HEAD`).
-  - Hardened static file serving (`OXIDE_PUBLIC_DIR`) with dotfile/symlink containment, `ETag` / `304 Not Modified`, and chunked streaming for large files.
+  - Hardened static file serving (`OXIDE_PUBLIC_DIR`) with dotfile/symlink containment, `ETag` / `304 Not Modified`, HTTP `Range` (`206 Partial Content`), RAM caching with `zstd`/`gzip`, and chunked streaming for large files.
   - RFC-aware in-memory response cache (Host-partitioned, `Authorization` / `Cookie` / `Set-Cookie` / `Vary` safe, singleflight stampede coalescing, lazy `zstd` & `gzip` compression).
 - **Production Hardening**
+  - Runs as non-root user `oxide` (`uid=1000`) by default; auto-respawning PHP worker supervisor with exponential backoff (`oxide_php_worker_restarts_total`).
   - Bounded connections (`OXIDE_MAX_CONNECTIONS`), HTTP/2 stream & header limits, body size cap (`413`), header/body read timeouts (`408`), and zero-syscall atomic per-request execution watchdog (`504`).
   - Isolated admin listener (`127.0.0.1:9090` by default) exposing JSON `/_oxide/stats` and Prometheus `/metrics` (with status-class counters and request latency histograms).
-  - Automatic `X-Request-Id` generation/propagation (to PHP `HTTP_X_REQUEST_ID` and HTTP responses) and configurable structured access logging (`OXIDE_ACCESS_LOG=off|errors|all`).
+  - Automatic `X-Request-Id` generation/propagation, W3C `traceparent` forwarding & logging, `OXIDE_TRUSTED_PROXIES` CIDR anti-spoofing client IP resolution, and configurable structured access logging (`OXIDE_ACCESS_LOG=off|errors|all`).
   - Fail-fast worker startup barrier and graceful `SIGTERM`/`SIGINT` connection draining.
   - Automatic cgroup v1/v2 CPU detection to prevent thread oversubscription in containers.
 
@@ -45,13 +46,15 @@ Every OxidePHP image ships with `install-oxide-extensions` (plus `phpize`, `php-
 ```dockerfile
 FROM ghcr.io/goncalosoaresdev/oxidephp:php8.3
 
-# Core extensions (pdo_pgsql, gd, gmp, bz2, ldap, ffi, xsl, ...) and PECL (amqp, imagick, apcu, igbinary, ...)
+# OxidePHP runs as non-root `oxide` (uid=1000) by default; switch to root briefly to build extensions
+USER root
 RUN install-oxide-extensions pdo_pgsql gd amqp igbinary
 
 # Pin a specific PECL version or pass custom compile/configure flags:
 RUN OXIDE_EXT_CFLAGS="-O3" \
     OXIDE_EXT_CONFIGURE_FLAGS="--with-webp --with-jpeg" \
     install-oxide-extensions amqp-2.1.2
+USER oxide
 ```
 
 Run `install-oxide-extensions --list` to inspect the built-in extension catalog, or pass `OXIDE_EXT_APT_BUILD_DEPS` / `OXIDE_EXT_APT_RUNTIME_DEPS` for arbitrary third-party PECL packages needing custom system libraries.
@@ -115,6 +118,9 @@ All flags can be configured via CLI arguments or environment variables:
 | `OXIDE_EXPOSE_ERRORS` | `false` | Return raw PHP exception message in 500 body (`false` recommended in production) |
 | `OXIDE_LOG_FORMAT` | `pretty` | `pretty` or `json` structured logging |
 | `OXIDE_ACCESS_LOG` | `errors` | Structured HTTP access logs (`off`, `errors` for 5xx only, or `all`) |
+| `OXIDE_TRUSTED_PROXIES` | *(unset)* | Comma-separated proxy IPs/CIDRs for `X-Forwarded-For` client IP resolution (supports `private` and `*`) |
+| `OXIDE_FLUSH_HOOK` | *(unset)* | Optional PHP file returning `callable(Application): void` run after each Laravel request to reset custom singletons |
+| `OXIDE_SYNC_SUPERGLOBALS` | `false` | Opt-in per-request `$_SERVER`/`$_GET`/`$_POST`/`$_COOKIE`/`$_FILES` sync in `laravel-worker.php` for legacy SDKs |
 
 ---
 
@@ -137,6 +143,7 @@ docker/
   docker-compose.laravel.example.yml  # Local Docker Compose test harness
 scripts/
   install-oxide-extensions  # Single-layer core & PECL PHP extension installer for app Dockerfiles
+  soak-test.sh              # Mixed-workload stability, RSS memory-bound & temp-file leak soak test
   verify-matrix.sh          # End-to-end PHP (8.2–8.6), hardening & Laravel (12–13) verification
 ```
 

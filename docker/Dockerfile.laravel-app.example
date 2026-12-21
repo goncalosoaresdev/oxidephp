@@ -13,14 +13,19 @@ FROM ${OXIDE_IMAGE}
 WORKDIR /var/www/app
 
 # Optional: install extra PHP core or PECL extensions in a single slim layer
+# (OxidePHP runs as non-root `oxide` by default, so switch to root briefly for apt/phpize)
+# USER root
 # RUN install-oxide-extensions pdo_pgsql gd amqp imagick apcu igbinary
+# USER oxide
 
 # Copy your Laravel application (including vendor/ and built public/ assets,
 # or run composer install + npm run build in an earlier build stage).
-COPY . /var/www/app
+COPY --chown=oxide:oxide . /var/www/app
 
 # Optional: override PHP INI defaults cleanly via conf.d/99-app.ini
+# USER root
 # RUN printf "memory_limit=512M\ndate.timezone=UTC\n" > /usr/local/etc/php/conf.d/99-app.ini
+# USER oxide
 
 ENV LARAVEL_APP_DIR=/var/www/app
 ENV OXIDE_SCRIPT=/app/laravel-worker.php
