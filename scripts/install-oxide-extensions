@@ -1,0 +1,438 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# OxidePHP Extension Installer
+#
+# Installs bundled PHP core extensions and PECL extensions cleanly in a single
+# Docker RUN layer against OxidePHP's embedded ZTS libphp, then purges temporary
+# compiler/dev packages while preserving minimal runtime shared libraries.
+#
+# Usage:
+#   install-oxide-extensions pdo_pgsql gd amqp apcu igbinary
+#   install-oxide-extensions amqp-2.1.2
+#   install-oxide-extensions --list
+#   install-oxide-extensions --installed
+#
+# Environment variables for custom compilation:
+#   OXIDE_EXT_CFLAGS           Extra C/C++ compiler flags (default: "-O3")
+#   OXIDE_EXT_CONFIGURE_FLAGS  Extra flags passed to ./configure
+#   OXIDE_EXT_APT_BUILD_DEPS   Extra apt build-time packages (purged after build)
+#   OXIDE_EXT_APT_RUNTIME_DEPS Extra apt runtime packages (kept in final image)
+
+PHP_BIN="${PHP_BIN:-/usr/local/bin/php}"
+PHPIZE_BIN="${PHPIZE_BIN:-/usr/local/bin/phpize}"
+PHP_CONFIG_BIN="${PHP_CONFIG_BIN:-/usr/local/bin/php-config}"
+CONF_D="${OXIDE_PHP_CONF_D:-/usr/local/etc/php/conf.d}"
+
+EXT_CFLAGS="${OXIDE_EXT_CFLAGS:--O3}"
+EXT_CONFIGURE_FLAGS="${OXIDE_EXT_CONFIGURE_FLAGS:-}"
+EXTRA_BUILD_DEPS="${OXIDE_EXT_APT_BUILD_DEPS:-}"
+EXTRA_RUNTIME_DEPS="${OXIDE_EXT_APT_RUNTIME_DEPS:-}"
+
+FORCE=0
+VERBOSE=0
+
+usage() {
+  cat <<'EOF'
+Usage: install-oxide-extensions [OPTIONS] <ext1> [ext2 ...]
+
+Install bundled PHP core extensions or PECL extensions (with optional version
+pinning like `amqp-2.1.2`) into an OxidePHP container image.
+
+Options:
+  --list         List built-in catalog of core and PECL extensions
+  --installed    List currently loaded PHP extensions (php -m)
+  --force        Recompile even if the extension is already loaded
+  --verbose      Show full configure/make output
+  -h, --help     Show this help message
+
+Compile-flag environment variables:
+  OXIDE_EXT_CFLAGS           C/C++ compiler flags (default: -O3)
+  OXIDE_EXT_CONFIGURE_FLAGS  Extra ./configure flags for the requested extension(s)
+  OXIDE_EXT_APT_BUILD_DEPS   Extra apt build packages (purged after install)
+  OXIDE_EXT_APT_RUNTIME_DEPS Extra apt runtime packages (kept after install)
+
+Examples:
+  install-oxide-extensions pdo_pgsql gd amqp
+  install-oxide-extensions igbinary apcu imagick
+  OXIDE_EXT_CONFIGURE_FLAGS="--with-webp --with-jpeg" install-oxide-extensions gd
+EOF
+}
+
+list_catalog() {
+  cat <<'EOF'
+Bundled PHP Core Extensions (compiled from matching PHP source):
+  bz2, calendar, dba, enchant, ffi, ftp, gd, gettext, gmp, ldap,
+  pdo_pgsql, pgsql, shmop, snmp, sysvmsg, sysvsem, sysvshm, tidy, xsl
+
+Cataloged PECL Extensions (plus any valid PECL name or name-version):
+  amqp, apcu, excimer, grpc, igbinary, imagick, lz4, memcached,
+  mongodb, msgpack, openswoole, pcov, pdo_sqlsrv, protobuf,
+  rdkafka, redis, sqlsrv, swoole, uuid, xdebug, xlswriter, yaml, zstd
+EOF
+}
+
+log() {
+  echo "[oxide-ext] $*"
+}
+
+die() {
+  echo "[oxide-ext] ERROR: $*" >&2
+  exit 1
+}
+
+is_core_ext() {
+  case "$1" in
+    bz2|calendar|dba|enchant|ffi|ftp|gd|gettext|gmp|ldap|pdo_pgsql|pgsql|shmop|snmp|sysvmsg|sysvsem|sysvshm|tidy|xsl)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+is_loaded() {
+  local ext_lower
+  ext_lower="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  "${PHP_BIN}" -m 2>/dev/null | tr '[:upper:]' '[:lower:]' | grep -Fxq "${ext_lower}"
+}
+
+ext_build_deps() {
+  case "$1" in
+    bz2)        echo "libbz2-dev" ;;
+    enchant)    echo "libenchant-2-dev" ;;
+    ffi)        echo "libffi-dev" ;;
+    gd)         echo "libfreetype-dev libjpeg62-turbo-dev libpng-dev libwebp-dev libxpm-dev" ;;
+    gmp)        echo "libgmp-dev" ;;
+    ldap)       echo "libldap2-dev" ;;
+    pdo_pgsql|pgsql) echo "libpq-dev" ;;
+    snmp)       echo "libsnmp-dev" ;;
+    tidy)       echo "libtidy-dev" ;;
+    xsl)        echo "libxslt1-dev" ;;
+    amqp)       echo "librabbitmq-dev" ;;
+    imagick)    echo "libmagickwand-dev" ;;
+    lz4)        echo "liblz4-dev" ;;
+    memcached)  echo "libmemcached-dev zlib1g-dev" ;;
+    mongodb)    echo "libssl-dev libicu-dev libsasl2-dev libsnappy-dev libzstd-dev" ;;
+    rdkafka)    echo "librdkafka-dev" ;;
+    sqlsrv|pdo_sqlsrv) echo "unixodbc-dev" ;;
+    swoole|openswoole) echo "libssl-dev libcurl4-openssl-dev" ;;
+    uuid)       echo "uuid-dev" ;;
+    xlswriter)  echo "zlib1g-dev" ;;
+    yaml)       echo "libyaml-dev" ;;
+    zstd)       echo "libzstd-dev" ;;
+    grpc)       echo "zlib1g-dev libssl-dev" ;;
+    *)          echo "" ;;
+  esac
+}
+
+ext_runtime_deps() {
+  case "$1" in
+    bz2)        echo "libbz2-1.0" ;;
+    enchant)    echo "libenchant-2-2" ;;
+    ffi)        echo "libffi8" ;;
+    gd)         echo "libfreetype6 libjpeg62-turbo libpng16-16 libwebp7 libxpm4" ;;
+    gmp)        echo "libgmp10" ;;
+    ldap)       echo "libldap-2.5-0" ;;
+    pdo_pgsql|pgsql) echo "libpq5" ;;
+    snmp)       echo "libsnmp40" ;;
+    tidy)       echo "libtidy5deb1" ;;
+    xsl)        echo "libxslt1.1" ;;
+    amqp)       echo "librabbitmq4" ;;
+    imagick)    echo "libmagickwand-6.q16-6" ;;
+    lz4)        echo "liblz4-1" ;;
+    memcached)  echo "libmemcached11 zlib1g" ;;
+    mongodb)    echo "libssl3 libicu72 libsasl2-2 libsnappy1v5 libzstd1" ;;
+    rdkafka)    echo "librdkafka1" ;;
+    sqlsrv|pdo_sqlsrv) echo "unixodbc" ;;
+    swoole|openswoole) echo "libssl3 libcurl4" ;;
+    uuid)       echo "libuuid1" ;;
+    xlswriter)  echo "zlib1g" ;;
+    yaml)       echo "libyaml-0-2" ;;
+    zstd)       echo "libzstd1" ;;
+    grpc)       echo "zlib1g libssl3" ;;
+    *)          echo "" ;;
+  esac
+}
+
+ext_default_configure_flags() {
+  case "$1" in
+    gd)
+      echo "--with-freetype --with-jpeg --with-webp --with-xpm"
+      ;;
+    ldap)
+      local multiarch
+      multiarch="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || echo "")"
+      if [ -n "${multiarch}" ]; then
+        echo "--with-libdir=lib/${multiarch}"
+      fi
+      ;;
+    *)
+      echo ""
+      ;;
+  esac
+}
+
+ext_ini_priority() {
+  case "$1" in
+    igbinary|msgpack|lz4|zstd) echo "15" ;;
+    *)                         echo "35" ;;
+  esac
+}
+
+ext_is_zend() {
+  case "$1" in
+    xdebug|opcache) return 0 ;;
+    *)              return 1 ;;
+  esac
+}
+
+run_cmd() {
+  if [ "${VERBOSE}" = "1" ]; then
+    "$@"
+  else
+    local log_file="${WORK_DIR}/cmd.log"
+    if ! "$@" >"${log_file}" 2>&1; then
+      echo "[oxide-ext] Command failed: $*" >&2
+      tail -n 60 "${log_file}" >&2 || true
+      return 1
+    fi
+  fi
+}
+
+# Parse CLI flags
+REQUESTED=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --list)
+      list_catalog
+      exit 0
+      ;;
+    --installed)
+      exec "${PHP_BIN}" -m
+      ;;
+    --force)
+      FORCE=1
+      ;;
+    --verbose|-v)
+      VERBOSE=1
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    -*)
+      die "Unknown option: $1 (try --help)"
+      ;;
+    *)
+      REQUESTED+=("$1")
+      ;;
+  esac
+  shift
+done
+
+if [ "${#REQUESTED[@]}" -eq 0 ]; then
+  usage
+  exit 1
+fi
+
+[ -x "${PHP_BIN}" ] || die "php binary not found at ${PHP_BIN}"
+[ -x "${PHPIZE_BIN}" ] || die "phpize not found at ${PHPIZE_BIN}"
+[ -x "${PHP_CONFIG_BIN}" ] || die "php-config not found at ${PHP_CONFIG_BIN}"
+
+PHP_FULL_VER="$("${PHP_CONFIG_BIN}" --version)"
+JOBS="$(nproc 2>/dev/null || echo 2)"
+
+# Filter out extensions already loaded unless --force is set
+TO_INSTALL=()
+NEED_CORE_SRC=0
+ALL_BUILD_DEPS="autoconf build-essential ca-certificates curl pkg-config re2c xz-utils"
+ALL_RUNTIME_DEPS=""
+
+for spec in "${REQUESTED[@]}"; do
+  ext_name="${spec%%-*}"
+  if [ "${FORCE}" = "0" ] && is_loaded "${ext_name}"; then
+    log "${ext_name} is already loaded; skipping (pass --force to rebuild)"
+    continue
+  fi
+  TO_INSTALL+=("${spec}")
+  if is_core_ext "${ext_name}"; then
+    NEED_CORE_SRC=1
+  fi
+  bdeps="$(ext_build_deps "${ext_name}")"
+  rdeps="$(ext_runtime_deps "${ext_name}")"
+  [ -n "${bdeps}" ] && ALL_BUILD_DEPS="${ALL_BUILD_DEPS} ${bdeps}"
+  [ -n "${rdeps}" ] && ALL_RUNTIME_DEPS="${ALL_RUNTIME_DEPS} ${rdeps}"
+done
+
+if [ "${#TO_INSTALL[@]}" -eq 0 ]; then
+  log "Nothing to install."
+  exit 0
+fi
+
+[ -n "${EXTRA_BUILD_DEPS}" ] && ALL_BUILD_DEPS="${ALL_BUILD_DEPS} ${EXTRA_BUILD_DEPS}"
+[ -n "${EXTRA_RUNTIME_DEPS}" ] && ALL_RUNTIME_DEPS="${ALL_RUNTIME_DEPS} ${EXTRA_RUNTIME_DEPS}"
+
+WORK_DIR="$(mktemp -d /tmp/oxide-ext.XXXXXX)"
+PREV_MANUAL_FILE="${WORK_DIR}/prev-manual.txt"
+APT_INSTALLED=0
+CLEANED_UP=0
+
+purge_build_deps() {
+  if [ "${CLEANED_UP}" = "1" ]; then
+    return 0
+  fi
+  CLEANED_UP=1
+  if [ "${APT_INSTALLED}" = "1" ] && [ -f "${PREV_MANUAL_FILE}" ]; then
+    log "Cleaning up temporary build toolchains and dev headers..."
+    # Keep runtime shared libraries explicitly manual
+    if [ -n "${ALL_RUNTIME_DEPS}" ]; then
+      # shellcheck disable=SC2086
+      apt-mark manual ${ALL_RUNTIME_DEPS} >/dev/null 2>&1 || true
+    fi
+    # Mark newly added build-only packages as auto so autoremove purges them
+    local pkg
+    for pkg in ${ALL_BUILD_DEPS}; do
+      if ! grep -Fxq "${pkg}" "${PREV_MANUAL_FILE}"; then
+        # Do not unmark if also requested as a runtime dependency
+        case " ${ALL_RUNTIME_DEPS} " in
+          *" ${pkg} "*) ;;
+          *) apt-mark auto "${pkg}" >/dev/null 2>&1 || true ;;
+        esac
+      fi
+    done
+    DEBIAN_FRONTEND=noninteractive apt-get purge --auto-remove -y -o APT::AutoRemove::RecommendsImportant=false >/dev/null 2>&1 || true
+    rm -rf /var/lib/apt/lists/*
+  fi
+  rm -rf "${WORK_DIR}"
+}
+
+cleanup() {
+  local rc=$?
+  purge_build_deps
+  exit "${rc}"
+}
+trap cleanup EXIT
+
+# Snapshot previously manual packages before installing build toolchains
+apt-mark showmanual > "${PREV_MANUAL_FILE}"
+
+log "Installing temporary build dependencies (PHP ${PHP_FULL_VER}, ${JOBS} jobs)..."
+export DEBIAN_FRONTEND=noninteractive
+run_cmd apt-get update
+# shellcheck disable=SC2086
+run_cmd apt-get install -y --no-install-recommends ${ALL_BUILD_DEPS} ${ALL_RUNTIME_DEPS}
+APT_INSTALLED=1
+
+PHP_SRC_DIR=""
+fetch_php_source() {
+  if [ -n "${PHP_SRC_DIR}" ]; then
+    return 0
+  fi
+  PHP_SRC_DIR="${WORK_DIR}/php-src"
+  mkdir -p "${PHP_SRC_DIR}"
+  log "Downloading PHP ${PHP_FULL_VER} source for core extension(s)..."
+  local tarball="${WORK_DIR}/php-${PHP_FULL_VER}.tar.xz"
+  if curl -fsSL "https://www.php.net/distributions/php-${PHP_FULL_VER}.tar.xz" -o "${tarball}" 2>/dev/null; then
+    tar -xf "${tarball}" -C "${PHP_SRC_DIR}" --strip-components=1
+  else
+    local gz="${WORK_DIR}/php-${PHP_FULL_VER}.tar.gz"
+    local gh_ref="refs/tags/php-${PHP_FULL_VER}"
+    case "${PHP_FULL_VER}" in
+      *-dev) gh_ref="refs/heads/master" ;;
+    esac
+    curl -fsSL "https://github.com/php/php-src/archive/${gh_ref}.tar.gz" -o "${gz}" \
+      || die "Failed to download PHP source for ${PHP_FULL_VER}"
+    tar -xzf "${gz}" -C "${PHP_SRC_DIR}" --strip-components=1
+  fi
+}
+
+build_and_enable_ext() {
+  local ext_name="$1"
+  local src_dir="$2"
+  local default_flags
+  default_flags="$(ext_default_configure_flags "${ext_name}")"
+
+  log "Building ${ext_name} (CFLAGS=\"${EXT_CFLAGS}\")..."
+  (
+    cd "${src_dir}"
+    if [ ! -f config.m4 ] && [ -f config0.m4 ]; then
+      cp config0.m4 config.m4
+    fi
+    run_cmd "${PHPIZE_BIN}"
+    # shellcheck disable=SC2086
+    CFLAGS="${EXT_CFLAGS}" CXXFLAGS="${EXT_CFLAGS}" \
+      run_cmd ./configure \
+        --with-php-config="${PHP_CONFIG_BIN}" \
+        ${default_flags} \
+        ${EXT_CONFIGURE_FLAGS}
+    run_cmd make -j"${JOBS}"
+    run_cmd make install
+  )
+
+  mkdir -p "${CONF_D}"
+  local prio ini_file directive
+  prio="$(ext_ini_priority "${ext_name}")"
+  ini_file="${CONF_D}/${prio}-ext-${ext_name}.ini"
+  if ext_is_zend "${ext_name}"; then
+    directive="zend_extension=${ext_name}.so"
+  else
+    directive="extension=${ext_name}.so"
+  fi
+  echo "${directive}" > "${ini_file}"
+  log "Enabled ${ext_name} -> ${ini_file}"
+}
+
+if [ "${NEED_CORE_SRC}" = "1" ]; then
+  fetch_php_source
+fi
+
+INSTALLED_NAMES=()
+for spec in "${TO_INSTALL[@]}"; do
+  ext_name="${spec%%-*}"
+  if is_core_ext "${ext_name}"; then
+    core_dir="${PHP_SRC_DIR}/ext/${ext_name}"
+    [ -d "${core_dir}" ] || die "Core extension directory not found: ext/${ext_name}"
+    build_and_enable_ext "${ext_name}" "${core_dir}"
+  else
+    pecl_spec="${spec}"
+    # Auto-select PHP 8.6 compatible phpredis if user explicitly requested unpinned redis
+    if [ "${pecl_spec}" = "redis" ]; then
+      case "${PHP_FULL_VER}" in
+        8.6*) pecl_spec="redis-6.4.0RC3" ;;
+        *)    pecl_spec="redis-6.3.0" ;;
+      esac
+    fi
+    pkg_dir="${WORK_DIR}/pecl-${ext_name}"
+    mkdir -p "${pkg_dir}"
+    tarball="${WORK_DIR}/${pecl_spec}.tgz"
+    if [[ "${pecl_spec}" == *-* ]]; then
+      pecl_url="https://pecl.php.net/get/${pecl_spec}.tgz"
+    else
+      pecl_url="https://pecl.php.net/get/${pecl_spec}"
+    fi
+    log "Downloading PECL package ${pecl_spec}..."
+    curl -fsSL "${pecl_url}" -o "${tarball}" \
+      || die "Failed to download PECL package '${pecl_spec}' from ${pecl_url}"
+    tar -xzf "${tarball}" -C "${pkg_dir}"
+    m4_path="$(find "${pkg_dir}" -maxdepth 4 \( -name config.m4 -o -name config0.m4 \) | head -n 1 || true)"
+    [ -n "${m4_path}" ] || die "No config.m4 found inside PECL archive '${pecl_spec}'"
+    build_and_enable_ext "${ext_name}" "$(dirname "${m4_path}")"
+  fi
+  INSTALLED_NAMES+=("${ext_name}")
+done
+
+# Purge build toolchains BEFORE verifying so missing runtime libs fail immediately
+purge_build_deps
+ldconfig
+
+# Verify every installed extension loads cleanly with zero startup errors
+for ext_name in "${INSTALLED_NAMES[@]}"; do
+  if ! is_loaded "${ext_name}"; then
+    "${PHP_BIN}" -m || true
+    die "Extension '${ext_name}' was built but failed to load after purging build deps"
+  fi
+done
+
+log "Successfully installed and verified: ${INSTALLED_NAMES[*]}"

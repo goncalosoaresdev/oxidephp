@@ -172,8 +172,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=builder /usr/local/lib/libphp.so* /usr/local/lib/
 COPY --from=builder /usr/local/lib/php/extensions /usr/local/lib/php/extensions
+COPY --from=builder /usr/local/lib/php/build /usr/local/lib/php/build
+COPY --from=builder /usr/local/include/php /usr/local/include/php
 COPY --from=builder /usr/local/bin/php /usr/local/bin/php
+COPY --from=builder /usr/local/bin/phpize /usr/local/bin/phpize
+COPY --from=builder /usr/local/bin/php-config /usr/local/bin/php-config
 COPY --from=builder /build/target/release/oxidephp /usr/local/bin/oxidephp
+COPY scripts/install-oxide-extensions /usr/local/bin/install-oxide-extensions
+RUN chmod +x /usr/local/bin/install-oxide-extensions
 
 RUN ldconfig \
     && mkdir -p /usr/local/etc/php/conf.d \
