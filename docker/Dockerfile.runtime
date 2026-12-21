@@ -126,13 +126,15 @@ COPY Cargo.toml ./
 COPY crates/oxide-php-sys/Cargo.toml crates/oxide-php-sys/Cargo.toml
 COPY crates/oxide-php/Cargo.toml crates/oxide-php/Cargo.toml
 COPY crates/oxide-http/Cargo.toml crates/oxide-http/Cargo.toml
+COPY crates/oxide-amqp/Cargo.toml crates/oxide-amqp/Cargo.toml
 COPY crates/oxide-cli/Cargo.toml crates/oxide-cli/Cargo.toml
 
-RUN mkdir -p crates/oxide-php-sys/src crates/oxide-php/src crates/oxide-http/src crates/oxide-cli/src \
+RUN mkdir -p crates/oxide-php-sys/src crates/oxide-php/src crates/oxide-http/src crates/oxide-amqp/src crates/oxide-cli/src \
     && echo 'fn main() {}' > crates/oxide-php-sys/build.rs \
     && echo '' > crates/oxide-php-sys/src/lib.rs \
     && echo '' > crates/oxide-php/src/lib.rs \
     && echo '' > crates/oxide-http/src/lib.rs \
+    && echo '' > crates/oxide-amqp/src/lib.rs \
     && echo 'fn main() {}' > crates/oxide-cli/src/main.rs \
     && CARGO_PROFILE_RELEASE_LTO="${CARGO_LTO}" \
        CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_CGU}" \
@@ -214,6 +216,8 @@ COPY php/bench-worker.php /app/worker.php
 COPY php/async-bench-worker.php /app/async-worker.php
 COPY php/laravel-worker.php /app/laravel-worker.php
 COPY php/laravel-async-worker.php /app/laravel-async-worker.php
+COPY php/amqp-worker.php /app/amqp-worker.php
+COPY php/laravel-amqp-worker.php /app/laravel-amqp-worker.php
 
 # Run as non-root user (uid=1000) by default for container security hardening.
 # Downstream Dockerfiles calling install-oxide-extensions can switch to USER root temporarily.

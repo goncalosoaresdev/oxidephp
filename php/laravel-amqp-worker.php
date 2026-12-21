@@ -1,0 +1,176 @@
+<?php
+
+declare(strict_types=1);
+
+/**
+ * Zero-Octane Persistent Laravel RabbitMQ/AMQP Consumer Worker for OxidePHP.
+ *
+ * Boots the Laravel application ONCE per ZTS worker thread, handles incoming
+ * RabbitMQ deliveries via Rust/Tokio (with background AMQP heartbeats, prefetch,
+ * reconnects, graceful SIGTERM drain, and Prometheus metrics), and flushes
+ * per-delivery container/auth/DB/log state cleanly in a `finally` block.
+ *
+ * Dispatch modes (controlled via environment variables):
+ *   1. Custom container-resolved handler (recommended for domain events):
+ *      OXIDE_AMQP_HANDLER="App\Amqp\EventHandler"          (invokes __invoke($delivery, $payload))
+ *      OXIDE_AMQP_HANDLER="App\Amqp\EventHandler@handle"   (invokes handle($delivery, $payload))
+ *   2. Default Laravel Event Dispatcher (when OXIDE_AMQP_HANDLER is unset):
+ *      Dispatches `event($eventName, [$payload, $delivery])` where `$eventName` is
+ *      `$delivery['type'] ?: $delivery['routing_key'] ?: $delivery['queue']`.
+ *      If any listener returns an explicit AMQP action ('ack'|'nack'|'requeue'|'reject'|array),
+ *      that disposition is returned to RabbitMQ; otherwise 'ack'.
+ */
+
+use Illuminate\Container\Container;
+use Illuminate\Contracts\Console\Kernel as ConsoleKernel;
+use Illuminate\Database\Connection as DatabaseConnection;
+use Illuminate\Foundation\Application;
+use Illuminate\Support\Facades\Facade;
+
+$appDir = getenv('LARAVEL_APP_DIR') ?: getcwd();
+require $appDir . '/vendor/autoload.php';
+
+/** @var Application $app */
+$app = require $appDir . '/bootstrap/app.php';
+
+/** @var ConsoleKernel $consoleKernel */
+$consoleKernel = $app->make(ConsoleKernel::class);
+$consoleKernel->bootstrap();
+
+$defaultLocale = $app->getLocale();
+
+// Static per ZTS worker thread — bind once at boot instead of per message
+Container::setInstance($app);
+Facade::setFacadeApplication($app);
+
+$cachedConfig = $app->resolved('config') ? $app->make('config') : null;
+$cachedEvents = $app->make('events');
+$cachedAuth = null;
+$canForgetGuards = false;
+$cachedDb = null;
+$canGetDbConnections = false;
+$cachedLog = null;
+$canClearLogContext = false;
+
+$handlerSpec = trim((string) (getenv('OXIDE_AMQP_HANDLER') ?: ''));
+$handlerClass = null;
+$handlerMethod = '__invoke';
+if ($handlerSpec !== '') {
+    if (str_contains($handlerSpec, '@')) {
+        [$handlerClass, $handlerMethod] = explode('@', $handlerSpec, 2);
+    } else {
+        $handlerClass = $handlerSpec;
+    }
+}
+
+$flushDeliveryState = static function () use (
+    $app,
+    $defaultLocale,
+    $cachedConfig,
+    &$cachedAuth,
+    &$canForgetGuards,
+    &$cachedDb,
+    &$canGetDbConnections,
+    &$cachedLog,
+    &$canClearLogContext
+): void {
+    $app->forgetScopedInstances();
+
+    if ($cachedAuth === null && $app->resolved('auth')) {
+        $cachedAuth = $app->make('auth');
+        $canForgetGuards = method_exists($cachedAuth, 'forgetGuards');
+    }
+    if ($canForgetGuards) {
+        $cachedAuth->forgetGuards();
+    }
+
+    if ($cachedDb === null && $app->resolved('db')) {
+        $cachedDb = $app->make('db');
+        $canGetDbConnections = method_exists($cachedDb, 'getConnections');
+    }
+    if ($canGetDbConnections) {
+        foreach ($cachedDb->getConnections() as $connection) {
+            if ($connection instanceof DatabaseConnection) {
+                while ($connection->transactionLevel() > 0) {
+                    try {
+                        $connection->rollBack();
+                    } catch (\Throwable) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if ($cachedLog === null && $app->resolved('log')) {
+        $cachedLog = $app->make('log');
+        $canClearLogContext = method_exists($cachedLog, 'withoutContext');
+    }
+    if ($canClearLogContext) {
+        $cachedLog->withoutContext();
+    }
+
+    $currentLocale = $cachedConfig !== null ? $cachedConfig->get('app.locale') : $app->getLocale();
+    if ($currentLocale !== $defaultLocale) {
+        $app->setLocale($defaultLocale);
+    }
+};
+
+$decodePayload = static function (array $delivery): mixed {
+    $body = (string) ($delivery['body'] ?? '');
+    if ($body === '') {
+        return null;
+    }
+    $contentType = strtolower((string) ($delivery['content_type'] ?? ''));
+    $looksJson = str_contains($contentType, 'json')
+        || $body[0] === '{'
+        || $body[0] === '[';
+    if ($looksJson) {
+        $decoded = json_decode($body, true);
+        if (json_last_error() === JSON_ERROR_NONE) {
+            return $decoded;
+        }
+    }
+    return $body;
+};
+
+$handler = static function (array $delivery) use (
+    $app,
+    $cachedEvents,
+    $handlerClass,
+    $handlerMethod,
+    $decodePayload,
+    $flushDeliveryState
+): mixed {
+    try {
+        $payload = $decodePayload($delivery);
+
+        if ($handlerClass !== null) {
+            $instance = $app->make($handlerClass);
+            return $instance->{$handlerMethod}($delivery, $payload);
+        }
+
+        $eventName = ($delivery['type'] ?? '') !== ''
+            ? (string) $delivery['type']
+            : (($delivery['routing_key'] ?? '') !== ''
+                ? (string) $delivery['routing_key']
+                : (string) ($delivery['queue'] ?? 'amqp.message'));
+
+        $responses = $cachedEvents->dispatch($eventName, [$payload, $delivery]);
+        if (is_array($responses)) {
+            foreach ($responses as $resp) {
+                if (is_string($resp) || is_bool($resp) || (is_array($resp) && array_key_exists('action', $resp))) {
+                    return $resp;
+                }
+            }
+        }
+
+        return 'ack';
+    } finally {
+        $flushDeliveryState();
+    }
+};
+
+while (oxide_handle_amqp_delivery($handler)) {
+    // Persistent worker loop; exits cleanly on SIGTERM or memory/request recycle
+}

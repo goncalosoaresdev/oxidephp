@@ -11,6 +11,14 @@ pub const RUNTIME_EVENT_IO_DONE: c_int = 2;
 pub const RUNTIME_IO_KIND_SLEEP: c_int = 1;
 pub const RUNTIME_IO_KIND_HTTP: c_int = 2;
 
+pub const RUNTIME_AMQP_ACK: c_int = 0;
+pub const RUNTIME_AMQP_NACK: c_int = 1;
+pub const RUNTIME_AMQP_REQUEUE: c_int = 2;
+pub const RUNTIME_AMQP_REJECT: c_int = 3;
+pub const RUNTIME_AMQP_REJECT_REQUEUE: c_int = 4;
+pub const RUNTIME_AMQP_ERROR: c_int = 5;
+pub const RUNTIME_AMQP_TIMEOUT: c_int = 6;
+
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct RuntimeHeader {
@@ -18,6 +26,84 @@ pub struct RuntimeHeader {
     pub name_len: usize,
     pub value: *const c_char,
     pub value_len: usize,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct RuntimeCAmqpDelivery {
+    pub queue: *const c_char,
+    pub queue_len: usize,
+    pub consumer_tag: *const c_char,
+    pub consumer_tag_len: usize,
+    pub delivery_tag: u64,
+    pub redelivered: c_int,
+    pub exchange: *const c_char,
+    pub exchange_len: usize,
+    pub routing_key: *const c_char,
+    pub routing_key_len: usize,
+    pub body: *const u8,
+    pub body_len: usize,
+    pub headers: *const RuntimeHeader,
+    pub headers_len: usize,
+
+    pub content_type: *const c_char,
+    pub content_type_len: usize,
+    pub content_encoding: *const c_char,
+    pub content_encoding_len: usize,
+    pub correlation_id: *const c_char,
+    pub correlation_id_len: usize,
+    pub reply_to: *const c_char,
+    pub reply_to_len: usize,
+    pub message_id: *const c_char,
+    pub message_id_len: usize,
+    pub message_type: *const c_char,
+    pub message_type_len: usize,
+    pub app_id: *const c_char,
+    pub app_id_len: usize,
+    pub user_id: *const c_char,
+    pub user_id_len: usize,
+    pub expiration: *const c_char,
+    pub expiration_len: usize,
+    pub timestamp: u64,
+    pub priority: u8,
+    pub delivery_mode: u8,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct RuntimeCAmqpPublish {
+    pub exchange: *const c_char,
+    pub exchange_len: usize,
+    pub routing_key: *const c_char,
+    pub routing_key_len: usize,
+    pub body: *const u8,
+    pub body_len: usize,
+    pub headers: *const RuntimeHeader,
+    pub headers_len: usize,
+
+    pub content_type: *const c_char,
+    pub content_type_len: usize,
+    pub content_encoding: *const c_char,
+    pub content_encoding_len: usize,
+    pub correlation_id: *const c_char,
+    pub correlation_id_len: usize,
+    pub reply_to: *const c_char,
+    pub reply_to_len: usize,
+    pub message_id: *const c_char,
+    pub message_id_len: usize,
+    pub message_type: *const c_char,
+    pub message_type_len: usize,
+    pub app_id: *const c_char,
+    pub app_id_len: usize,
+    pub user_id: *const c_char,
+    pub user_id_len: usize,
+    pub expiration: *const c_char,
+    pub expiration_len: usize,
+    pub timestamp: u64,
+    pub priority: u8,
+    pub delivery_mode: u8,
+    pub mandatory: c_int,
+    pub confirm: c_int,
 }
 
 #[repr(C)]
@@ -153,6 +239,30 @@ pub struct RuntimeRustCallbacks {
             body: *const u8,
             body_len: usize,
         ) -> u64,
+    >,
+
+    pub next_amqp_delivery: Option<
+        unsafe extern "C" fn(
+            rust_ctx: *mut c_void,
+            out_delivery: *mut RuntimeCAmqpDelivery,
+        ) -> c_int,
+    >,
+    pub finish_amqp_delivery: Option<
+        unsafe extern "C" fn(
+            rust_ctx: *mut c_void,
+            outcome: c_int,
+            error_msg: *const c_char,
+            error_len: usize,
+        ),
+    >,
+    pub publish_amqp: Option<
+        unsafe extern "C" fn(
+            rust_ctx: *mut c_void,
+            req: *const RuntimeCAmqpPublish,
+            err_buf: *mut c_char,
+            err_buf_cap: usize,
+            out_err_len: *mut usize,
+        ) -> c_int,
     >,
 }
 

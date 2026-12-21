@@ -6,16 +6,21 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, Uri};
 use parking_lot::Mutex;
 use oxide_php_sys::{
     runtime_php_init, runtime_php_run_worker, runtime_php_shutdown, runtime_php_version,
-    RuntimeCRequest, RuntimeEvent, RuntimeHeader, RuntimeRustCallbacks, RuntimeUploadedFile,
-    RuntimeWorkerOptions, RUNTIME_AFTER_CONTINUE, RUNTIME_AFTER_GC, RUNTIME_AFTER_RECYCLE,
-    RUNTIME_EVENT_IO_DONE, RUNTIME_EVENT_REQUEST, RUNTIME_EVENT_SHUTDOWN, RUNTIME_IO_KIND_HTTP,
-    RUNTIME_IO_KIND_SLEEP,
+    RuntimeCAmqpDelivery, RuntimeCAmqpPublish, RuntimeCRequest, RuntimeEvent, RuntimeHeader,
+    RuntimeRustCallbacks, RuntimeUploadedFile, RuntimeWorkerOptions, RUNTIME_AFTER_CONTINUE,
+    RUNTIME_AFTER_GC, RUNTIME_AFTER_RECYCLE, RUNTIME_AMQP_ACK, RUNTIME_AMQP_ERROR,
+    RUNTIME_AMQP_NACK, RUNTIME_AMQP_REJECT, RUNTIME_AMQP_REJECT_REQUEUE, RUNTIME_AMQP_REQUEUE,
+    RUNTIME_AMQP_TIMEOUT, RUNTIME_EVENT_IO_DONE, RUNTIME_EVENT_REQUEST, RUNTIME_EVENT_SHUTDOWN,
+    RUNTIME_IO_KIND_HTTP, RUNTIME_IO_KIND_SLEEP,
 };
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::fmt;
 use std::fs::OpenOptions;
+use std::future::Future;
 use std::io::Write;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -548,7 +553,72 @@ pub enum PhpExecutionOutput {
     Stream(PhpStreamResponse),
 }
 
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Incoming AMQP delivery handed from `oxide-amqp` into an embedded ZTS PHP worker.
+#[derive(Debug, Clone, Default)]
+pub struct AmqpDelivery {
+    pub queue: String,
+    pub consumer_tag: String,
+    pub delivery_tag: u64,
+    pub redelivered: bool,
+    pub exchange: String,
+    pub routing_key: String,
+    pub body: Bytes,
+    pub headers: Vec<(String, String)>,
+    pub content_type: String,
+    pub content_encoding: String,
+    pub correlation_id: String,
+    pub reply_to: String,
+    pub message_id: String,
+    pub message_type: String,
+    pub app_id: String,
+    pub user_id: String,
+    pub expiration: String,
+    pub timestamp: u64,
+    pub priority: u8,
+    pub delivery_mode: u8,
+}
+
+/// Outcome returned by a PHP AMQP handler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AmqpAction {
+    Ack,
+    Nack { requeue: bool },
+    Reject { requeue: bool },
+    Error(String),
+    Timeout,
+}
+
+/// Outbound AMQP publish request submitted by PHP via `oxide_amqp_publish()`.
 #[derive(Debug, Clone)]
+pub struct AmqpPublishRequest {
+    pub exchange: String,
+    pub routing_key: String,
+    pub body: Bytes,
+    pub headers: Vec<(String, String)>,
+    pub content_type: Option<String>,
+    pub content_encoding: Option<String>,
+    pub correlation_id: Option<String>,
+    pub reply_to: Option<String>,
+    pub message_id: Option<String>,
+    pub message_type: Option<String>,
+    pub app_id: Option<String>,
+    pub user_id: Option<String>,
+    pub expiration: Option<String>,
+    pub timestamp: Option<u64>,
+    pub priority: Option<u8>,
+    pub delivery_mode: u8,
+    pub mandatory: bool,
+    pub confirm: bool,
+}
+
+/// Async AMQP publisher trait implemented by `oxide-amqp` so `oxide-php` stays broker-agnostic.
+pub trait AmqpPublisher: Send + Sync {
+    fn publish(&self, request: AmqpPublishRequest) -> BoxFuture<'_, Result<()>>;
+}
+
+#[derive(Clone)]
 pub struct WorkerPoolConfig {
     pub script_path: PathBuf,
     pub workers: usize,
@@ -560,6 +630,25 @@ pub struct WorkerPoolConfig {
     pub startup_timeout_secs: u64,
     pub expose_errors: bool,
     pub php_ini: Option<String>,
+    pub amqp_publisher: Option<Arc<dyn AmqpPublisher>>,
+}
+
+impl fmt::Debug for WorkerPoolConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkerPoolConfig")
+            .field("script_path", &self.script_path)
+            .field("workers", &self.workers)
+            .field("queue_capacity", &self.queue_capacity)
+            .field("max_requests", &self.max_requests)
+            .field("max_memory_mb", &self.max_memory_mb)
+            .field("gc_interval", &self.gc_interval)
+            .field("request_timeout_secs", &self.request_timeout_secs)
+            .field("startup_timeout_secs", &self.startup_timeout_secs)
+            .field("expose_errors", &self.expose_errors)
+            .field("php_ini", &self.php_ini)
+            .field("amqp_publisher", &self.amqp_publisher.is_some())
+            .finish()
+    }
 }
 
 impl Default for WorkerPoolConfig {
@@ -576,6 +665,7 @@ impl Default for WorkerPoolConfig {
             startup_timeout_secs: 30,
             expose_errors: false,
             php_ini: None,
+            amqp_publisher: None,
         }
     }
 }
@@ -656,6 +746,12 @@ struct Job {
     _permit: OwnedSemaphorePermit,
 }
 
+struct AmqpJob {
+    delivery: AmqpDelivery,
+    respond_to: oneshot::Sender<AmqpAction>,
+    _permit: OwnedSemaphorePermit,
+}
+
 struct PendingResponder {
     respond_to: Option<oneshot::Sender<PhpExecutionOutput>>,
     _permit: OwnedSemaphorePermit,
@@ -681,10 +777,12 @@ struct IoCompletion {
 struct WorkerState {
     worker_id: usize,
     rx: Receiver<Job>,
+    amqp_rx: Receiver<AmqpJob>,
     io_tx: Sender<IoCompletion>,
     io_rx: Receiver<IoCompletion>,
     tokio_handle: tokio::runtime::Handle,
     http_client: reqwest::Client,
+    amqp_publisher: Option<Arc<dyn AmqpPublisher>>,
 
     stats: Arc<PoolStats>,
     ready_tx: Option<Sender<Result<(), String>>>,
@@ -698,6 +796,11 @@ struct WorkerState {
     active_stream_tx: Option<mpsc::Sender<Bytes>>,
     active_stream_permit: Option<OwnedSemaphorePermit>,
     response_sent: bool,
+
+    /* AMQP consumer mode state */
+    current_amqp_job: Option<AmqpJob>,
+    amqp_outcome_sent: bool,
+    amqp_channel_closed: bool,
 
     /* Async Fiber mode state (multiple concurrent requests per ZTS thread) */
     next_req_id: u64,
@@ -724,6 +827,7 @@ struct WorkerState {
     c_post_params: Vec<RuntimeHeader>,
     c_uploaded_files: Vec<RuntimeUploadedFile>,
     c_io_headers: Vec<RuntimeHeader>,
+    c_amqp_headers: Vec<RuntimeHeader>,
 }
 
 impl Drop for WorkerState {
@@ -734,6 +838,7 @@ impl Drop for WorkerState {
 
 pub struct WorkerPool {
     tx: ArcSwapOption<Sender<Job>>,
+    amqp_tx: ArcSwapOption<Sender<AmqpJob>>,
     limiter: Arc<Semaphore>,
     handles: Mutex<Vec<JoinHandle<()>>>,
     stats: Arc<PoolStats>,
@@ -782,6 +887,7 @@ impl WorkerPool {
 
         let max_in_flight = config.queue_capacity.max(workers * 2);
         let (tx, rx) = bounded::<Job>(max_in_flight);
+        let (amqp_tx, amqp_rx) = bounded::<AmqpJob>(max_in_flight);
         let (ready_tx, ready_rx) = bounded::<Result<(), String>>(workers);
         let limiter = Arc::new(Semaphore::new(max_in_flight));
         let stats = Arc::new(PoolStats::with_workers(workers));
@@ -796,6 +902,7 @@ impl WorkerPool {
 
         for worker_id in 0..workers {
             let rx_clone = rx.clone();
+            let amqp_rx_clone = amqp_rx.clone();
             let ready_tx_clone = ready_tx.clone();
             let stats_clone = Arc::clone(&stats);
             let shutdown_clone = Arc::clone(&shutdown_called);
@@ -804,6 +911,7 @@ impl WorkerPool {
             let gc_interval = config.gc_interval;
             let handle_clone = tokio_handle.clone();
             let client_clone = http_client.clone();
+            let publisher_clone = config.amqp_publisher.clone();
 
             let handle = thread::Builder::new()
                 .name(format!("php-worker-{worker_id}"))
@@ -813,10 +921,12 @@ impl WorkerPool {
                     let mut state = Box::new(WorkerState {
                         worker_id,
                         rx: rx_clone,
+                        amqp_rx: amqp_rx_clone,
                         io_tx,
                         io_rx,
                         tokio_handle: handle_clone,
                         http_client: client_clone,
+                        amqp_publisher: publisher_clone,
                         stats: Arc::clone(&stats_clone),
                         ready_tx: Some(ready_tx_clone),
                         max_requests,
@@ -827,6 +937,9 @@ impl WorkerPool {
                         active_stream_tx: None,
                         active_stream_permit: None,
                         response_sent: false,
+                        current_amqp_job: None,
+                        amqp_outcome_sent: false,
+                        amqp_channel_closed: false,
                         next_req_id: 1,
                         next_op_id: 1,
                         pending_io_ops: 0,
@@ -847,6 +960,7 @@ impl WorkerPool {
                         c_post_params: Vec::with_capacity(8),
                         c_uploaded_files: Vec::new(),
                         c_io_headers: Vec::with_capacity(16),
+                        c_amqp_headers: Vec::with_capacity(16),
                     });
 
                     let callbacks = RuntimeRustCallbacks {
@@ -861,6 +975,9 @@ impl WorkerPool {
                         finish_request: Some(cb_finish_request),
                         submit_sleep: Some(cb_submit_sleep),
                         submit_http: Some(cb_submit_http),
+                        next_amqp_delivery: Some(cb_next_amqp_delivery),
+                        finish_amqp_delivery: Some(cb_finish_amqp_delivery),
+                        publish_amqp: Some(cb_publish_amqp),
                     };
 
                     const MAX_RAPID_CRASHES: u32 = 5;
@@ -890,13 +1007,24 @@ impl WorkerPool {
                         state.active_stream_tx.take();
                         state.active_stream_permit.take();
                         state.current_job.take();
+                        if let Some(amqp_job) = state.current_amqp_job.take() {
+                            if !state.amqp_outcome_sent {
+                                let _ = amqp_job.respond_to.send(AmqpAction::Error(
+                                    "PHP worker exited unexpectedly before completing AMQP delivery"
+                                        .to_string(),
+                                ));
+                            }
+                        }
                         state.in_flight_jobs.clear();
                         state.pending_io_ops = 0;
                         state.requests_on_worker = 0;
                         stats_clone.record_worker_memory(worker_id, 0);
                         cleanup_uploaded_files(&mut state.uploaded_files);
 
-                        if shutdown_clone.load(Ordering::Acquire) || state.http_channel_closed {
+                        if shutdown_clone.load(Ordering::Acquire)
+                            || state.http_channel_closed
+                            || state.amqp_channel_closed
+                        {
                             break;
                         }
 
@@ -951,6 +1079,7 @@ impl WorkerPool {
 
         let pool = Self {
             tx: ArcSwapOption::from(Some(Arc::new(tx))),
+            amqp_tx: ArcSwapOption::from(Some(Arc::new(amqp_tx))),
             limiter,
             handles: Mutex::new(handles),
             stats,
@@ -1040,6 +1169,39 @@ impl WorkerPool {
             .map_err(|_| anyhow!("PHP worker dropped response channel"))
     }
 
+    pub async fn execute_amqp(&self, delivery: AmqpDelivery) -> Result<AmqpAction> {
+        let permit = match Arc::clone(&self.limiter).try_acquire_owned() {
+            Ok(p) => p,
+            Err(tokio::sync::TryAcquireError::Closed) => {
+                return Err(anyhow!("PHP worker pool closed"));
+            }
+            Err(tokio::sync::TryAcquireError::NoPermits) => Arc::clone(&self.limiter)
+                .acquire_owned()
+                .await
+                .map_err(|_| anyhow!("PHP worker pool closed"))?,
+        };
+
+        let (resp_tx, resp_rx) = oneshot::channel();
+        let job = AmqpJob {
+            delivery,
+            respond_to: resp_tx,
+            _permit: permit,
+        };
+
+        {
+            let tx_guard = self.amqp_tx.load();
+            let tx = tx_guard
+                .as_ref()
+                .ok_or_else(|| anyhow!("PHP worker pool is shutting down"))?;
+            tx.try_send(job)
+                .map_err(|_| anyhow!("PHP worker pool AMQP queue closed or saturated"))?;
+        }
+
+        resp_rx
+            .await
+            .map_err(|_| anyhow!("PHP worker dropped AMQP response channel"))
+    }
+
     pub fn shutdown(&self) {
         self.shutdown_with_timeout(Duration::from_secs(5));
     }
@@ -1051,6 +1213,7 @@ impl WorkerPool {
         info!("Shutting down PHP worker pool");
         self.limiter.close();
         self.tx.store(None);
+        self.amqp_tx.store(None);
 
         let deadline = Instant::now() + timeout;
         while self.stats.active_workers.load(Ordering::Acquire) > 0 {
@@ -1575,6 +1738,14 @@ unsafe extern "C" fn cb_after_request(rust_ctx: *mut c_void, memory_bytes: usize
         }
     }
 
+    if let Some(amqp_job) = state.current_amqp_job.take() {
+        if !state.amqp_outcome_sent {
+            let _ = amqp_job.respond_to.send(AmqpAction::Error(
+                "PHP worker finished without AMQP delivery outcome".to_string(),
+            ));
+        }
+    }
+
     record_request_and_decide_housekeeping(state, memory_bytes)
 }
 
@@ -1958,6 +2129,236 @@ unsafe extern "C" fn cb_submit_http(
     op_id
 }
 
+/* ---------------- AMQP Consumer & Publisher Callbacks ---------------- */
+
+fn populate_c_amqp_delivery(
+    del: &AmqpDelivery,
+    c_headers: &mut Vec<RuntimeHeader>,
+    out: &mut RuntimeCAmqpDelivery,
+) {
+    fill_c_headers(&del.headers, c_headers);
+    out.queue = del.queue.as_ptr() as *const c_char;
+    out.queue_len = del.queue.len();
+    out.consumer_tag = del.consumer_tag.as_ptr() as *const c_char;
+    out.consumer_tag_len = del.consumer_tag.len();
+    out.delivery_tag = del.delivery_tag;
+    out.redelivered = if del.redelivered { 1 } else { 0 };
+    out.exchange = del.exchange.as_ptr() as *const c_char;
+    out.exchange_len = del.exchange.len();
+    out.routing_key = del.routing_key.as_ptr() as *const c_char;
+    out.routing_key_len = del.routing_key.len();
+    out.body = del.body.as_ptr();
+    out.body_len = del.body.len();
+    out.headers = c_headers.as_ptr();
+    out.headers_len = c_headers.len();
+
+    out.content_type = del.content_type.as_ptr() as *const c_char;
+    out.content_type_len = del.content_type.len();
+    out.content_encoding = del.content_encoding.as_ptr() as *const c_char;
+    out.content_encoding_len = del.content_encoding.len();
+    out.correlation_id = del.correlation_id.as_ptr() as *const c_char;
+    out.correlation_id_len = del.correlation_id.len();
+    out.reply_to = del.reply_to.as_ptr() as *const c_char;
+    out.reply_to_len = del.reply_to.len();
+    out.message_id = del.message_id.as_ptr() as *const c_char;
+    out.message_id_len = del.message_id.len();
+    out.message_type = del.message_type.as_ptr() as *const c_char;
+    out.message_type_len = del.message_type.len();
+    out.app_id = del.app_id.as_ptr() as *const c_char;
+    out.app_id_len = del.app_id.len();
+    out.user_id = del.user_id.as_ptr() as *const c_char;
+    out.user_id_len = del.user_id.len();
+    out.expiration = del.expiration.as_ptr() as *const c_char;
+    out.expiration_len = del.expiration.len();
+    out.timestamp = del.timestamp;
+    out.priority = del.priority;
+    out.delivery_mode = del.delivery_mode;
+}
+
+unsafe fn opt_c_str(ptr: *const c_char, len: usize) -> Option<String> {
+    if ptr.is_null() || len == 0 {
+        return None;
+    }
+    Some(String::from_utf8_lossy(slice::from_raw_parts(ptr.cast::<u8>(), len)).into_owned())
+}
+
+unsafe fn parse_c_kv_headers(headers: *const RuntimeHeader, headers_len: usize) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(headers_len);
+    if headers.is_null() || headers_len == 0 {
+        return out;
+    }
+    let hdr_slice = slice::from_raw_parts(headers, headers_len);
+    for h in hdr_slice {
+        if h.name.is_null() || h.value.is_null() || h.name_len == 0 {
+            continue;
+        }
+        let k = String::from_utf8_lossy(slice::from_raw_parts(h.name.cast::<u8>(), h.name_len))
+            .into_owned();
+        let v = String::from_utf8_lossy(slice::from_raw_parts(h.value.cast::<u8>(), h.value_len))
+            .into_owned();
+        out.push((k, v));
+    }
+    out
+}
+
+unsafe fn write_c_err(
+    msg: &str,
+    err_buf: *mut c_char,
+    err_buf_cap: usize,
+    out_err_len: *mut usize,
+) {
+    if !err_buf.is_null() && err_buf_cap > 0 {
+        let bytes = msg.as_bytes();
+        let copy_len = bytes.len().min(err_buf_cap);
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), err_buf.cast::<u8>(), copy_len);
+        if !out_err_len.is_null() {
+            *out_err_len = copy_len;
+        }
+    } else if !out_err_len.is_null() {
+        *out_err_len = 0;
+    }
+}
+
+unsafe extern "C" fn cb_next_amqp_delivery(
+    rust_ctx: *mut c_void,
+    out_delivery: *mut RuntimeCAmqpDelivery,
+) -> c_int {
+    let state = &mut *(rust_ctx as *mut WorkerState);
+    signal_worker_ready(state);
+
+    loop {
+        match state.amqp_rx.recv() {
+            Ok(job) => {
+                if job.respond_to.is_closed() {
+                    state
+                        .stats
+                        .cancelled_requests
+                        .fetch_add(1, Ordering::Relaxed);
+                    drop(job);
+                    continue;
+                }
+                state.current_amqp_job = Some(job);
+                state.amqp_outcome_sent = false;
+                let del = &state.current_amqp_job.as_ref().unwrap().delivery;
+                populate_c_amqp_delivery(del, &mut state.c_amqp_headers, &mut *out_delivery);
+                return 1;
+            }
+            Err(_) => {
+                state.amqp_channel_closed = true;
+                return 0;
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn cb_finish_amqp_delivery(
+    rust_ctx: *mut c_void,
+    outcome: c_int,
+    error_msg: *const c_char,
+    error_len: usize,
+) {
+    let state = &mut *(rust_ctx as *mut WorkerState);
+    if state.amqp_outcome_sent {
+        return;
+    }
+    state.amqp_outcome_sent = true;
+
+    let action = match outcome {
+        RUNTIME_AMQP_ACK => AmqpAction::Ack,
+        RUNTIME_AMQP_NACK => AmqpAction::Nack { requeue: false },
+        RUNTIME_AMQP_REQUEUE => AmqpAction::Nack { requeue: true },
+        RUNTIME_AMQP_REJECT => AmqpAction::Reject { requeue: false },
+        RUNTIME_AMQP_REJECT_REQUEUE => AmqpAction::Reject { requeue: true },
+        RUNTIME_AMQP_TIMEOUT => AmqpAction::Timeout,
+        RUNTIME_AMQP_ERROR | _ => {
+            let msg = if !error_msg.is_null() && error_len > 0 {
+                String::from_utf8_lossy(slice::from_raw_parts(error_msg.cast::<u8>(), error_len))
+                    .into_owned()
+            } else {
+                "PHP AMQP handler error".to_string()
+            };
+            AmqpAction::Error(msg)
+        }
+    };
+
+    if let Some(job) = state.current_amqp_job.take() {
+        let _ = job.respond_to.send(action);
+    }
+}
+
+unsafe extern "C" fn cb_publish_amqp(
+    rust_ctx: *mut c_void,
+    req_ptr: *const RuntimeCAmqpPublish,
+    err_buf: *mut c_char,
+    err_buf_cap: usize,
+    out_err_len: *mut usize,
+) -> c_int {
+    let state = &mut *(rust_ctx as *mut WorkerState);
+    if req_ptr.is_null() {
+        write_c_err("Null AMQP publish request", err_buf, err_buf_cap, out_err_len);
+        return 0;
+    }
+    let Some(publisher) = state.amqp_publisher.as_ref().cloned() else {
+        write_c_err(
+            "AMQP publisher is not configured (set OXIDE_AMQP_URL)",
+            err_buf,
+            err_buf_cap,
+            out_err_len,
+        );
+        return 0;
+    };
+
+    let c_req = &*req_ptr;
+    let exchange = opt_c_str(c_req.exchange, c_req.exchange_len).unwrap_or_default();
+    let routing_key = opt_c_str(c_req.routing_key, c_req.routing_key_len).unwrap_or_default();
+    let body = if !c_req.body.is_null() && c_req.body_len > 0 {
+        Bytes::copy_from_slice(slice::from_raw_parts(c_req.body, c_req.body_len))
+    } else {
+        Bytes::new()
+    };
+    let headers = parse_c_kv_headers(c_req.headers, c_req.headers_len);
+
+    let pub_req = AmqpPublishRequest {
+        exchange,
+        routing_key,
+        body,
+        headers,
+        content_type: opt_c_str(c_req.content_type, c_req.content_type_len),
+        content_encoding: opt_c_str(c_req.content_encoding, c_req.content_encoding_len),
+        correlation_id: opt_c_str(c_req.correlation_id, c_req.correlation_id_len),
+        reply_to: opt_c_str(c_req.reply_to, c_req.reply_to_len),
+        message_id: opt_c_str(c_req.message_id, c_req.message_id_len),
+        message_type: opt_c_str(c_req.message_type, c_req.message_type_len),
+        app_id: opt_c_str(c_req.app_id, c_req.app_id_len),
+        user_id: opt_c_str(c_req.user_id, c_req.user_id_len),
+        expiration: opt_c_str(c_req.expiration, c_req.expiration_len),
+        timestamp: (c_req.timestamp > 0).then_some(c_req.timestamp),
+        priority: (c_req.priority > 0).then_some(c_req.priority),
+        delivery_mode: if c_req.delivery_mode == 0 {
+            2
+        } else {
+            c_req.delivery_mode
+        },
+        mandatory: c_req.mandatory != 0,
+        confirm: c_req.confirm != 0,
+    };
+
+    match state.tokio_handle.block_on(publisher.publish(pub_req)) {
+        Ok(()) => {
+            if !out_err_len.is_null() {
+                *out_err_len = 0;
+            }
+            1
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            warn!(worker_id = state.worker_id, error = %msg, "AMQP publish failed");
+            write_c_err(&msg, err_buf, err_buf_cap, out_err_len);
+            0
+        }
+    }
+}
+
 unsafe extern "C" fn cb_log_message(
     rust_ctx: *mut c_void,
     message: *const c_char,
@@ -2270,5 +2671,48 @@ Content-Type: application/octet-stream\r\n\r\n",
         assert_eq!(snap2.current_php_memory_bytes, 25_000_000);
         assert_eq!(snap2.worker_max_php_memory_bytes, 15_000_000);
         assert_eq!(snap2.peak_php_memory_bytes, 25_000_000);
+    }
+
+    #[test]
+    fn test_populate_c_amqp_delivery_maps_all_fields() {
+        let delivery = AmqpDelivery {
+            queue: "orders.created".into(),
+            consumer_tag: "oxidephp-1".into(),
+            delivery_tag: 42,
+            redelivered: true,
+            exchange: "domain.events".into(),
+            routing_key: "order.created".into(),
+            body: Bytes::from_static(b"{\"id\":123}"),
+            headers: vec![
+                ("x-trace-id".into(), "abc-123".into()),
+                ("x-delivery-count".into(), "2".into()),
+            ],
+            content_type: "application/json".into(),
+            content_encoding: "utf-8".into(),
+            correlation_id: "corr-9".into(),
+            reply_to: "reply.q".into(),
+            message_id: "msg-77".into(),
+            message_type: "OrderCreated".into(),
+            app_id: "checkout".into(),
+            user_id: "guest".into(),
+            expiration: "60000".into(),
+            timestamp: 1_700_000_000,
+            priority: 5,
+            delivery_mode: 2,
+        };
+
+        let mut c_headers = Vec::new();
+        let mut out = unsafe { std::mem::zeroed::<RuntimeCAmqpDelivery>() };
+        populate_c_amqp_delivery(&delivery, &mut c_headers, &mut out);
+
+        assert_eq!(out.delivery_tag, 42);
+        assert_eq!(out.redelivered, 1);
+        assert_eq!(out.queue_len, "orders.created".len());
+        assert_eq!(out.routing_key_len, "order.created".len());
+        assert_eq!(out.body_len, 10);
+        assert_eq!(out.headers_len, 2);
+        assert_eq!(out.timestamp, 1_700_000_000);
+        assert_eq!(out.priority, 5);
+        assert_eq!(out.delivery_mode, 2);
     }
 }

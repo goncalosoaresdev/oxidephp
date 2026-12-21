@@ -18,6 +18,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 mimalloc.workspace = true
+oxide-amqp = { path = "../oxide-amqp" }
 oxide-http = { path = "../oxide-http" }
 oxide-php = { path = "../oxide-php" }
 tokio.workspace = true

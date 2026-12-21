@@ -19,12 +19,94 @@ extern "C" {
 #define RUNTIME_IO_KIND_SLEEP  1
 #define RUNTIME_IO_KIND_HTTP   2
 
+#define RUNTIME_AMQP_ACK            0
+#define RUNTIME_AMQP_NACK           1
+#define RUNTIME_AMQP_REQUEUE        2
+#define RUNTIME_AMQP_REJECT         3
+#define RUNTIME_AMQP_REJECT_REQUEUE 4
+#define RUNTIME_AMQP_ERROR          5
+#define RUNTIME_AMQP_TIMEOUT        6
+
 typedef struct {
     const char *name;
     size_t name_len;
     const char *value;
     size_t value_len;
 } RuntimeHeader;
+
+typedef struct {
+    const char *queue;
+    size_t queue_len;
+    const char *consumer_tag;
+    size_t consumer_tag_len;
+    uint64_t delivery_tag;
+    int redelivered;
+    const char *exchange;
+    size_t exchange_len;
+    const char *routing_key;
+    size_t routing_key_len;
+    const uint8_t *body;
+    size_t body_len;
+    const RuntimeHeader *headers;
+    size_t headers_len;
+
+    const char *content_type;
+    size_t content_type_len;
+    const char *content_encoding;
+    size_t content_encoding_len;
+    const char *correlation_id;
+    size_t correlation_id_len;
+    const char *reply_to;
+    size_t reply_to_len;
+    const char *message_id;
+    size_t message_id_len;
+    const char *message_type;
+    size_t message_type_len;
+    const char *app_id;
+    size_t app_id_len;
+    const char *user_id;
+    size_t user_id_len;
+    const char *expiration;
+    size_t expiration_len;
+    uint64_t timestamp;
+    uint8_t priority;
+    uint8_t delivery_mode;
+} RuntimeCAmqpDelivery;
+
+typedef struct {
+    const char *exchange;
+    size_t exchange_len;
+    const char *routing_key;
+    size_t routing_key_len;
+    const uint8_t *body;
+    size_t body_len;
+    const RuntimeHeader *headers;
+    size_t headers_len;
+
+    const char *content_type;
+    size_t content_type_len;
+    const char *content_encoding;
+    size_t content_encoding_len;
+    const char *correlation_id;
+    size_t correlation_id_len;
+    const char *reply_to;
+    size_t reply_to_len;
+    const char *message_id;
+    size_t message_id_len;
+    const char *message_type;
+    size_t message_type_len;
+    const char *app_id;
+    size_t app_id_len;
+    const char *user_id;
+    size_t user_id_len;
+    const char *expiration;
+    size_t expiration_len;
+    uint64_t timestamp;
+    uint8_t priority;
+    uint8_t delivery_mode;
+    int mandatory;
+    int confirm;
+} RuntimeCAmqpPublish;
 
 typedef struct {
     const char *field_name;
@@ -143,6 +225,22 @@ typedef struct {
         size_t headers_len,
         const uint8_t *body,
         size_t body_len
+    );
+
+    /* AMQP consumer & publisher callbacks */
+    int (*next_amqp_delivery)(void *rust_ctx, RuntimeCAmqpDelivery *out_delivery);
+    void (*finish_amqp_delivery)(
+        void *rust_ctx,
+        int outcome,
+        const char *error_msg,
+        size_t error_len
+    );
+    int (*publish_amqp)(
+        void *rust_ctx,
+        const RuntimeCAmqpPublish *req,
+        char *err_buf,
+        size_t err_buf_cap,
+        size_t *out_err_len
     );
 } RuntimeRustCallbacks;
 
