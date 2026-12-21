@@ -23,6 +23,18 @@ fn main() {
         .flag_if_supported("-Wno-unused-parameter")
         .flag_if_supported("-Wno-sign-compare");
 
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") {
+        build.flag_if_supported("-fno-plt");
+    }
+
+    println!("cargo:rerun-if-env-changed=OXIDE_TARGET_CPU");
+    if let Ok(target_cpu) = env::var("OXIDE_TARGET_CPU") {
+        let cpu = target_cpu.trim();
+        if !cpu.is_empty() {
+            build.flag_if_supported(&format!("-march={cpu}"));
+        }
+    }
+
     for flag in includes.split_whitespace() {
         if let Some(dir) = flag.strip_prefix("-I") {
             build.include(dir);

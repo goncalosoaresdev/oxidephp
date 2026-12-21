@@ -10,6 +10,7 @@ pub const RUNTIME_EVENT_IO_DONE: c_int = 2;
 
 pub const RUNTIME_IO_KIND_SLEEP: c_int = 1;
 pub const RUNTIME_IO_KIND_HTTP: c_int = 2;
+pub const RUNTIME_IO_KIND_REDIS: c_int = 3;
 
 pub const RUNTIME_AMQP_ACK: c_int = 0;
 pub const RUNTIME_AMQP_NACK: c_int = 1;
@@ -238,6 +239,15 @@ pub struct RuntimeRustCallbacks {
             headers_len: usize,
             body: *const u8,
             body_len: usize,
+        ) -> u64,
+    >,
+    pub submit_redis: Option<
+        unsafe extern "C" fn(
+            rust_ctx: *mut c_void,
+            url: *const c_char,
+            url_len: usize,
+            args: *const RuntimeHeader,
+            args_len: usize,
         ) -> u64,
     >,
 

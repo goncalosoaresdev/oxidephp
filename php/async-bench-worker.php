@@ -10,6 +10,7 @@ declare(strict_types=1);
 
 $maxFibers = max(1, (int) (getenv('OXIDE_MAX_FIBERS') ?: 64));
 $upstreamUrl = getenv('UPSTREAM_URL') ?: 'http://mock-upstream:9000/users/42';
+$redisUrl = getenv('OXIDE_REDIS_URL') ?: (getenv('REDIS_URL') ?: 'redis://127.0.0.1:6379/0');
 $exposeErrors = in_array(strtolower((string) (getenv('OXIDE_EXPOSE_ERRORS') ?: 'false')), ['1', 'true', 'yes'], true);
 
 function oxide_async_sleep(int $ms): void
@@ -38,7 +39,21 @@ function oxide_async_http(string $method, string $url, array $headers = [], stri
     ];
 }
 
-$handler = static function (array $req) use ($upstreamUrl): array {
+function oxide_async_redis(array $command, ?string $url = null): mixed
+{
+    $target = $url ?? (getenv('OXIDE_REDIS_URL') ?: (getenv('REDIS_URL') ?: 'redis://127.0.0.1:6379/0'));
+    $opId = oxide_submit_redis($target, $command);
+    if ($opId <= 0) {
+        throw new \RuntimeException('Async Redis queue saturated or invalid command');
+    }
+    $ev = Fiber::suspend($opId);
+    if (!($ev['ok'] ?? false)) {
+        throw new \RuntimeException((string) ($ev['error'] ?? 'Async Redis error'));
+    }
+    return $ev['result'] ?? null;
+}
+
+$handler = static function (array $req) use ($upstreamUrl, $redisUrl): array {
     $path = $req['path'];
 
     if ($path === '/api/io/http') {
@@ -47,6 +62,23 @@ $handler = static function (array $req) use ($upstreamUrl): array {
             'status' => 200,
             'headers' => ['content-type' => 'application/json'],
             'body' => '{"runtime":"oxidephp-fibers","upstream_status":' . $up['status'] . ',"upstream":' . $up['body'] . '}',
+        ];
+    }
+
+    if ($path === '/api/io/redis') {
+        $key = 'oxide:fiber:counter';
+        $count = oxide_async_redis(['INCR', $key], $redisUrl);
+        $pong = oxide_async_redis(['PING'], $redisUrl);
+        $vals = oxide_async_redis(['MGET', $key, 'oxide:fiber:missing'], $redisUrl);
+        return [
+            'status' => 200,
+            'headers' => ['content-type' => 'application/json'],
+            'body' => json_encode([
+                'runtime' => 'oxidephp-fibers',
+                'pong' => $pong,
+                'count' => $count,
+                'mget' => $vals,
+            ], JSON_THROW_ON_ERROR),
         ];
     }
 

@@ -1,7 +1,7 @@
 use anyhow::{Context as _, Result};
 use arc_swap::ArcSwap;
 use bytes::Bytes;
-use flate2::{Compress, Compression, Crc, FlushCompress, Status};
+use flate2::{Compress, Compression, FlushCompress, Status};
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
@@ -220,7 +220,8 @@ impl<T> Deref for CachePadded<T> {
 }
 
 thread_local! {
-    static ZSTD_COMPRESSOR: RefCell<Option<zstd::bulk::Compressor<'static>>> = const { RefCell::new(None) };
+    static ZSTD_COMPRESSOR_FAST: RefCell<Option<zstd::bulk::Compressor<'static>>> = const { RefCell::new(None) };
+    static ZSTD_COMPRESSOR_CACHED: RefCell<Option<zstd::bulk::Compressor<'static>>> = const { RefCell::new(None) };
     static DEFLATE_COMPRESSOR: RefCell<Option<Compress>> = const { RefCell::new(None) };
 }
 
@@ -322,7 +323,7 @@ pub enum AccessLogMode {
 
 struct RequestLatencyHistogram {
     buckets: [AtomicU64; 12],
-    count: AtomicU64,
+    count: CachePadded<AtomicU64>,
     sum_nanos: AtomicU64,
 }
 
@@ -330,7 +331,7 @@ impl RequestLatencyHistogram {
     fn new() -> Self {
         Self {
             buckets: std::array::from_fn(|_| AtomicU64::new(0)),
-            count: AtomicU64::new(0),
+            count: CachePadded::new(AtomicU64::new(0)),
             sum_nanos: AtomicU64::new(0),
         }
     }
@@ -535,7 +536,7 @@ impl StaticCachedFile {
         }
         self.zstd_body
             .get_or_init(|| {
-                compress_zstd(&self.bytes).map(|b| {
+                compress_zstd_cached(&self.bytes).map(|b| {
                     let len = content_length_header(b.len());
                     (b, len)
                 })
@@ -560,32 +561,54 @@ impl StaticCachedFile {
 }
 
 struct CachedEntry {
-    response: PhpResponse,
+    status: StatusCode,
+    identity_body: Bytes,
+    identity_headers: HeaderMap,
     ttl: Duration,
     etag: Option<HeaderValue>,
     compressible: bool,
-    zstd_body: OnceLock<Option<Bytes>>,
-    gzip_body: OnceLock<Option<Bytes>>,
+    zstd_variant: OnceLock<Option<(Bytes, HeaderMap)>>,
+    gzip_variant: OnceLock<Option<(Bytes, HeaderMap)>>,
 }
 
 impl CachedEntry {
     #[inline]
-    fn zstd_body(&self) -> Option<&Bytes> {
+    fn zstd_variant(&self) -> Option<&(Bytes, HeaderMap)> {
         if !self.compressible {
             return None;
         }
-        self.zstd_body
-            .get_or_init(|| compress_zstd(&self.response.body))
+        self.zstd_variant
+            .get_or_init(|| {
+                compress_zstd_cached(&self.identity_body).map(|b| {
+                    let mut hdrs = self.identity_headers.clone();
+                    hdrs.insert(header::CONTENT_ENCODING, HeaderValue::from_static("zstd"));
+                    if !hdrs.contains_key(header::VARY) {
+                        hdrs.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+                    }
+                    hdrs.insert(X_OXIDE_CACHE_NAME, HeaderValue::from_static("HIT"));
+                    (b, hdrs)
+                })
+            })
             .as_ref()
     }
 
     #[inline]
-    fn gzip_body(&self) -> Option<&Bytes> {
+    fn gzip_variant(&self) -> Option<&(Bytes, HeaderMap)> {
         if !self.compressible {
             return None;
         }
-        self.gzip_body
-            .get_or_init(|| compress_gzip(&self.response.body))
+        self.gzip_variant
+            .get_or_init(|| {
+                compress_gzip(&self.identity_body).map(|b| {
+                    let mut hdrs = self.identity_headers.clone();
+                    hdrs.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+                    if !hdrs.contains_key(header::VARY) {
+                        hdrs.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+                    }
+                    hdrs.insert(X_OXIDE_CACHE_NAME, HeaderValue::from_static("HIT"));
+                    (b, hdrs)
+                })
+            })
             .as_ref()
     }
 }
@@ -1393,7 +1416,11 @@ async fn handle_request(
     }
 
     let log_mode = state.config.access_log;
-    let req_method = req.method().clone();
+    let req_method = if log_mode != AccessLogMode::Off {
+        Some(req.method().clone())
+    } else {
+        None
+    };
     let req_uri = if log_mode != AccessLogMode::Off {
         Some(req.uri().clone())
     } else {
@@ -1436,6 +1463,7 @@ async fn handle_request(
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("-");
             let duration_ms = elapsed.as_secs_f64() * 1000.0;
+            let method_display = req_method.as_ref().map(|m| m.as_str()).unwrap_or("-");
             let path_display = req_uri.as_ref().map(|u| u.path()).unwrap_or("-");
             let req_id_display = request_id.to_str().unwrap_or("-");
             let trace_display = traceparent
@@ -1448,7 +1476,7 @@ async fn handle_request(
                 warn!(
                     request_id = req_id_display,
                     traceparent = trace_display,
-                    method = %req_method,
+                    method = method_display,
                     path = path_display,
                     status,
                     duration_ms = format_args!("{duration_ms:.2}"),
@@ -1460,7 +1488,7 @@ async fn handle_request(
                 info!(
                     request_id = req_id_display,
                     traceparent = trace_display,
-                    method = %req_method,
+                    method = method_display,
                     path = path_display,
                     status,
                     duration_ms = format_args!("{duration_ms:.2}"),
@@ -2020,14 +2048,25 @@ fn determine_cache_ttl(
 fn build_cache_entry(response: PhpResponse, ttl: Duration) -> CachedEntry {
     let etag = response.headers.get(header::ETAG).cloned();
     let compressible = is_compressible(&response);
+    let status = StatusCode::from_u16(response.status).unwrap_or(StatusCode::OK);
+    let mut identity_headers = response.headers;
+    if !identity_headers.contains_key(header::CONTENT_TYPE) {
+        identity_headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+    }
+    identity_headers.insert(X_OXIDE_CACHE_NAME, HeaderValue::from_static("HIT"));
 
     CachedEntry {
-        response,
+        status,
+        identity_body: response.body,
+        identity_headers,
         ttl,
         etag,
         compressible,
-        zstd_body: OnceLock::new(),
-        gzip_body: OnceLock::new(),
+        zstd_variant: OnceLock::new(),
+        gzip_variant: OnceLock::new(),
     }
 }
 
@@ -2044,37 +2083,37 @@ fn build_cached_response(
                 return Response::builder()
                     .status(StatusCode::NOT_MODIFIED)
                     .header(header::ETAG, etag.clone())
-                    .header("x-oxide-cache", cache_status)
+                    .header(X_OXIDE_CACHE_NAME, HeaderValue::from_static(cache_status))
                     .body(RuntimeBody::full(Bytes::new()));
             }
         }
     }
 
-    let (body, enc_header) = match encoding {
-        ClientEncoding::Zstd => match entry.zstd_body() {
-            Some(zb) => {
+    let (body, mut headers) = match encoding {
+        ClientEncoding::Zstd => match entry.zstd_variant() {
+            Some((zb, hdrs)) => {
                 state.compressed_responses.fetch_add(1, Ordering::Relaxed);
-                (zb.clone(), Some("zstd"))
+                (zb.clone(), hdrs.clone())
             }
-            None => (entry.response.body.clone(), None),
+            None => (entry.identity_body.clone(), entry.identity_headers.clone()),
         },
-        ClientEncoding::Gzip => match entry.gzip_body() {
-            Some(gb) => {
+        ClientEncoding::Gzip => match entry.gzip_variant() {
+            Some((gb, hdrs)) => {
                 state.compressed_responses.fetch_add(1, Ordering::Relaxed);
-                (gb.clone(), Some("gzip"))
+                (gb.clone(), hdrs.clone())
             }
-            None => (entry.response.body.clone(), None),
+            None => (entry.identity_body.clone(), entry.identity_headers.clone()),
         },
-        ClientEncoding::Identity => (entry.response.body.clone(), None),
+        ClientEncoding::Identity => (entry.identity_body.clone(), entry.identity_headers.clone()),
     };
 
-    assemble_http_response(
-        entry.response.status,
-        &entry.response.headers,
-        RuntimeBody::full(body),
-        Some(cache_status),
-        enc_header,
-    )
+    if cache_status != "HIT" {
+        headers.insert(X_OXIDE_CACHE_NAME, HeaderValue::from_static(cache_status));
+    }
+    let mut resp = Response::new(RuntimeBody::full(body));
+    *resp.status_mut() = entry.status;
+    *resp.headers_mut() = headers;
+    Ok(resp)
 }
 
 async fn build_dynamic_response(
@@ -2142,22 +2181,6 @@ fn build_stream_response(
         RuntimeBody::stream(stream_resp.chunks),
         None,
         None,
-    )
-}
-
-fn assemble_http_response(
-    status_code: u16,
-    headers: &HeaderMap,
-    body: RuntimeBody,
-    cache_status: Option<&'static str>,
-    content_encoding: Option<&'static str>,
-) -> Result<Response<RuntimeBody>, http::Error> {
-    assemble_http_response_owned(
-        status_code,
-        headers.clone(),
-        body,
-        cache_status,
-        content_encoding,
     )
 }
 
@@ -2284,11 +2307,32 @@ fn is_compressible(resp: &PhpResponse) -> bool {
 }
 
 fn compress_zstd(data: &[u8]) -> Option<Bytes> {
-    ZSTD_COMPRESSOR.with(|cell| {
+    ZSTD_COMPRESSOR_FAST.with(|cell| {
         let mut opt = cell.borrow_mut();
         let compressor = match opt.as_mut() {
             Some(c) => c,
             None => {
+                // Negative level -1 uses zstd's fast dynamic mode (~1.5-2x faster than level 1)
+                let c = zstd::bulk::Compressor::new(-1).ok()?;
+                opt.insert(c)
+            }
+        };
+        let encoded = compressor.compress(data).ok()?;
+        if encoded.len() < data.len() {
+            Some(Bytes::from(encoded))
+        } else {
+            None
+        }
+    })
+}
+
+fn compress_zstd_cached(data: &[u8]) -> Option<Bytes> {
+    ZSTD_COMPRESSOR_CACHED.with(|cell| {
+        let mut opt = cell.borrow_mut();
+        let compressor = match opt.as_mut() {
+            Some(c) => c,
+            None => {
+                // Static/cached entries are compressed once and served many times: favor ratio
                 let c = zstd::bulk::Compressor::new(1).ok()?;
                 opt.insert(c)
             }
@@ -2310,13 +2354,11 @@ fn compress_gzip(data: &[u8]) -> Option<Bytes> {
                 c.reset();
                 c
             }
-            None => opt.insert(Compress::new(Compression::fast(), false)),
+            // Single-pass gzip via zlib-rs (SIMD deflate + fused hardware CRC32)
+            None => opt.insert(Compress::new_gzip(Compression::fast(), 15)),
         };
 
-        let mut out = Vec::with_capacity((data.len() / 2).max(64) + 18);
-        // RFC 1952 10-byte gzip header (ID1, ID2, CM=deflate, FLG=0, MTIME=0, XFL=4 fast, OS=255)
-        out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0xff]);
-
+        let mut out = Vec::with_capacity((data.len() / 2).max(64) + 24);
         let mut in_pos = 0usize;
         while in_pos < data.len() {
             if out.len() == out.capacity() {
@@ -2342,12 +2384,6 @@ fn compress_gzip(data: &[u8]) -> Option<Bytes> {
                 break;
             }
         }
-
-        // RFC 1952 8-byte trailer: CRC32 (LE) + ISIZE mod 2^32 (LE)
-        let mut crc = Crc::new();
-        crc.update(data);
-        out.extend_from_slice(&crc.sum().to_le_bytes());
-        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
 
         if out.len() < data.len() {
             Some(Bytes::from(out))
@@ -3315,5 +3351,46 @@ mod tests {
         assert_eq!(&b_big[..], &big[1000..1100]);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_cached_entry_variants_and_fast_compression() {
+        let payload = "{\"message\":\"hello oxidephp cache compression test\"}".repeat(20);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let entry = build_cache_entry(
+            PhpResponse {
+                status: 200,
+                headers,
+                body: Bytes::from(payload.clone()),
+            },
+            Duration::from_secs(30),
+        );
+        assert_eq!(
+            entry.identity_headers.get(header::CONTENT_TYPE).unwrap(),
+            "application/json"
+        );
+
+        let (zstd_bytes, zstd_hdrs) = entry.zstd_variant().expect("zstd variant");
+        assert!(zstd_bytes.len() < payload.len());
+        assert_eq!(zstd_hdrs.get(header::CONTENT_ENCODING).unwrap(), "zstd");
+        assert_eq!(zstd_hdrs.get(header::VARY).unwrap(), "Accept-Encoding");
+
+        let (gzip_bytes, gzip_hdrs) = entry.gzip_variant().expect("gzip variant");
+        assert!(gzip_bytes.len() < payload.len());
+        assert_eq!(gzip_hdrs.get(header::CONTENT_ENCODING).unwrap(), "gzip");
+        assert_eq!(gzip_hdrs.get(header::VARY).unwrap(), "Accept-Encoding");
+
+        let mut decoded = String::new();
+        std::io::Read::read_to_string(
+            &mut flate2::read::GzDecoder::new(gzip_bytes.as_ref()),
+            &mut decoded,
+        )
+        .unwrap();
+        assert_eq!(decoded, payload);
+
+        // Dynamic fast zstd (-1) compresses cleanly too
+        let fast_zstd = compress_zstd(payload.as_bytes()).expect("fast zstd");
+        assert!(fast_zstd.len() < payload.len());
     }
 }
