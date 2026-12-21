@@ -15,6 +15,7 @@ declare(strict_types=1);
 
 use Illuminate\Container\Container;
 use Illuminate\Contracts\Http\Kernel;
+use Illuminate\Database\Connection as DatabaseConnection;
 use Illuminate\Foundation\Application;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Facade;
@@ -44,6 +45,7 @@ Container::setInstance($app);
 
 // Lazily cached singleton handles & method checks to avoid per-request container/reflection overhead
 $cachedUrl = $app->resolved('url') ? $app->make('url') : null;
+$cachedConfig = $app->resolved('config') ? $app->make('config') : null;
 $cachedAuth = null;
 $canForgetGuards = false;
 $cachedSession = null;
@@ -58,6 +60,7 @@ $canGetDbConnections = false;
 $flushRequestState = static function () use (
     $app,
     $defaultLocale,
+    $cachedConfig,
     &$cachedAuth,
     &$canForgetGuards,
     &$cachedSession,
@@ -127,17 +130,20 @@ $flushRequestState = static function () use (
     }
     if ($canGetDbConnections) {
         foreach ($cachedDb->getConnections() as $connection) {
-            while (method_exists($connection, 'transactionLevel') && $connection->transactionLevel() > 0) {
-                try {
-                    $connection->rollBack();
-                } catch (\Throwable) {
-                    break;
+            if ($connection instanceof DatabaseConnection) {
+                while ($connection->transactionLevel() > 0) {
+                    try {
+                        $connection->rollBack();
+                    } catch (\Throwable) {
+                        break;
+                    }
                 }
             }
         }
     }
 
-    if ($app->getLocale() !== $defaultLocale) {
+    $currentLocale = $cachedConfig !== null ? $cachedConfig->get('app.locale') : $app->getLocale();
+    if ($currentLocale !== $defaultLocale) {
         $app->setLocale($defaultLocale);
     }
 };

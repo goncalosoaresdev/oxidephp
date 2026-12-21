@@ -13,6 +13,7 @@ arc-swap.workspace = true
 bytes.workspace = true
 crossbeam-channel.workspace = true
 http.workspace = true
+memchr.workspace = true
 parking_lot.workspace = true
 reqwest.workspace = true
 oxide-php-sys = { path = "../oxide-php-sys" }

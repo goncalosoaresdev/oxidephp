@@ -978,8 +978,6 @@ static PHP_FUNCTION(runtime_handle_request) {
     }
 
     RuntimeCRequest creq;
-    memset(&creq, 0, sizeof(creq));
-
     int has_req = w->callbacks->next_request(w->rust_ctx, 0, &creq);
     if (!has_req) {
         w->shutting_down = 1;
@@ -1059,8 +1057,6 @@ static PHP_FUNCTION(runtime_handle_laravel_request) {
     }
 
     RuntimeCRequest creq;
-    memset(&creq, 0, sizeof(creq));
-
     int has_req = w->callbacks->next_request(w->rust_ctx, 1, &creq);
     if (!has_req) {
         w->shutting_down = 1;

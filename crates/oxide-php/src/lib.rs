@@ -29,6 +29,7 @@ const MAX_ASYNC_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 const STREAM_CHUNK_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_UPLOADED_FILES: usize = 64;
 const MAX_MULTIPART_PARTS: usize = 1000;
+const DECODE_ARENA_SHRINK_THRESHOLD: usize = 64 * 1024;
 const UPLOAD_ERR_OK: c_int = 0;
 const UPLOAD_ERR_NO_FILE: c_int = 4;
 const UPLOAD_ERR_CANT_WRITE: c_int = 7;
@@ -119,6 +120,41 @@ fn static_cgi_header_key(name: &str) -> Option<&'static str> {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum StrRef {
+    Direct(*const c_char, usize),
+    Arena(usize, usize),
+}
+
+// Safety: Direct pointers are only populated from the worker-local PhpRequest currently executing
+// on the same OS thread and never outlive that request; Arena indices are plain offsets.
+unsafe impl Send for StrRef {}
+
+impl StrRef {
+    #[inline]
+    fn from_str(s: &str) -> Self {
+        Self::Direct(s.as_ptr() as *const c_char, s.len())
+    }
+
+    #[inline]
+    fn push_arena(arena: &mut String, s: &str) -> Self {
+        let start = arena.len();
+        arena.push_str(s);
+        Self::Arena(start, arena.len())
+    }
+
+    #[inline]
+    fn resolve(self, arena: &str) -> (*const c_char, usize) {
+        match self {
+            Self::Direct(ptr, len) => (ptr, len),
+            Self::Arena(start, end) => {
+                let slice = &arena.as_bytes()[start..end];
+                (slice.as_ptr() as *const c_char, slice.len())
+            }
+        }
+    }
+}
+
 #[inline]
 fn push_c_header(dst: &mut Vec<RuntimeHeader>, k: &str, v: &str) {
     dst.push(RuntimeHeader {
@@ -129,22 +165,79 @@ fn push_c_header(dst: &mut Vec<RuntimeHeader>, k: &str, v: &str) {
     });
 }
 
-fn parse_cookies(raw: &str, out: &mut Vec<(String, String)>) {
+fn resolve_c_headers(src: &[(StrRef, StrRef)], arena: &str, dst: &mut Vec<RuntimeHeader>) {
+    dst.clear();
+    dst.reserve(src.len());
+    for &(k, v) in src {
+        let (kp, kl) = k.resolve(arena);
+        let (vp, vl) = v.resolve(arena);
+        dst.push(RuntimeHeader {
+            name: kp,
+            name_len: kl,
+            value: vp,
+            value_len: vl,
+        });
+    }
+}
+
+fn percent_decode_ref(input: &str, arena: &mut String) -> StrRef {
+    if memchr::memchr2(b'%', b'+', input.as_bytes()).is_none() {
+        return StrRef::from_str(input);
+    }
+    let bytes = input.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                decoded.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(h), Some(l)) = (from_hex(bytes[i + 1]), from_hex(bytes[i + 2])) {
+                    decoded.push((h << 4) | l);
+                    i += 3;
+                } else {
+                    decoded.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                decoded.push(b);
+                i += 1;
+            }
+        }
+    }
+    let start = arena.len();
+    match std::str::from_utf8(&decoded) {
+        Ok(s) => arena.push_str(s),
+        Err(_) => arena.push_str(&String::from_utf8_lossy(&decoded)),
+    }
+    StrRef::Arena(start, arena.len())
+}
+
+fn parse_cookies(raw: &str, arena: &mut String, out: &mut Vec<(StrRef, StrRef)>) {
     for part in raw.split(';') {
         let trimmed = part.trim();
         if let Some((k, v)) = trimmed.split_once('=') {
-            out.push((k.trim().to_string(), percent_decode(v.trim())));
+            out.push((
+                StrRef::from_str(k.trim()),
+                percent_decode_ref(v.trim(), arena),
+            ));
         }
     }
 }
 
-fn parse_urlencoded(raw: &str, out: &mut Vec<(String, String)>) {
+fn parse_urlencoded(raw: &str, arena: &mut String, out: &mut Vec<(StrRef, StrRef)>) {
     for pair in raw.split('&') {
         if pair.is_empty() {
             continue;
         }
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        out.push((percent_decode(k), percent_decode(v)));
+        out.push((
+            percent_decode_ref(k, arena),
+            percent_decode_ref(v, arena),
+        ));
     }
 }
 
@@ -221,20 +314,12 @@ fn extract_multipart_boundary(content_type: &str) -> Option<String> {
     None
 }
 
+#[inline]
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || needle.len() > haystack.len() {
         return None;
     }
-    let first = needle[0];
-    let mut i = 0;
-    let limit = haystack.len() - needle.len();
-    while i <= limit {
-        if haystack[i] == first && &haystack[i..i + needle.len()] == needle {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
+    memchr::memmem::find(haystack, needle)
 }
 
 fn parse_disposition_param(header_val: &str, param_name: &str) -> Option<String> {
@@ -298,14 +383,16 @@ fn write_upload_temp_file(data: &[u8]) -> std::io::Result<PathBuf> {
 fn parse_multipart_form_data(
     body: &[u8],
     boundary: &str,
-    post_params: &mut Vec<(String, String)>,
+    arena: &mut String,
+    post_params: &mut Vec<(StrRef, StrRef)>,
     uploaded_files: &mut Vec<UploadedFileStaging>,
 ) {
     let mut delim = Vec::with_capacity(boundary.len() + 2);
     delim.extend_from_slice(b"--");
     delim.extend_from_slice(boundary.as_bytes());
+    let delim_finder = memchr::memmem::Finder::new(&delim);
 
-    let Some(first_pos) = find_bytes(body, &delim) else {
+    let Some(first_pos) = delim_finder.find(body) else {
         return;
     };
     let mut pos = first_pos + delim.len();
@@ -324,7 +411,7 @@ fn parse_multipart_form_data(
             break;
         }
 
-        let Some(rel_next) = find_bytes(&body[pos..], &delim) else {
+        let Some(rel_next) = delim_finder.find(&body[pos..]) else {
             break;
         };
         let part_end = pos + rel_next;
@@ -409,41 +496,24 @@ fn parse_multipart_form_data(
                 }
             }
         } else {
-            let val = String::from_utf8_lossy(data).into_owned();
-            post_params.push((name, val));
+            let key_ref = StrRef::push_arena(arena, &name);
+            let val_ref = match std::str::from_utf8(data) {
+                Ok(s) => StrRef::from_str(s),
+                Err(_) => StrRef::push_arena(arena, &String::from_utf8_lossy(data)),
+            };
+            post_params.push((key_ref, val_ref));
         }
     }
 }
 
+#[cfg(test)]
 fn percent_decode(input: &str) -> String {
-    if !input.as_bytes().iter().any(|&b| b == b'%' || b == b'+') {
-        return input.to_string();
+    let mut arena = String::new();
+    let r = percent_decode_ref(input, &mut arena);
+    match r {
+        StrRef::Direct(_, _) => input.to_string(),
+        StrRef::Arena(s, e) => arena[s..e].to_string(),
     }
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < bytes.len() => {
-                if let (Some(h), Some(l)) = (from_hex(bytes[i + 1]), from_hex(bytes[i + 2])) {
-                    out.push((h << 4) | l);
-                    i += 3;
-                } else {
-                    out.push(b'%');
-                    i += 1;
-                }
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[inline]
@@ -602,11 +672,12 @@ struct WorkerState {
     last_io_completion: Option<IoCompletion>,
     http_channel_closed: bool,
 
-    /* Reusable lazy Laravel hydration staging buffers */
-    owned_header_keys: Vec<String>,
-    query_params: Vec<(String, String)>,
-    cookies: Vec<(String, String)>,
-    post_params: Vec<(String, String)>,
+    /* Reusable lazy Laravel hydration staging buffers (zero per-request heap allocs) */
+    decode_arena: String,
+    custom_header_spans: Vec<(usize, usize)>,
+    query_params: Vec<(StrRef, StrRef)>,
+    cookies: Vec<(StrRef, StrRef)>,
+    post_params: Vec<(StrRef, StrRef)>,
     uploaded_files: Vec<UploadedFileStaging>,
 
     /* C FFI pointer staging vectors */
@@ -725,7 +796,8 @@ impl WorkerPool {
                         last_polled_req: None,
                         last_io_completion: None,
                         http_channel_closed: false,
-                        owned_header_keys: Vec::with_capacity(8),
+                        decode_arena: String::with_capacity(1024),
+                        custom_header_spans: Vec::with_capacity(8),
                         query_params: Vec::with_capacity(8),
                         cookies: Vec::with_capacity(8),
                         post_params: Vec::with_capacity(8),
@@ -951,10 +1023,11 @@ fn fill_c_uploaded_files(src: &[UploadedFileStaging], dst: &mut Vec<RuntimeUploa
 fn populate_c_request(
     req: &PhpRequest,
     needs_laravel_hydration: bool,
-    owned_header_keys: &mut Vec<String>,
-    query_params: &mut Vec<(String, String)>,
-    cookies: &mut Vec<(String, String)>,
-    post_params: &mut Vec<(String, String)>,
+    decode_arena: &mut String,
+    custom_header_spans: &mut Vec<(usize, usize)>,
+    query_params: &mut Vec<(StrRef, StrRef)>,
+    cookies: &mut Vec<(StrRef, StrRef)>,
+    post_params: &mut Vec<(StrRef, StrRef)>,
     uploaded_files: &mut Vec<UploadedFileStaging>,
     c_headers: &mut Vec<RuntimeHeader>,
     c_server_vars: &mut Vec<RuntimeHeader>,
@@ -1010,17 +1083,24 @@ fn populate_c_request(
         return;
     }
 
-    owned_header_keys.clear();
+    decode_arena.clear();
+    if decode_arena.capacity() > DECODE_ARENA_SHRINK_THRESHOLD {
+        decode_arena.shrink_to(1024);
+    }
+    custom_header_spans.clear();
     query_params.clear();
     cookies.clear();
     post_params.clear();
     uploaded_files.clear();
     c_server_vars.clear();
 
-    // Pass 1: allocate uppercase HTTP_* keys ONLY for non-standard headers so owned_header_keys
-    // never reallocates while we store pointers into c_server_vars in Pass 2.
+    // Pass 1: append all arena-backed strings (custom HTTP_* keys, decoded query/cookie/POST values)
+    // BEFORE taking any raw pointers into decode_arena in Pass 2.
     let mut host_header: Option<&str> = None;
     let mut forwarded_https = false;
+    let mut is_form_urlencoded = false;
+    let mut multipart_boundary: Option<String> = None;
+
     for (name, value) in req.headers.iter() {
         let Ok(v) = value.to_str() else {
             continue;
@@ -1028,26 +1108,58 @@ fn populate_c_request(
         let n = name.as_str();
         if *name == http::header::HOST {
             host_header = Some(v);
-        } else if n == "x-forwarded-proto" && v.trim().eq_ignore_ascii_case("https") {
-            forwarded_https = true;
-        }
-        if *name != http::header::CONTENT_TYPE
-            && *name != http::header::CONTENT_LENGTH
-            && static_cgi_header_key(n).is_none()
-        {
-            let mut key = String::with_capacity(5 + n.len());
-            key.push_str("HTTP_");
-            for b in n.bytes() {
-                if b == b'-' {
-                    key.push('_');
-                } else {
-                    key.push(b.to_ascii_uppercase() as char);
-                }
+        } else if *name == http::header::CONTENT_TYPE {
+            if v.len() >= 33
+                && v.as_bytes()[..33].eq_ignore_ascii_case(b"application/x-www-form-urlencoded")
+            {
+                is_form_urlencoded = true;
+            } else if v.len() >= 19
+                && v.as_bytes()[..19].eq_ignore_ascii_case(b"multipart/form-data")
+            {
+                multipart_boundary = extract_multipart_boundary(v);
             }
-            owned_header_keys.push(key);
+        } else if *name != http::header::CONTENT_LENGTH {
+            if *name == http::header::COOKIE {
+                parse_cookies(v, decode_arena, cookies);
+            } else if n == "x-forwarded-proto" && v.trim().eq_ignore_ascii_case("https") {
+                forwarded_https = true;
+            }
+            if static_cgi_header_key(n).is_none() {
+                let start = decode_arena.len();
+                decode_arena.push_str("HTTP_");
+                for b in n.bytes() {
+                    if b == b'-' {
+                        decode_arena.push('_');
+                    } else {
+                        decode_arena.push(b.to_ascii_uppercase() as char);
+                    }
+                }
+                custom_header_spans.push((start, decode_arena.len()));
+            }
         }
     }
 
+    if !query_str.is_empty() {
+        parse_urlencoded(query_str, decode_arena, query_params);
+    }
+
+    if let Some(boundary) = multipart_boundary {
+        if !req.body.is_empty() {
+            parse_multipart_form_data(
+                &req.body,
+                &boundary,
+                decode_arena,
+                post_params,
+                uploaded_files,
+            );
+        }
+    } else if is_form_urlencoded && !req.body.is_empty() {
+        if let Ok(body_str) = std::str::from_utf8(&req.body) {
+            parse_urlencoded(body_str, decode_arena, post_params);
+        }
+    }
+
+    // Pass 2: decode_arena is now frozen — safe to populate all C FFI pointer tables.
     let (server_name, server_port) = host_header
         .map(|h| parse_host_and_port(h, forwarded_https))
         .unwrap_or(("localhost", "8080"));
@@ -1065,8 +1177,6 @@ fn populate_c_request(
     push_c_header(c_server_vars, "PHP_SELF", "/index.php");
 
     let mut has_host = false;
-    let mut is_form_urlencoded = false;
-    let mut multipart_boundary: Option<String> = None;
     let mut custom_idx = 0usize;
 
     for (name, value) in req.headers.iter() {
@@ -1078,31 +1188,17 @@ fn populate_c_request(
             has_host = true;
             push_c_header(c_server_vars, "HTTP_HOST", v);
         } else if *name == http::header::CONTENT_TYPE {
-            if v.len() >= 33
-                && v.as_bytes()[..33].eq_ignore_ascii_case(b"application/x-www-form-urlencoded")
-            {
-                is_form_urlencoded = true;
-            } else if v.len() >= 19
-                && v.as_bytes()[..19].eq_ignore_ascii_case(b"multipart/form-data")
-            {
-                multipart_boundary = extract_multipart_boundary(v);
-            }
             push_c_header(c_server_vars, "CONTENT_TYPE", v);
             push_c_header(c_server_vars, "HTTP_CONTENT_TYPE", v);
         } else if *name == http::header::CONTENT_LENGTH {
             push_c_header(c_server_vars, "CONTENT_LENGTH", v);
             push_c_header(c_server_vars, "HTTP_CONTENT_LENGTH", v);
+        } else if let Some(static_key) = static_cgi_header_key(n) {
+            push_c_header(c_server_vars, static_key, v);
         } else {
-            if *name == http::header::COOKIE {
-                parse_cookies(v, cookies);
-            }
-            if let Some(static_key) = static_cgi_header_key(n) {
-                push_c_header(c_server_vars, static_key, v);
-            } else {
-                let owned_key = &owned_header_keys[custom_idx];
-                custom_idx += 1;
-                push_c_header(c_server_vars, owned_key, v);
-            }
+            let (start, end) = custom_header_spans[custom_idx];
+            custom_idx += 1;
+            push_c_header(c_server_vars, &decode_arena[start..end], v);
         }
     }
 
@@ -1110,23 +1206,9 @@ fn populate_c_request(
         push_c_header(c_server_vars, "HTTP_HOST", "localhost");
     }
 
-    if !query_str.is_empty() {
-        parse_urlencoded(query_str, query_params);
-    }
-
-    if let Some(boundary) = multipart_boundary {
-        if !req.body.is_empty() {
-            parse_multipart_form_data(&req.body, &boundary, post_params, uploaded_files);
-        }
-    } else if is_form_urlencoded && !req.body.is_empty() {
-        if let Ok(body_str) = std::str::from_utf8(&req.body) {
-            parse_urlencoded(body_str, post_params);
-        }
-    }
-
-    fill_c_headers(query_params, c_query_params);
-    fill_c_headers(cookies, c_cookies);
-    fill_c_headers(post_params, c_post_params);
+    resolve_c_headers(query_params, decode_arena, c_query_params);
+    resolve_c_headers(cookies, decode_arena, c_cookies);
+    resolve_c_headers(post_params, decode_arena, c_post_params);
     fill_c_uploaded_files(uploaded_files, c_uploaded_files);
 
     out.server_vars = c_server_vars.as_ptr();
@@ -1233,7 +1315,8 @@ unsafe extern "C" fn cb_next_request(
                 populate_c_request(
                     req,
                     needs_laravel_hydration != 0,
-                    &mut state.owned_header_keys,
+                    &mut state.decode_arena,
+                    &mut state.custom_header_spans,
                     &mut state.query_params,
                     &mut state.cookies,
                     &mut state.post_params,
@@ -1473,7 +1556,8 @@ fn emit_new_request(
     populate_c_request(
         req_ref,
         needs_laravel_hydration,
-        &mut state.owned_header_keys,
+        &mut state.decode_arena,
+        &mut state.custom_header_spans,
         &mut state.query_params,
         &mut state.cookies,
         &mut state.post_params,
@@ -1795,16 +1879,33 @@ unsafe extern "C" fn cb_log_message(
 mod tests {
     use super::*;
 
+    fn refs_to_strings(refs: &[(StrRef, StrRef)], arena: &str) -> Vec<(String, String)> {
+        refs.iter()
+            .map(|&(k, v)| unsafe {
+                let (kp, kl) = k.resolve(arena);
+                let (vp, vl) = v.resolve(arena);
+                let ks = std::str::from_utf8(slice::from_raw_parts(kp.cast::<u8>(), kl))
+                    .unwrap()
+                    .to_string();
+                let vs = std::str::from_utf8(slice::from_raw_parts(vp.cast::<u8>(), vl))
+                    .unwrap()
+                    .to_string();
+                (ks, vs)
+            })
+            .collect()
+    }
+
     #[test]
     fn test_percent_decode_and_urlencoded() {
         assert_eq!(percent_decode("hello+world%21"), "hello world!");
         assert_eq!(percent_decode("plain"), "plain");
         assert_eq!(percent_decode("%ZZ"), "%ZZ");
 
+        let mut arena = String::new();
         let mut params = Vec::new();
-        parse_urlencoded("a=1&b=hello+world&empty=&noval", &mut params);
+        parse_urlencoded("a=1&b=hello+world&empty=&noval", &mut arena, &mut params);
         assert_eq!(
-            params,
+            refs_to_strings(&params, &arena),
             vec![
                 ("a".to_string(), "1".to_string()),
                 ("b".to_string(), "hello world".to_string()),
@@ -1816,10 +1917,11 @@ mod tests {
 
     #[test]
     fn test_parse_cookies() {
+        let mut arena = String::new();
         let mut cookies = Vec::new();
-        parse_cookies("session=abc%20123; theme=dark; malformed", &mut cookies);
+        parse_cookies("session=abc%20123; theme=dark; malformed", &mut arena, &mut cookies);
         assert_eq!(
-            cookies,
+            refs_to_strings(&cookies, &arena),
             vec![
                 ("session".to_string(), "abc 123".to_string()),
                 ("theme".to_string(), "dark".to_string()),
@@ -1848,7 +1950,8 @@ mod tests {
             headers: Arc::new(headers),
         };
 
-        let mut owned_header_keys = Vec::new();
+        let mut decode_arena = String::new();
+        let mut custom_header_spans = Vec::new();
         let mut query_params = Vec::new();
         let mut cookies = Vec::new();
         let mut post_params = Vec::new();
@@ -1890,7 +1993,8 @@ mod tests {
         populate_c_request(
             &req,
             false,
-            &mut owned_header_keys,
+            &mut decode_arena,
+            &mut custom_header_spans,
             &mut query_params,
             &mut cookies,
             &mut post_params,
@@ -1905,13 +2009,14 @@ mod tests {
         );
         assert_eq!(creq.server_vars_len, 0);
         assert_eq!(creq.query_params_len, 0);
-        assert!(owned_header_keys.is_empty());
+        assert!(custom_header_spans.is_empty());
 
-        // Laravel mode hydrates lazily with zero double-cloning
+        // Laravel mode hydrates lazily with zero per-param String allocs
         populate_c_request(
             &req,
             true,
-            &mut owned_header_keys,
+            &mut decode_arena,
+            &mut custom_header_spans,
             &mut query_params,
             &mut cookies,
             &mut post_params,
@@ -1925,21 +2030,26 @@ mod tests {
             &mut creq,
         );
         assert_eq!(
-            query_params,
+            refs_to_strings(&query_params, &decode_arena),
             vec![
                 ("page".to_string(), "2".to_string()),
                 ("q".to_string(), "rust php".to_string()),
             ]
         );
         assert_eq!(
-            post_params,
+            refs_to_strings(&post_params, &decode_arena),
             vec![
                 ("name".to_string(), "Alice Smith".to_string()),
                 ("role".to_string(), "admin".to_string()),
             ]
         );
-        assert_eq!(cookies, vec![("sid".to_string(), "xyz".to_string())]);
-        assert_eq!(owned_header_keys, vec!["HTTP_X_CUSTOM_HEADER".to_string()]);
+        assert_eq!(
+            refs_to_strings(&cookies, &decode_arena),
+            vec![("sid".to_string(), "xyz".to_string())]
+        );
+        assert_eq!(custom_header_spans.len(), 1);
+        let (s, e) = custom_header_spans[0];
+        assert_eq!(&decode_arena[s..e], "HTTP_X_CUSTOM_HEADER");
         assert!(creq.server_vars_len >= 14);
     }
 
@@ -1974,12 +2084,13 @@ Content-Type: application/octet-stream\r\n\r\n",
         body.extend_from_slice(binary_payload);
         body.extend_from_slice(b"\r\n------TestBoundary123--\r\n");
 
+        let mut arena = String::new();
         let mut post_params = Vec::new();
         let mut uploaded_files = Vec::new();
-        parse_multipart_form_data(&body, &boundary, &mut post_params, &mut uploaded_files);
+        parse_multipart_form_data(&body, &boundary, &mut arena, &mut post_params, &mut uploaded_files);
 
         assert_eq!(
-            post_params,
+            refs_to_strings(&post_params, &arena),
             vec![
                 ("title".to_string(), "Quarterly Report".to_string()),
                 ("tags[]".to_string(), "finance".to_string()),
