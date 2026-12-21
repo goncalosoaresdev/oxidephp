@@ -1163,6 +1163,11 @@ impl WorkerPool {
         self.stats.active_workers.load(Ordering::Relaxed)
     }
 
+    #[inline]
+    pub fn peak_memory_bytes(&self) -> usize {
+        self.stats.peak_php_memory_bytes.load(Ordering::Relaxed)
+    }
+
     pub async fn execute(&self, request: PhpRequest) -> Result<PhpExecutionOutput> {
         let permit = match Arc::clone(&self.limiter).try_acquire_owned() {
             Ok(p) => p,
