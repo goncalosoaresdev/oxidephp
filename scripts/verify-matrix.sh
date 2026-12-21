@@ -249,11 +249,13 @@ verify_php_version() {
             "${ROOT_DIR}"
     fi
 
-    # 1. Verify CLI binary & OPcache load cleanly with zero warnings
+    # 1. Verify CLI binary, OPcache, Sodium & Argon2id load cleanly with zero warnings
     local cli_out
-    cli_out="$(docker run --rm --entrypoint /usr/local/bin/php "${img}" -r 'echo PHP_VERSION . "|" . (extension_loaded("Zend OPcache") ? "opcache=on" : "opcache=off");' 2>&1)"
+    cli_out="$(docker run --rm --entrypoint /usr/local/bin/php "${img}" -r 'echo PHP_VERSION . "|" . (extension_loaded("Zend OPcache") ? "opcache=on" : "opcache=off") . "|" . (extension_loaded("sodium") ? "sodium=on" : "sodium=off") . "|" . (in_array("argon2id", password_algos(), true) ? "argon2id=on" : "argon2id=off");' 2>&1)"
     assert_contains "${cli_out}" "${php_ver}." "php-cli version ${php_ver}"
     assert_contains "${cli_out}" "opcache=on" "php-cli opcache ${php_ver}"
+    assert_contains "${cli_out}" "sodium=on" "php-cli sodium ${php_ver}"
+    assert_contains "${cli_out}" "argon2id=on" "php-cli argon2id ${php_ver}"
     if echo "${cli_out}" | grep -qiE 'warning|failed loading'; then
         echo "ERROR: PHP CLI emitted startup warning on ${php_ver}: ${cli_out}"
         return 1
