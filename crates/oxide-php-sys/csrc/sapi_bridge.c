@@ -40,7 +40,7 @@ static zend_string *g_k_remote_addr = NULL;
 static zend_string *g_k_headers = NULL;
 static zend_string *g_k_status = NULL;
 
-/* Fiber event keys & values */
+/* Fiber event keys & values + $_FILES entry keys */
 static zend_string *g_k_type = NULL;
 static zend_string *g_k_request = NULL;
 static zend_string *g_k_req_id = NULL;
@@ -48,6 +48,9 @@ static zend_string *g_k_io = NULL;
 static zend_string *g_k_op_id = NULL;
 static zend_string *g_k_ok = NULL;
 static zend_string *g_k_error = NULL;
+static zend_string *g_k_name = NULL;
+static zend_string *g_k_tmp_name = NULL;
+static zend_string *g_k_size = NULL;
 
 /* Common lowercase HTTP request header keys */
 static zend_string *g_hdr_host = NULL;
@@ -147,6 +150,9 @@ static PHP_MINIT_FUNCTION(runtime) {
     INIT_INTERNED(g_k_op_id, "op_id");
     INIT_INTERNED(g_k_ok, "ok");
     INIT_INTERNED(g_k_error, "error");
+    INIT_INTERNED(g_k_name, "name");
+    INIT_INTERNED(g_k_tmp_name, "tmp_name");
+    INIT_INTERNED(g_k_size, "size");
 
     INIT_INTERNED(g_hdr_host, "host");
     INIT_INTERNED(g_hdr_accept, "accept");
@@ -614,7 +620,12 @@ static void kv_to_zval_array(zval *dest, const RuntimeHeader *items, size_t len,
         if (intern_mode == 1) {
             zend_string *ikey = lookup_interned_server_key(items[i].name, items[i].name_len);
             if (ikey) {
-                zend_hash_update(ht, ikey, &zv);
+                /* First 10 CGI SERVER keys pushed by Rust are guaranteed unique */
+                if (i < 10) {
+                    zend_hash_add_new(ht, ikey, &zv);
+                } else {
+                    zend_hash_update(ht, ikey, &zv);
+                }
                 continue;
             }
         } else if (intern_mode == 2) {
@@ -1338,13 +1349,16 @@ static int hydrate_laravel_request_obj(WorkerTls *w, const RuntimeCRequest *creq
                     f->tmp_path_len
                 );
             }
-            zval entry;
+            zval entry, z_err, z_sz;
             array_init_size(&entry, 5);
-            add_assoc_stringl_ex(&entry, "name", 4, (char *)(f->filename ? f->filename : ""), f->filename_len);
-            add_assoc_stringl_ex(&entry, "type", 4, (char *)(f->mime_type ? f->mime_type : ""), f->mime_type_len);
-            add_assoc_stringl_ex(&entry, "tmp_name", 8, (char *)(f->tmp_path ? f->tmp_path : ""), f->tmp_path_len);
-            add_assoc_long_ex(&entry, "error", 5, (zend_long)f->error);
-            add_assoc_long_ex(&entry, "size", 4, (zend_long)f->size);
+            HashTable *entry_ht = Z_ARRVAL(entry);
+            ht_set_interned_str(entry_ht, g_k_name, f->filename ? f->filename : "", f->filename_len);
+            ht_set_interned_str(entry_ht, g_k_type, f->mime_type ? f->mime_type : "", f->mime_type_len);
+            ht_set_interned_str(entry_ht, g_k_tmp_name, f->tmp_path ? f->tmp_path : "", f->tmp_path_len);
+            ZVAL_LONG(&z_err, (zend_long)f->error);
+            ZVAL_LONG(&z_sz, (zend_long)f->size);
+            zend_hash_add_new(entry_ht, g_k_error, &z_err);
+            zend_hash_add_new(entry_ht, g_k_size, &z_sz);
             insert_nested_zval(files_ht, f->field_name, f->field_name_len, &entry);
         }
     } else {
