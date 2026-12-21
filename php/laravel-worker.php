@@ -42,20 +42,61 @@ $defaultLocale = $app->getLocale();
 // Static per ZTS worker thread — bind once at boot instead of every request
 Container::setInstance($app);
 
-$flushRequestState = static function (Application $app, string $defaultLocale): void {
+// Lazily cached singleton handles & method checks to avoid per-request container/reflection overhead
+$cachedUrl = $app->resolved('url') ? $app->make('url') : null;
+$cachedAuth = null;
+$canForgetGuards = false;
+$cachedSession = null;
+$hasGetSessionDrivers = false;
+$hasSessionDriver = false;
+$cachedCookie = null;
+$cachedView = null;
+$canFlushView = false;
+$cachedDb = null;
+$canGetDbConnections = false;
+
+$flushRequestState = static function () use (
+    $app,
+    $defaultLocale,
+    &$cachedAuth,
+    &$canForgetGuards,
+    &$cachedSession,
+    &$hasGetSessionDrivers,
+    &$hasSessionDriver,
+    &$cachedCookie,
+    &$cachedView,
+    &$canFlushView,
+    &$cachedDb,
+    &$canGetDbConnections
+): void {
     $app->forgetScopedInstances();
 
-    if ($app->resolved('auth')) {
-        $auth = $app->make('auth');
-        if (method_exists($auth, 'forgetGuards')) {
-            $auth->forgetGuards();
-        }
+    if ($cachedAuth === null && $app->resolved('auth')) {
+        $cachedAuth = $app->make('auth');
+        $canForgetGuards = method_exists($cachedAuth, 'forgetGuards');
+    }
+    if ($canForgetGuards) {
+        $cachedAuth->forgetGuards();
     }
 
-    if ($app->resolved('session')) {
-        $session = $app->make('session');
-        if (method_exists($session, 'driver')) {
-            $store = $session->driver();
+    if ($cachedSession === null && $app->resolved('session')) {
+        $cachedSession = $app->make('session');
+        $hasGetSessionDrivers = method_exists($cachedSession, 'getDrivers');
+        $hasSessionDriver = method_exists($cachedSession, 'driver');
+    }
+    if ($cachedSession !== null) {
+        // Use getDrivers() so stateless API requests never lazily instantiate a session store
+        if ($hasGetSessionDrivers) {
+            foreach ($cachedSession->getDrivers() as $store) {
+                if (method_exists($store, 'flush')) {
+                    $store->flush();
+                }
+                if (method_exists($store, 'setId')) {
+                    $store->setId(null);
+                }
+            }
+        } elseif ($hasSessionDriver) {
+            $store = $cachedSession->driver();
             if (method_exists($store, 'flush')) {
                 $store->flush();
             }
@@ -65,27 +106,32 @@ $flushRequestState = static function (Application $app, string $defaultLocale): 
         }
     }
 
-    if ($app->resolved('cookie')) {
-        $app->make('cookie')->flushQueuedCookies();
+    if ($cachedCookie === null && $app->resolved('cookie')) {
+        $cachedCookie = $app->make('cookie');
+    }
+    if ($cachedCookie !== null) {
+        $cachedCookie->flushQueuedCookies();
     }
 
-    if ($app->resolved('view')) {
-        $view = $app->make('view');
-        if (method_exists($view, 'flushState')) {
-            $view->flushState();
-        }
+    if ($cachedView === null && $app->resolved('view')) {
+        $cachedView = $app->make('view');
+        $canFlushView = method_exists($cachedView, 'flushState');
+    }
+    if ($canFlushView) {
+        $cachedView->flushState();
     }
 
-    if ($app->resolved('db')) {
-        $db = $app->make('db');
-        if (method_exists($db, 'getConnections')) {
-            foreach ($db->getConnections() as $connection) {
-                while (method_exists($connection, 'transactionLevel') && $connection->transactionLevel() > 0) {
-                    try {
-                        $connection->rollBack();
-                    } catch (\Throwable) {
-                        break;
-                    }
+    if ($cachedDb === null && $app->resolved('db')) {
+        $cachedDb = $app->make('db');
+        $canGetDbConnections = method_exists($cachedDb, 'getConnections');
+    }
+    if ($canGetDbConnections) {
+        foreach ($cachedDb->getConnections() as $connection) {
+            while (method_exists($connection, 'transactionLevel') && $connection->transactionLevel() > 0) {
+                try {
+                    $connection->rollBack();
+                } catch (\Throwable) {
+                    break;
                 }
             }
         }
@@ -96,11 +142,14 @@ $flushRequestState = static function (Application $app, string $defaultLocale): 
     }
 };
 
-$handler = static function (Request $laravelRequest) use ($app, $kernel, $defaultLocale, $flushRequestState): ?array {
+$handler = static function (Request $laravelRequest) use ($app, $kernel, &$cachedUrl, $flushRequestState): ?array {
     $app->instance('request', $laravelRequest);
     Facade::clearResolvedInstance('request');
-    if ($app->resolved('url')) {
-        $app->make('url')->setRequest($laravelRequest);
+    if ($cachedUrl === null && $app->resolved('url')) {
+        $cachedUrl = $app->make('url');
+    }
+    if ($cachedUrl !== null) {
+        $cachedUrl->setRequest($laravelRequest);
     }
 
     $response = null;
@@ -141,7 +190,7 @@ $handler = static function (Request $laravelRequest) use ($app, $kernel, $defaul
                 error_log(sprintf('Laravel terminate error: %s: %s', $e::class, $e->getMessage()));
             }
         }
-        $flushRequestState($app, $defaultLocale);
+        $flushRequestState();
     }
 };
 

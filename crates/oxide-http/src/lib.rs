@@ -1,4 +1,5 @@
 use anyhow::{Context as _, Result};
+use arc_swap::ArcSwap;
 use bytes::Bytes;
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -14,10 +15,13 @@ use moka::future::Cache;
 use moka::Expiry;
 use oxide_php::{PhpExecutionOutput, PhpRequest, PhpResponse, PhpStreamResponse, WorkerPool};
 use serde::Serialize;
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::io::Write;
 use std::net::SocketAddr;
+use std::ops::Deref;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -33,9 +37,103 @@ const COMPRESS_MIN_BYTES: usize = 256;
 const ASYNC_COMPRESS_THRESHOLD: usize = 16 * 1024;
 const STATIC_INLINE_MAX_BYTES: u64 = 256 * 1024;
 const STATIC_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const STATIC_DIR_REFRESH_MS: u64 = 2_000;
 
 const X_REQUEST_ID_NAME: HeaderName = HeaderName::from_static("x-request-id");
 const X_OXIDE_CACHE_NAME: HeaderName = HeaderName::from_static("x-oxide-cache");
+
+const HEALTHZ_OK_BODY: &[u8] = br#"{"status":"ok"}"#;
+const HEALTHZ_OK_LEN: HeaderValue = HeaderValue::from_static("15");
+const HEALTHZ_DRAINING_BODY: &[u8] = br#"{"status":"draining"}"#;
+const HEALTHZ_DRAINING_LEN: HeaderValue = HeaderValue::from_static("21");
+const HEALTHZ_UNHEALTHY_BODY: &[u8] = br#"{"status":"unhealthy","reason":"no_active_workers"}"#;
+const HEALTHZ_UNHEALTHY_LEN: HeaderValue = HeaderValue::from_static("51");
+
+/// Aligns hot atomics onto dedicated 64-byte cache lines to eliminate multi-core false sharing.
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+impl<T> CachePadded<T> {
+    #[inline]
+    const fn new(val: T) -> Self {
+        Self(val)
+    }
+}
+
+impl<T> Deref for CachePadded<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+thread_local! {
+    static ZSTD_COMPRESSOR: RefCell<Option<zstd::bulk::Compressor<'static>>> = const { RefCell::new(None) };
+}
+
+fn read_top_level_entries(dir: &Path) -> HashSet<String> {
+    let mut set = HashSet::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            if let Ok(name) = entry.file_name().into_string() {
+                if !name.starts_with('.') || name == ".well-known" {
+                    set.insert(name);
+                }
+            }
+        }
+    }
+    set
+}
+
+struct PublicDirIndex {
+    canonical_dir: PathBuf,
+    top_entries: ArcSwap<HashSet<String>>,
+    boot_instant: Instant,
+    last_refresh_ms: AtomicU64,
+}
+
+impl PublicDirIndex {
+    fn new(canonical_dir: PathBuf) -> Arc<Self> {
+        let entries = read_top_level_entries(&canonical_dir);
+        Arc::new(Self {
+            canonical_dir,
+            top_entries: ArcSwap::from_pointee(entries),
+            boot_instant: Instant::now(),
+            last_refresh_ms: AtomicU64::new(0),
+        })
+    }
+
+    #[inline]
+    fn maybe_refresh(self: &Arc<Self>) {
+        let now_ms = self.boot_instant.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let last = self.last_refresh_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(last) >= STATIC_DIR_REFRESH_MS
+            && self
+                .last_refresh_ms
+                .compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            let idx = Arc::clone(self);
+            tokio::task::spawn_blocking(move || {
+                let fresh = read_top_level_entries(&idx.canonical_dir);
+                idx.top_entries.store(Arc::new(fresh));
+            });
+        }
+    }
+
+    #[inline]
+    fn might_contain(self: &Arc<Self>, req_path: &str) -> bool {
+        let rel = req_path.trim_start_matches('/');
+        let first_seg = rel.split('/').next().unwrap_or("");
+        if first_seg.is_empty() || (first_seg.starts_with('.') && first_seg != ".well-known") {
+            return false;
+        }
+        self.maybe_refresh();
+        self.top_entries.load().contains(first_seg)
+    }
+}
 
 const LATENCY_BUCKET_LABELS: [&str; 12] = [
     "0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10",
@@ -109,6 +207,28 @@ fn is_valid_request_id(raw: &str) -> bool {
     !raw.is_empty()
         && raw.len() <= 128
         && raw.bytes().all(|b| (0x21..=0x7E).contains(&b))
+}
+
+#[inline]
+fn format_request_id(prefix: u32, seq: u64) -> HeaderValue {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 21];
+    for (i, slot) in buf[..8].iter_mut().enumerate() {
+        let shift = (7 - i) * 4;
+        *slot = HEX[((prefix >> shift) & 0xF) as usize];
+    }
+    buf[8] = b'-';
+    for (i, slot) in buf[9..21].iter_mut().enumerate() {
+        let shift = (11 - i) * 4;
+        *slot = HEX[((seq >> shift) & 0xF) as usize];
+    }
+    HeaderValue::from_bytes(&buf).expect("ASCII hex request ID is valid HeaderValue")
+}
+
+#[inline]
+fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
+    haystack.len() >= prefix.len()
+        && haystack.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
 
 fn generate_boot_req_id_prefix() -> u32 {
@@ -271,13 +391,15 @@ enum SingleflightError {
 struct ServerState {
     pool: Arc<WorkerPool>,
     config: HttpServerConfig,
-    canonical_public_dir: Option<PathBuf>,
+    public_dir_index: Option<Arc<PublicDirIndex>>,
     cache: Cache<String, Arc<CachedEntry>>,
     known_cacheable: Cache<String, ()>,
-    draining: AtomicBool,
-    in_flight: AtomicUsize,
+    req_id_prefix: u32,
+    draining: CachePadded<AtomicBool>,
+    in_flight: CachePadded<AtomicUsize>,
+    total_requests: CachePadded<AtomicU64>,
+    req_id_seq: CachePadded<AtomicU64>,
     active_connections: AtomicUsize,
-    total_requests: AtomicU64,
     edge_hits: AtomicU64,
     cache_hits: AtomicU64,
     coalesced_hits: AtomicU64,
@@ -285,13 +407,11 @@ struct ServerState {
     streamed_responses: AtomicU64,
     timed_out_requests: AtomicU64,
     rejected_body_too_large: AtomicU64,
-    status_2xx: AtomicU64,
+    status_2xx: CachePadded<AtomicU64>,
     status_3xx: AtomicU64,
     status_4xx: AtomicU64,
     status_5xx: AtomicU64,
-    latency: RequestLatencyHistogram,
-    req_id_prefix: u32,
-    req_id_seq: AtomicU64,
+    latency: CachePadded<RequestLatencyHistogram>,
 }
 
 impl ServerState {
@@ -322,17 +442,22 @@ impl ServerState {
     }
 
     #[inline]
-    fn resolve_request_id(&self, headers: &HeaderMap) -> String {
+    fn resolve_request_id(&self, headers: &HeaderMap) -> (HeaderValue, bool) {
         if let Some(val) = headers.get(&X_REQUEST_ID_NAME) {
             if let Ok(s) = val.to_str() {
                 let trimmed = s.trim();
                 if is_valid_request_id(trimmed) {
-                    return trimmed.to_string();
+                    if trimmed.len() == s.len() {
+                        return (val.clone(), true);
+                    }
+                    if let Ok(hv) = HeaderValue::from_bytes(trimmed.as_bytes()) {
+                        return (hv, false);
+                    }
                 }
             }
         }
         let seq = self.req_id_seq.fetch_add(1, Ordering::Relaxed);
-        format!("{:08x}-{:012x}", self.req_id_prefix, seq)
+        (format_request_id(self.req_id_prefix, seq), false)
     }
 }
 
@@ -467,9 +592,9 @@ pub async fn serve_with_shutdown(
         None
     };
 
-    let canonical_public_dir = match &config.public_dir {
+    let public_dir_index = match &config.public_dir {
         Some(dir) => match tokio::fs::canonicalize(dir).await {
-            Ok(canon) if canon.is_dir() => Some(canon),
+            Ok(canon) if canon.is_dir() => Some(PublicDirIndex::new(canon)),
             Ok(canon) => {
                 warn!(path = %canon.display(), "Configured public_dir is not a directory; disabling static serving");
                 None
@@ -496,13 +621,15 @@ pub async fn serve_with_shutdown(
     let state = Arc::new(ServerState {
         pool: Arc::clone(&pool),
         config: config.clone(),
-        canonical_public_dir,
+        public_dir_index,
         cache,
         known_cacheable,
-        draining: AtomicBool::new(false),
-        in_flight: AtomicUsize::new(0),
+        req_id_prefix: generate_boot_req_id_prefix(),
+        draining: CachePadded::new(AtomicBool::new(false)),
+        in_flight: CachePadded::new(AtomicUsize::new(0)),
+        total_requests: CachePadded::new(AtomicU64::new(0)),
+        req_id_seq: CachePadded::new(AtomicU64::new(1)),
         active_connections: AtomicUsize::new(0),
-        total_requests: AtomicU64::new(0),
         edge_hits: AtomicU64::new(0),
         cache_hits: AtomicU64::new(0),
         coalesced_hits: AtomicU64::new(0),
@@ -510,13 +637,11 @@ pub async fn serve_with_shutdown(
         streamed_responses: AtomicU64::new(0),
         timed_out_requests: AtomicU64::new(0),
         rejected_body_too_large: AtomicU64::new(0),
-        status_2xx: AtomicU64::new(0),
+        status_2xx: CachePadded::new(AtomicU64::new(0)),
         status_3xx: AtomicU64::new(0),
         status_4xx: AtomicU64::new(0),
         status_5xx: AtomicU64::new(0),
-        latency: RequestLatencyHistogram::new(),
-        req_id_prefix: generate_boot_req_id_prefix(),
-        req_id_seq: AtomicU64::new(1),
+        latency: CachePadded::new(RequestLatencyHistogram::new()),
     });
 
     let (admin_shutdown_tx, admin_shutdown_rx) = watch::channel(false);
@@ -555,10 +680,12 @@ pub async fn serve_with_shutdown(
         .timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(config.header_read_timeout_secs.max(1)))
         .max_buf_size(64 * 1024)
+        .pipeline_flush(true)
         .keep_alive(true);
     builder
         .http2()
         .timer(TokioTimer::new())
+        .adaptive_window(true)
         .max_concurrent_streams(Some(256))
         .max_header_list_size(64 * 1024)
         .keep_alive_interval(Some(Duration::from_secs(30)))
@@ -740,26 +867,31 @@ fn build_healthz_response(
 ) -> Result<Response<RuntimeBody>, http::Error> {
     let draining = state.draining.load(Ordering::Relaxed);
     let active_workers = state.pool.active_workers();
-    let (status, body) = if draining {
-        (StatusCode::SERVICE_UNAVAILABLE, r#"{"status":"draining"}"#)
+    let (status, body, content_len) = if draining {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            HEALTHZ_DRAINING_BODY,
+            HEALTHZ_DRAINING_LEN,
+        )
     } else if active_workers == 0 {
         (
             StatusCode::SERVICE_UNAVAILABLE,
-            r#"{"status":"unhealthy","reason":"no_active_workers"}"#,
+            HEALTHZ_UNHEALTHY_BODY,
+            HEALTHZ_UNHEALTHY_LEN,
         )
     } else {
-        (StatusCode::OK, r#"{"status":"ok"}"#)
+        (StatusCode::OK, HEALTHZ_OK_BODY, HEALTHZ_OK_LEN)
     };
     let resp_body = if head_only {
         Bytes::new()
     } else {
-        Bytes::from_static(body.as_bytes())
+        Bytes::from_static(body)
     };
     Response::builder()
         .status(status)
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::CONTENT_LENGTH, body.len().to_string())
-        .header("x-powered-by", "oxidephp")
+        .header(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))
+        .header(header::CONTENT_LENGTH, content_len)
+        .header("x-powered-by", HeaderValue::from_static("oxidephp"))
         .body(RuntimeBody::full(resp_body))
 }
 
@@ -980,25 +1112,26 @@ async fn handle_request(
 
     let log_mode = state.config.access_log;
     let req_method = req.method().clone();
-    let req_path = if log_mode != AccessLogMode::Off {
-        Some(req.uri().path().to_string())
+    let req_uri = if log_mode != AccessLogMode::Off {
+        Some(req.uri().clone())
     } else {
         None
     };
 
-    let request_id = state.resolve_request_id(req.headers());
-    let mut res = dispatch_request(&state, req, Arc::clone(&remote_ip), &request_id).await;
+    let (request_id, req_id_in_headers) = state.resolve_request_id(req.headers());
+    let mut res = dispatch_request(
+        &state,
+        req,
+        Arc::clone(&remote_ip),
+        &request_id,
+        req_id_in_headers,
+    )
+    .await;
     let elapsed = start.elapsed();
 
     if let Ok(ref mut resp) = res {
         let status = resp.status().as_u16();
         state.record_response(status, elapsed);
-
-        if !resp.headers().contains_key(&X_REQUEST_ID_NAME) {
-            if let Ok(hv) = HeaderValue::from_str(&request_id) {
-                resp.headers_mut().insert(X_REQUEST_ID_NAME, hv);
-            }
-        }
 
         let should_log = match log_mode {
             AccessLogMode::Off => false,
@@ -1012,10 +1145,11 @@ async fn handle_request(
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("-");
             let duration_ms = elapsed.as_secs_f64() * 1000.0;
-            let path_display = req_path.as_deref().unwrap_or("-");
+            let path_display = req_uri.as_ref().map(|u| u.path()).unwrap_or("-");
+            let req_id_display = request_id.to_str().unwrap_or("-");
             if status >= 500 {
                 warn!(
-                    request_id = %request_id,
+                    request_id = req_id_display,
                     method = %req_method,
                     path = path_display,
                     status,
@@ -1026,7 +1160,7 @@ async fn handle_request(
                 );
             } else {
                 info!(
-                    request_id = %request_id,
+                    request_id = req_id_display,
                     method = %req_method,
                     path = path_display,
                     status,
@@ -1037,6 +1171,10 @@ async fn handle_request(
                 );
             }
         }
+
+        if !resp.headers().contains_key(&X_REQUEST_ID_NAME) {
+            resp.headers_mut().insert(X_REQUEST_ID_NAME, request_id);
+        }
     }
 
     res
@@ -1046,7 +1184,8 @@ async fn dispatch_request(
     state: &Arc<ServerState>,
     req: Request<Incoming>,
     remote_ip: Arc<str>,
-    request_id: &str,
+    request_id: &HeaderValue,
+    req_id_in_headers: bool,
 ) -> Result<Response<RuntimeBody>, http::Error> {
     {
         let method = req.method();
@@ -1064,18 +1203,25 @@ async fn dispatch_request(
             }
         }
 
-        // 3. Rust Edge Fast-Path: Static File Serving (dotfile + symlink safe, streams large files)
+        // 3. Rust Edge Fast-Path: Static File Serving (zero-syscall miss via top-level dir index)
         if (method == Method::GET || method == Method::HEAD) && path_str != "/" {
-            if let Some(public_dir) = &state.canonical_public_dir {
-                let inm = req
-                    .headers()
-                    .get(header::IF_NONE_MATCH)
-                    .and_then(|v| v.to_str().ok());
-                if let Some(resp) =
-                    try_serve_static(public_dir, path_str, method == Method::HEAD, inm).await
-                {
-                    state.edge_hits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(resp);
+            if let Some(public_idx) = &state.public_dir_index {
+                if public_idx.might_contain(path_str) {
+                    let inm = req
+                        .headers()
+                        .get(header::IF_NONE_MATCH)
+                        .and_then(|v| v.to_str().ok());
+                    if let Some(resp) = try_serve_static(
+                        &public_idx.canonical_dir,
+                        path_str,
+                        method == Method::HEAD,
+                        inm,
+                    )
+                    .await
+                    {
+                        state.edge_hits.fetch_add(1, Ordering::Relaxed);
+                        return Ok(resp);
+                    }
                 }
             }
         }
@@ -1099,7 +1245,7 @@ async fn dispatch_request(
     let encoding = negotiate_encoding(req.headers().get(header::ACCEPT_ENCODING));
     let req_cacheable = is_request_cacheable(req.method(), req.headers());
 
-    // 4. Rust Edge Fast-Path: Cache HIT (defers path/query/uri String allocations until miss)
+    // 4. Rust Edge Fast-Path: Cache HIT (zero request cloning)
     let cache_key = if req_cacheable {
         let uri_str = req
             .uri()
@@ -1120,80 +1266,65 @@ async fn dispatch_request(
         None
     };
 
-    let method = req.method().clone();
-    let path = req.uri().path().to_string();
-    let query = req.uri().query().unwrap_or("").to_string();
-    let uri = req
-        .uri()
-        .path_and_query()
-        .map(|pq| pq.as_str().to_string())
-        .unwrap_or_else(|| path.clone());
-    let if_none_match = req
-        .headers()
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-
+    let (mut parts, req_body) = req.into_parts();
     let is_prefix_cacheable = req_cacheable
         && state
             .config
             .cache_prefixes
             .iter()
-            .any(|prefix| path.starts_with(prefix));
+            .any(|prefix| parts.uri.path().starts_with(prefix));
 
-    let mut headers = Vec::with_capacity(req.headers().len() + 1);
-    let mut has_request_id = false;
-    for (name, value) in req.headers() {
-        if let Ok(v) = value.to_str() {
-            if name == X_REQUEST_ID_NAME {
-                has_request_id = true;
-                headers.push((name.as_str().to_string(), request_id.to_string()));
-            } else {
-                headers.push((name.as_str().to_string(), v.to_string()));
-            }
-        }
-    }
-    if !has_request_id {
-        headers.push(("x-request-id".to_string(), request_id.to_string()));
+    let if_none_match = if cache_key.is_some() {
+        parts.headers.get(header::IF_NONE_MATCH).cloned()
+    } else {
+        None
+    };
+
+    if !req_id_in_headers {
+        parts
+            .headers
+            .insert(X_REQUEST_ID_NAME, request_id.clone());
     }
 
-    // Bounded + time-limited request body read
-    let limited_body = Limited::new(req.into_body(), state.config.max_body_bytes);
-    let body_timeout = Duration::from_secs(state.config.body_read_timeout_secs.max(1));
-    let body = match tokio::time::timeout(body_timeout, limited_body.collect()).await {
-        Ok(Ok(collected)) => collected.to_bytes(),
-        Ok(Err(err)) => {
-            if err.downcast_ref::<LengthLimitError>().is_some() {
-                state.rejected_body_too_large.fetch_add(1, Ordering::Relaxed);
+    // Fast-path empty bodies (GET/HEAD/DELETE) without registering a Tokio timer wheel entry
+    let body = if req_body.is_end_stream() {
+        Bytes::new()
+    } else {
+        let limited_body = Limited::new(req_body, state.config.max_body_bytes);
+        let body_timeout = Duration::from_secs(state.config.body_read_timeout_secs.max(1));
+        match tokio::time::timeout(body_timeout, limited_body.collect()).await {
+            Ok(Ok(collected)) => collected.to_bytes(),
+            Ok(Err(err)) => {
+                if err.downcast_ref::<LengthLimitError>().is_some() {
+                    state.rejected_body_too_large.fetch_add(1, Ordering::Relaxed);
+                    return Response::builder()
+                        .status(StatusCode::PAYLOAD_TOO_LARGE)
+                        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                        .body(RuntimeBody::full(Bytes::from_static(b"Payload Too Large")));
+                }
+                warn!(error = %err, "Failed to read request body");
                 return Response::builder()
-                    .status(StatusCode::PAYLOAD_TOO_LARGE)
+                    .status(StatusCode::BAD_REQUEST)
                     .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-                    .body(RuntimeBody::full(Bytes::from_static(b"Payload Too Large")));
+                    .body(RuntimeBody::full(Bytes::from_static(
+                        b"Failed to read request body",
+                    )));
             }
-            warn!(error = %err, "Failed to read request body");
-            return Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-                .body(RuntimeBody::full(Bytes::from_static(
-                    b"Failed to read request body",
-                )));
-        }
-        Err(_) => {
-            return Response::builder()
-                .status(StatusCode::REQUEST_TIMEOUT)
-                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-                .body(RuntimeBody::full(Bytes::from_static(b"Request Timeout")));
+            Err(_) => {
+                return Response::builder()
+                    .status(StatusCode::REQUEST_TIMEOUT)
+                    .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                    .body(RuntimeBody::full(Bytes::from_static(b"Request Timeout")));
+            }
         }
     };
 
     let php_req = PhpRequest {
-        method: method.as_str().to_string(),
-        uri,
-        path,
-        query,
+        method: parts.method,
+        uri: parts.uri,
         body,
         remote_addr: remote_ip,
-        headers,
+        headers: Arc::new(parts.headers),
     };
 
     // 5. Singleflight Request Coalescing (Cache Stampede Protection)
@@ -1241,7 +1372,7 @@ async fn dispatch_request(
                         state,
                         &entry,
                         encoding,
-                        if_none_match.as_deref(),
+                        if_none_match.as_ref().and_then(|v| v.to_str().ok()),
                         status_label,
                     )
                 }
@@ -1259,13 +1390,10 @@ async fn dispatch_request(
                         state.known_cacheable.invalidate(&cache_key).await;
                         execute_direct(state, php_req, encoding, None).await
                     }
-                    SingleflightError::TimedOut => {
-                        state.timed_out_requests.fetch_add(1, Ordering::Relaxed);
-                        Response::builder()
-                            .status(StatusCode::GATEWAY_TIMEOUT)
-                            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-                            .body(RuntimeBody::full(Bytes::from_static(b"Gateway Timeout")))
-                    }
+                    SingleflightError::TimedOut => Response::builder()
+                        .status(StatusCode::GATEWAY_TIMEOUT)
+                        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                        .body(RuntimeBody::full(Bytes::from_static(b"Gateway Timeout"))),
                     SingleflightError::WorkerFailed(msg) => {
                         error!(error = %msg, "PHP worker execution failed");
                         Response::builder()
@@ -1292,7 +1420,7 @@ async fn dispatch_request(
                         state,
                         &entry,
                         encoding,
-                        if_none_match.as_deref(),
+                        if_none_match.as_ref().and_then(|v| v.to_str().ok()),
                         "MISS",
                     );
                 }
@@ -1453,23 +1581,23 @@ fn determine_cache_ttl(
             return None;
         };
         for token in cc.split(',') {
-            let t = token.trim().to_ascii_lowercase();
-            if t == "no-store"
-                || t == "private"
-                || t.starts_with("private=")
-                || t == "no-cache"
-                || t.starts_with("no-cache=")
+            let t = token.trim();
+            if t.eq_ignore_ascii_case("no-store")
+                || t.eq_ignore_ascii_case("private")
+                || starts_with_ignore_ascii_case(t, "private=")
+                || t.eq_ignore_ascii_case("no-cache")
+                || starts_with_ignore_ascii_case(t, "no-cache=")
             {
                 return None;
             }
-            if t == "public" {
+            if t.eq_ignore_ascii_case("public") {
                 is_public = true;
-            } else if let Some(val) = t.strip_prefix("s-maxage=") {
-                if let Ok(secs) = val.trim().trim_matches('"').parse::<u64>() {
+            } else if starts_with_ignore_ascii_case(t, "s-maxage=") {
+                if let Ok(secs) = t[9..].trim().trim_matches('"').parse::<u64>() {
                     s_maxage = Some(secs);
                 }
-            } else if let Some(val) = t.strip_prefix("max-age=") {
-                if let Ok(secs) = val.trim().trim_matches('"').parse::<u64>() {
+            } else if starts_with_ignore_ascii_case(t, "max-age=") {
+                if let Ok(secs) = t[8..].trim().trim_matches('"').parse::<u64>() {
                     max_age = Some(secs);
                 }
             }
@@ -1652,11 +1780,14 @@ fn assemble_http_response_owned(
     let mut resp = Response::new(body);
     *resp.status_mut() = status;
 
+    let iter = headers.into_iter();
+    let (lower, _) = iter.size_hint();
     let dst = resp.headers_mut();
+    dst.reserve(lower + 4);
     let mut has_content_type = false;
     let mut has_vary = false;
 
-    for (name, value) in headers {
+    for (name, value) in iter {
         if name == header::TRANSFER_ENCODING || name == header::CONTENT_LENGTH {
             continue;
         }
@@ -1690,7 +1821,7 @@ fn assemble_http_response_owned(
     Ok(resp)
 }
 
-/// RFC 9110 Accept-Encoding negotiation with q-value support (rejects `q=0`).
+/// RFC 9110 Accept-Encoding negotiation with q-value support (rejects `q=0`), zero heap allocs.
 fn negotiate_encoding(header: Option<&HeaderValue>) -> ClientEncoding {
     let Some(raw) = header.and_then(|v| v.to_str().ok()) else {
         return ClientEncoding::Identity;
@@ -1702,18 +1833,20 @@ fn negotiate_encoding(header: Option<&HeaderValue>) -> ClientEncoding {
     for part in raw.split(',') {
         let mut segments = part.split(';');
         let coding = match segments.next() {
-            Some(c) => c.trim().to_ascii_lowercase(),
+            Some(c) => c.trim(),
             None => continue,
         };
-        if coding != "zstd" && coding != "gzip" {
+        let is_zstd = coding.eq_ignore_ascii_case("zstd");
+        let is_gzip = !is_zstd && coding.eq_ignore_ascii_case("gzip");
+        if !is_zstd && !is_gzip {
             continue;
         }
 
         let mut q: f32 = 1.0;
         for param in segments {
-            let p = param.trim().to_ascii_lowercase();
-            if let Some(qval) = p.strip_prefix("q=") {
-                if let Ok(parsed) = qval.trim().parse::<f32>() {
+            let p = param.trim();
+            if starts_with_ignore_ascii_case(p, "q=") {
+                if let Ok(parsed) = p[2..].trim().parse::<f32>() {
                     if parsed.is_finite() {
                         q = parsed.clamp(0.0, 1.0);
                     }
@@ -1721,9 +1854,9 @@ fn negotiate_encoding(header: Option<&HeaderValue>) -> ClientEncoding {
             }
         }
 
-        if coding == "zstd" {
+        if is_zstd {
             zstd_q = Some(q);
-        } else if coding == "gzip" {
+        } else {
             gzip_q = Some(q);
         }
     }
@@ -1767,13 +1900,12 @@ fn is_compressible(resp: &PhpResponse) -> bool {
             return false;
         }
         if k == header::CONTENT_TYPE {
-            if let Ok(s) = v.to_str() {
-                let ct = s.to_ascii_lowercase();
-                compressible_ct = ct.starts_with("application/json")
-                    || ct.starts_with("text/")
-                    || ct.starts_with("application/javascript")
-                    || ct.starts_with("application/xml")
-                    || ct.starts_with("image/svg+xml");
+            if let Ok(ct) = v.to_str() {
+                compressible_ct = starts_with_ignore_ascii_case(ct, "application/json")
+                    || starts_with_ignore_ascii_case(ct, "text/")
+                    || starts_with_ignore_ascii_case(ct, "application/javascript")
+                    || starts_with_ignore_ascii_case(ct, "application/xml")
+                    || starts_with_ignore_ascii_case(ct, "image/svg+xml");
             }
         }
     }
@@ -1781,12 +1913,22 @@ fn is_compressible(resp: &PhpResponse) -> bool {
 }
 
 fn compress_zstd(data: &[u8]) -> Option<Bytes> {
-    let encoded = zstd::bulk::compress(data, 1).ok()?;
-    if encoded.len() < data.len() {
-        Some(Bytes::from(encoded))
-    } else {
-        None
-    }
+    ZSTD_COMPRESSOR.with(|cell| {
+        let mut opt = cell.borrow_mut();
+        let compressor = match opt.as_mut() {
+            Some(c) => c,
+            None => {
+                let c = zstd::bulk::Compressor::new(1).ok()?;
+                opt.insert(c)
+            }
+        };
+        let encoded = compressor.compress(data).ok()?;
+        if encoded.len() < data.len() {
+            Some(Bytes::from(encoded))
+        } else {
+            None
+        }
+    })
 }
 
 fn compress_gzip(data: &[u8]) -> Option<Bytes> {
@@ -1798,6 +1940,40 @@ fn compress_gzip(data: &[u8]) -> Option<Bytes> {
     } else {
         None
     }
+}
+
+enum StaticLookup {
+    NotModified {
+        etag: String,
+    },
+    Head {
+        content_type: &'static str,
+        file_len: u64,
+        etag: Option<String>,
+    },
+    Inline {
+        bytes: Bytes,
+        content_type: &'static str,
+        file_len: u64,
+        etag: Option<String>,
+    },
+    Stream {
+        canonical: PathBuf,
+        content_type: &'static str,
+        file_len: u64,
+        etag: Option<String>,
+    },
+}
+
+#[inline]
+fn is_blocked_php_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("php")
+                || ext.eq_ignore_ascii_case("phtml")
+                || ext.eq_ignore_ascii_case("phar")
+        })
 }
 
 async fn try_serve_static(
@@ -1826,51 +2002,66 @@ async fn try_serve_static(
         }
     }
 
-    if candidate
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| {
-            ext.eq_ignore_ascii_case("php")
-                || ext.eq_ignore_ascii_case("phtml")
-                || ext.eq_ignore_ascii_case("phar")
+    if is_blocked_php_extension(&candidate) {
+        return None;
+    }
+
+    // Batch canonicalize + metadata + small-file read into ONE blocking threadpool hop
+    let pub_dir_owned = canonical_public_dir.to_path_buf();
+    let inm_owned = if_none_match.map(str::to_owned);
+    let lookup = tokio::task::spawn_blocking(move || -> Option<StaticLookup> {
+        let canonical = std::fs::canonicalize(&candidate).ok()?;
+        if !canonical.starts_with(&pub_dir_owned) || is_blocked_php_extension(&canonical) {
+            return None;
+        }
+        let meta = std::fs::metadata(&canonical).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let file_len = meta.len();
+        let etag = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+            .map(|d| format!("W/\"{file_len}-{}-{}\"", d.as_secs(), d.subsec_nanos()));
+
+        if let (Some(inm), Some(etag_val)) = (inm_owned.as_deref(), etag.as_deref()) {
+            if etag_matches(inm, etag_val) {
+                return Some(StaticLookup::NotModified {
+                    etag: etag_val.to_string(),
+                });
+            }
+        }
+
+        let content_type = guess_mime(&canonical);
+        if head_only {
+            return Some(StaticLookup::Head {
+                content_type,
+                file_len,
+                etag,
+            });
+        }
+        if file_len <= STATIC_INLINE_MAX_BYTES {
+            let bytes = Bytes::from(std::fs::read(&canonical).ok()?);
+            return Some(StaticLookup::Inline {
+                bytes,
+                content_type,
+                file_len,
+                etag,
+            });
+        }
+        Some(StaticLookup::Stream {
+            canonical,
+            content_type,
+            file_len,
+            etag,
         })
-    {
-        return None;
-    }
+    })
+    .await
+    .ok()??;
 
-    // Resolve symlinks and enforce strict containment inside public_dir
-    let canonical = tokio::fs::canonicalize(&candidate).await.ok()?;
-    if !canonical.starts_with(canonical_public_dir) {
-        return None;
-    }
-
-    // Re-check extension after symlink resolution
-    if canonical
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| {
-            ext.eq_ignore_ascii_case("php")
-                || ext.eq_ignore_ascii_case("phtml")
-                || ext.eq_ignore_ascii_case("phar")
-        })
-    {
-        return None;
-    }
-
-    let meta = tokio::fs::metadata(&canonical).await.ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-
-    let file_len = meta.len();
-    let etag_str = meta
-        .modified()
-        .ok()
-        .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
-        .map(|d| format!("W/\"{file_len}-{}-{}\"", d.as_secs(), d.subsec_nanos()));
-
-    if let (Some(inm), Some(etag)) = (if_none_match, etag_str.as_deref()) {
-        if etag_matches(inm, etag) {
+    let (body, content_type, file_len, etag_str) = match lookup {
+        StaticLookup::NotModified { etag } => {
             return Response::builder()
                 .status(StatusCode::NOT_MODIFIED)
                 .header(header::ETAG, etag)
@@ -1878,34 +2069,44 @@ async fn try_serve_static(
                 .body(RuntimeBody::full(Bytes::new()))
                 .ok();
         }
-    }
-
-    let content_type = guess_mime(&canonical);
-    let body = if head_only {
-        RuntimeBody::full(Bytes::new())
-    } else if file_len <= STATIC_INLINE_MAX_BYTES {
-        RuntimeBody::full(Bytes::from(tokio::fs::read(&canonical).await.ok()?))
-    } else {
-        let mut file = tokio::fs::File::open(&canonical).await.ok()?;
-        let (tx, rx) = mpsc::channel::<Bytes>(8);
-        tokio::spawn(async move {
-            let mut buf = vec![0u8; STATIC_STREAM_CHUNK_BYTES];
-            loop {
-                match file.read(&mut buf).await {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if tx.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
+        StaticLookup::Head {
+            content_type,
+            file_len,
+            etag,
+        } => (RuntimeBody::full(Bytes::new()), content_type, file_len, etag),
+        StaticLookup::Inline {
+            bytes,
+            content_type,
+            file_len,
+            etag,
+        } => (RuntimeBody::full(bytes), content_type, file_len, etag),
+        StaticLookup::Stream {
+            canonical,
+            content_type,
+            file_len,
+            etag,
+        } => {
+            let mut file = tokio::fs::File::open(&canonical).await.ok()?;
+            let (tx, rx) = mpsc::channel::<Bytes>(8);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; STATIC_STREAM_CHUNK_BYTES];
+                loop {
+                    match file.read(&mut buf).await {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if tx.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "Error streaming static file");
                             break;
                         }
                     }
-                    Err(e) => {
-                        warn!(error = %e, "Error streaming static file");
-                        break;
-                    }
                 }
-            }
-        });
-        RuntimeBody::stream(rx)
+            });
+            (RuntimeBody::stream(rx), content_type, file_len, etag)
+        }
     };
 
     let mut builder = Response::builder()
@@ -2203,5 +2404,46 @@ mod tests {
         assert!(!is_valid_request_id("bad\r\nid"));
         assert!(!is_valid_request_id("has space"));
         assert!(!is_valid_request_id(&"a".repeat(129)));
+    }
+
+    #[test]
+    fn test_format_request_id_and_healthz_lengths() {
+        let id = format_request_id(0xdead_beef, 42);
+        assert_eq!(id.to_str().unwrap(), "deadbeef-00000000002a");
+        assert_eq!(
+            HEALTHZ_OK_LEN.to_str().unwrap(),
+            HEALTHZ_OK_BODY.len().to_string()
+        );
+        assert_eq!(
+            HEALTHZ_DRAINING_LEN.to_str().unwrap(),
+            HEALTHZ_DRAINING_BODY.len().to_string()
+        );
+        assert_eq!(
+            HEALTHZ_UNHEALTHY_LEN.to_str().unwrap(),
+            HEALTHZ_UNHEALTHY_BODY.len().to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_public_dir_index_fast_rejects_dynamic_routes() {
+        let base = std::env::temp_dir().join(format!(
+            "runtime_http_dir_index_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("assets")).unwrap();
+        fs::create_dir_all(base.join(".well-known")).unwrap();
+        fs::write(base.join("favicon.ico"), b"ico").unwrap();
+        fs::write(base.join(".env"), b"SECRET=1").unwrap();
+
+        let idx = PublicDirIndex::new(tokio::fs::canonicalize(&base).await.unwrap());
+        assert!(idx.might_contain("/favicon.ico"));
+        assert!(idx.might_contain("/assets/app.js"));
+        assert!(idx.might_contain("/.well-known/acme-challenge/abc"));
+        assert!(!idx.might_contain("/api/v1/users/123"));
+        assert!(!idx.might_contain("/.env"));
+        assert!(!idx.might_contain("/"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

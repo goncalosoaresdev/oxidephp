@@ -54,13 +54,21 @@ static zend_string *g_hdr_host = NULL;
 static zend_string *g_hdr_accept = NULL;
 static zend_string *g_hdr_user_agent = NULL;
 static zend_string *g_hdr_accept_encoding = NULL;
+static zend_string *g_hdr_accept_language = NULL;
 static zend_string *g_hdr_connection = NULL;
 static zend_string *g_hdr_content_type = NULL;
 static zend_string *g_hdr_content_length = NULL;
 static zend_string *g_hdr_cookie = NULL;
+static zend_string *g_hdr_origin = NULL;
+static zend_string *g_hdr_referer = NULL;
 static zend_string *g_hdr_authorization = NULL;
 static zend_string *g_hdr_cache_control = NULL;
 static zend_string *g_hdr_if_none_match = NULL;
+static zend_string *g_hdr_x_request_id = NULL;
+static zend_string *g_hdr_x_forwarded_for = NULL;
+static zend_string *g_hdr_x_forwarded_host = NULL;
+static zend_string *g_hdr_x_forwarded_proto = NULL;
+static zend_string *g_hdr_x_requested_with = NULL;
 
 /* Common CGI SERVER keys */
 static zend_string *g_srv_request_method = NULL;
@@ -78,18 +86,38 @@ static zend_string *g_srv_http_accept = NULL;
 static zend_string *g_srv_http_user_agent = NULL;
 static zend_string *g_srv_http_connection = NULL;
 static zend_string *g_srv_http_accept_encoding = NULL;
+static zend_string *g_srv_http_accept_language = NULL;
 static zend_string *g_srv_http_cookie = NULL;
+static zend_string *g_srv_http_origin = NULL;
+static zend_string *g_srv_http_referer = NULL;
+static zend_string *g_srv_http_authorization = NULL;
+static zend_string *g_srv_http_cache_control = NULL;
+static zend_string *g_srv_http_if_none_match = NULL;
+static zend_string *g_srv_http_x_request_id = NULL;
+static zend_string *g_srv_http_x_forwarded_for = NULL;
+static zend_string *g_srv_http_x_forwarded_host = NULL;
+static zend_string *g_srv_http_x_forwarded_proto = NULL;
+static zend_string *g_srv_http_x_requested_with = NULL;
 static zend_string *g_srv_content_type = NULL;
 static zend_string *g_srv_content_length = NULL;
+static zend_string *g_srv_http_content_type = NULL;
+static zend_string *g_srv_http_content_length = NULL;
 
 /* Common immutable values */
 static zend_string *g_v_get = NULL;
 static zend_string *g_v_post = NULL;
 static zend_string *g_v_put = NULL;
+static zend_string *g_v_patch = NULL;
 static zend_string *g_v_delete = NULL;
+static zend_string *g_v_head = NULL;
+static zend_string *g_v_options = NULL;
 static zend_string *g_v_http11 = NULL;
 static zend_string *g_v_localhost = NULL;
+static zend_string *g_v_80 = NULL;
+static zend_string *g_v_443 = NULL;
 static zend_string *g_v_8080 = NULL;
+static zend_string *g_v_http = NULL;
+static zend_string *g_v_https = NULL;
 static zend_string *g_v_index_php = NULL;
 static zend_string *g_v_app_json = NULL;
 static zend_string *g_v_star_star = NULL;
@@ -124,13 +152,21 @@ static PHP_MINIT_FUNCTION(runtime) {
     INIT_INTERNED(g_hdr_accept, "accept");
     INIT_INTERNED(g_hdr_user_agent, "user-agent");
     INIT_INTERNED(g_hdr_accept_encoding, "accept-encoding");
+    INIT_INTERNED(g_hdr_accept_language, "accept-language");
     INIT_INTERNED(g_hdr_connection, "connection");
     INIT_INTERNED(g_hdr_content_type, "content-type");
     INIT_INTERNED(g_hdr_content_length, "content-length");
     INIT_INTERNED(g_hdr_cookie, "cookie");
+    INIT_INTERNED(g_hdr_origin, "origin");
+    INIT_INTERNED(g_hdr_referer, "referer");
     INIT_INTERNED(g_hdr_authorization, "authorization");
     INIT_INTERNED(g_hdr_cache_control, "cache-control");
     INIT_INTERNED(g_hdr_if_none_match, "if-none-match");
+    INIT_INTERNED(g_hdr_x_request_id, "x-request-id");
+    INIT_INTERNED(g_hdr_x_forwarded_for, "x-forwarded-for");
+    INIT_INTERNED(g_hdr_x_forwarded_host, "x-forwarded-host");
+    INIT_INTERNED(g_hdr_x_forwarded_proto, "x-forwarded-proto");
+    INIT_INTERNED(g_hdr_x_requested_with, "x-requested-with");
 
     INIT_INTERNED(g_srv_request_method, "REQUEST_METHOD");
     INIT_INTERNED(g_srv_request_uri, "REQUEST_URI");
@@ -147,17 +183,37 @@ static PHP_MINIT_FUNCTION(runtime) {
     INIT_INTERNED(g_srv_http_user_agent, "HTTP_USER_AGENT");
     INIT_INTERNED(g_srv_http_connection, "HTTP_CONNECTION");
     INIT_INTERNED(g_srv_http_accept_encoding, "HTTP_ACCEPT_ENCODING");
+    INIT_INTERNED(g_srv_http_accept_language, "HTTP_ACCEPT_LANGUAGE");
     INIT_INTERNED(g_srv_http_cookie, "HTTP_COOKIE");
+    INIT_INTERNED(g_srv_http_origin, "HTTP_ORIGIN");
+    INIT_INTERNED(g_srv_http_referer, "HTTP_REFERER");
+    INIT_INTERNED(g_srv_http_authorization, "HTTP_AUTHORIZATION");
+    INIT_INTERNED(g_srv_http_cache_control, "HTTP_CACHE_CONTROL");
+    INIT_INTERNED(g_srv_http_if_none_match, "HTTP_IF_NONE_MATCH");
+    INIT_INTERNED(g_srv_http_x_request_id, "HTTP_X_REQUEST_ID");
+    INIT_INTERNED(g_srv_http_x_forwarded_for, "HTTP_X_FORWARDED_FOR");
+    INIT_INTERNED(g_srv_http_x_forwarded_host, "HTTP_X_FORWARDED_HOST");
+    INIT_INTERNED(g_srv_http_x_forwarded_proto, "HTTP_X_FORWARDED_PROTO");
+    INIT_INTERNED(g_srv_http_x_requested_with, "HTTP_X_REQUESTED_WITH");
     INIT_INTERNED(g_srv_content_type, "CONTENT_TYPE");
     INIT_INTERNED(g_srv_content_length, "CONTENT_LENGTH");
+    INIT_INTERNED(g_srv_http_content_type, "HTTP_CONTENT_TYPE");
+    INIT_INTERNED(g_srv_http_content_length, "HTTP_CONTENT_LENGTH");
 
     INIT_INTERNED(g_v_get, "GET");
     INIT_INTERNED(g_v_post, "POST");
     INIT_INTERNED(g_v_put, "PUT");
+    INIT_INTERNED(g_v_patch, "PATCH");
     INIT_INTERNED(g_v_delete, "DELETE");
+    INIT_INTERNED(g_v_head, "HEAD");
+    INIT_INTERNED(g_v_options, "OPTIONS");
     INIT_INTERNED(g_v_http11, "HTTP/1.1");
     INIT_INTERNED(g_v_localhost, "localhost");
+    INIT_INTERNED(g_v_80, "80");
+    INIT_INTERNED(g_v_443, "443");
     INIT_INTERNED(g_v_8080, "8080");
+    INIT_INTERNED(g_v_http, "http");
+    INIT_INTERNED(g_v_https, "https");
     INIT_INTERNED(g_v_index_php, "/index.php");
     INIT_INTERNED(g_v_app_json, "application/json");
     INIT_INTERNED(g_v_star_star, "*/*");
@@ -178,13 +234,18 @@ static inline zend_string *lookup_interned_header_key(const char *name, size_t l
         case 6:
             if (name[0] == 'a' && memcmp(name, "accept", 6) == 0) return g_hdr_accept;
             if (name[0] == 'c' && memcmp(name, "cookie", 6) == 0) return g_hdr_cookie;
+            if (name[0] == 'o' && memcmp(name, "origin", 6) == 0) return g_hdr_origin;
+            break;
+        case 7:
+            if (memcmp(name, "referer", 7) == 0) return g_hdr_referer;
             break;
         case 10:
             if (name[0] == 'u' && memcmp(name, "user-agent", 10) == 0) return g_hdr_user_agent;
             if (name[0] == 'c' && memcmp(name, "connection", 10) == 0) return g_hdr_connection;
             break;
         case 12:
-            if (memcmp(name, "content-type", 12) == 0) return g_hdr_content_type;
+            if (name[0] == 'c' && memcmp(name, "content-type", 12) == 0) return g_hdr_content_type;
+            if (name[0] == 'x' && memcmp(name, "x-request-id", 12) == 0) return g_hdr_x_request_id;
             break;
         case 13:
             if (name[0] == 'a' && memcmp(name, "authorization", 13) == 0) return g_hdr_authorization;
@@ -195,7 +256,21 @@ static inline zend_string *lookup_interned_header_key(const char *name, size_t l
             if (memcmp(name, "content-length", 14) == 0) return g_hdr_content_length;
             break;
         case 15:
-            if (memcmp(name, "accept-encoding", 15) == 0) return g_hdr_accept_encoding;
+            if (name[0] == 'a') {
+                if (memcmp(name, "accept-encoding", 15) == 0) return g_hdr_accept_encoding;
+                if (memcmp(name, "accept-language", 15) == 0) return g_hdr_accept_language;
+            } else if (name[0] == 'x' && memcmp(name, "x-forwarded-for", 15) == 0) {
+                return g_hdr_x_forwarded_for;
+            }
+            break;
+        case 16:
+            if (name[0] == 'x') {
+                if (memcmp(name, "x-forwarded-host", 16) == 0) return g_hdr_x_forwarded_host;
+                if (memcmp(name, "x-requested-with", 16) == 0) return g_hdr_x_requested_with;
+            }
+            break;
+        case 17:
+            if (memcmp(name, "x-forwarded-proto", 17) == 0) return g_hdr_x_forwarded_proto;
             break;
         default:
             break;
@@ -223,11 +298,13 @@ static inline zend_string *lookup_interned_server_key(const char *name, size_t l
             } else if (name[0] == 'H') {
                 if (memcmp(name, "HTTP_ACCEPT", 11) == 0) return g_srv_http_accept;
                 if (memcmp(name, "HTTP_COOKIE", 11) == 0) return g_srv_http_cookie;
+                if (memcmp(name, "HTTP_ORIGIN", 11) == 0) return g_srv_http_origin;
             }
             break;
         case 12:
             if (name[0] == 'Q' && memcmp(name, "QUERY_STRING", 12) == 0) return g_srv_query_string;
             if (name[0] == 'C' && memcmp(name, "CONTENT_TYPE", 12) == 0) return g_srv_content_type;
+            if (name[0] == 'H' && memcmp(name, "HTTP_REFERER", 12) == 0) return g_srv_http_referer;
             break;
         case 14:
             if (name[0] == 'R' && memcmp(name, "REQUEST_METHOD", 14) == 0) return g_srv_request_method;
@@ -240,8 +317,37 @@ static inline zend_string *lookup_interned_server_key(const char *name, size_t l
                 if (memcmp(name, "HTTP_CONNECTION", 15) == 0) return g_srv_http_connection;
             }
             break;
+        case 17:
+            if (name[0] == 'H') {
+                if (memcmp(name, "HTTP_X_REQUEST_ID", 17) == 0) return g_srv_http_x_request_id;
+                if (memcmp(name, "HTTP_CONTENT_TYPE", 17) == 0) return g_srv_http_content_type;
+            }
+            break;
+        case 18:
+            if (name[0] == 'H') {
+                if (memcmp(name, "HTTP_AUTHORIZATION", 18) == 0) return g_srv_http_authorization;
+                if (memcmp(name, "HTTP_CACHE_CONTROL", 18) == 0) return g_srv_http_cache_control;
+                if (memcmp(name, "HTTP_IF_NONE_MATCH", 18) == 0) return g_srv_http_if_none_match;
+            }
+            break;
+        case 19:
+            if (memcmp(name, "HTTP_CONTENT_LENGTH", 19) == 0) return g_srv_http_content_length;
+            break;
         case 20:
-            if (name[0] == 'H' && memcmp(name, "HTTP_ACCEPT_ENCODING", 20) == 0) return g_srv_http_accept_encoding;
+            if (name[0] == 'H') {
+                if (memcmp(name, "HTTP_ACCEPT_ENCODING", 20) == 0) return g_srv_http_accept_encoding;
+                if (memcmp(name, "HTTP_ACCEPT_LANGUAGE", 20) == 0) return g_srv_http_accept_language;
+                if (memcmp(name, "HTTP_X_FORWARDED_FOR", 20) == 0) return g_srv_http_x_forwarded_for;
+            }
+            break;
+        case 21:
+            if (name[0] == 'H') {
+                if (memcmp(name, "HTTP_X_FORWARDED_HOST", 21) == 0) return g_srv_http_x_forwarded_host;
+                if (memcmp(name, "HTTP_X_REQUESTED_WITH", 21) == 0) return g_srv_http_x_requested_with;
+            }
+            break;
+        case 22:
+            if (memcmp(name, "HTTP_X_FORWARDED_PROTO", 22) == 0) return g_srv_http_x_forwarded_proto;
             break;
         default:
             break;
@@ -255,22 +361,33 @@ static inline void zval_set_str_fast(zval *zv, const char *val, size_t len) {
         return;
     }
     switch (len) {
+        case 2:
+            if (memcmp(val, "80", 2) == 0) { ZVAL_INTERNED_STR(zv, g_v_80); return; }
+            break;
         case 3:
             if (memcmp(val, "GET", 3) == 0) { ZVAL_INTERNED_STR(zv, g_v_get); return; }
             if (memcmp(val, "PUT", 3) == 0) { ZVAL_INTERNED_STR(zv, g_v_put); return; }
+            if (memcmp(val, "443", 3) == 0) { ZVAL_INTERNED_STR(zv, g_v_443); return; }
             if (memcmp(val, "*/*", 3) == 0) { ZVAL_INTERNED_STR(zv, g_v_star_star); return; }
             break;
         case 4:
             if (memcmp(val, "POST", 4) == 0) { ZVAL_INTERNED_STR(zv, g_v_post); return; }
+            if (memcmp(val, "HEAD", 4) == 0) { ZVAL_INTERNED_STR(zv, g_v_head); return; }
             if (memcmp(val, "8080", 4) == 0) { ZVAL_INTERNED_STR(zv, g_v_8080); return; }
+            if (memcmp(val, "http", 4) == 0) { ZVAL_INTERNED_STR(zv, g_v_http); return; }
             if (memcmp(val, "zstd", 4) == 0) { ZVAL_INTERNED_STR(zv, g_v_zstd); return; }
             if (memcmp(val, "gzip", 4) == 0) { ZVAL_INTERNED_STR(zv, g_v_gzip); return; }
             break;
         case 5:
+            if (memcmp(val, "PATCH", 5) == 0) { ZVAL_INTERNED_STR(zv, g_v_patch); return; }
+            if (memcmp(val, "https", 5) == 0) { ZVAL_INTERNED_STR(zv, g_v_https); return; }
             if (memcmp(val, "close", 5) == 0) { ZVAL_INTERNED_STR(zv, g_v_close); return; }
             break;
         case 6:
             if (memcmp(val, "DELETE", 6) == 0) { ZVAL_INTERNED_STR(zv, g_v_delete); return; }
+            break;
+        case 7:
+            if (memcmp(val, "OPTIONS", 7) == 0) { ZVAL_INTERNED_STR(zv, g_v_options); return; }
             break;
         case 8:
             if (memcmp(val, "HTTP/1.1", 8) == 0) { ZVAL_INTERNED_STR(zv, g_v_http11); return; }
