@@ -40,6 +40,25 @@ gc_collect_cycles();
 
 $defaultLocale = $app->getLocale();
 
+// Optional user-supplied per-request flush hook (PHP file returning callable(Application): void)
+$customFlushHook = null;
+$flushHookPath = getenv('OXIDE_FLUSH_HOOK');
+if (is_string($flushHookPath) && $flushHookPath !== '') {
+    $loadedHook = require $flushHookPath;
+    if (!is_callable($loadedHook)) {
+        throw new \RuntimeException("OXIDE_FLUSH_HOOK ({$flushHookPath}) must return a callable");
+    }
+    $customFlushHook = $loadedHook;
+}
+
+// Optional superglobal sync for legacy third-party SDKs reading $_SERVER/$_GET/$_POST directly
+$syncSuperglobals = in_array(
+    strtolower((string) (getenv('OXIDE_SYNC_SUPERGLOBALS') ?: 'false')),
+    ['1', 'true', 'yes'],
+    true
+);
+$baseServer = $syncSuperglobals ? $_SERVER : [];
+
 // Static per ZTS worker thread — bind once at boot instead of every request
 Container::setInstance($app);
 
@@ -61,6 +80,7 @@ $flushRequestState = static function () use (
     $app,
     $defaultLocale,
     $cachedConfig,
+    $customFlushHook,
     &$cachedAuth,
     &$canForgetGuards,
     &$cachedSession,
@@ -146,9 +166,28 @@ $flushRequestState = static function () use (
     if ($currentLocale !== $defaultLocale) {
         $app->setLocale($defaultLocale);
     }
+
+    if ($customFlushHook !== null) {
+        $customFlushHook($app);
+    }
 };
 
-$handler = static function (Request $laravelRequest) use ($app, $kernel, &$cachedUrl, $flushRequestState): ?array {
+$handler = static function (Request $laravelRequest) use (
+    $app,
+    $kernel,
+    &$cachedUrl,
+    $flushRequestState,
+    $syncSuperglobals,
+    $baseServer
+): ?array {
+    if ($syncSuperglobals) {
+        $_SERVER = array_merge($baseServer, $laravelRequest->server->all());
+        $_GET = $laravelRequest->query->all();
+        $_POST = $laravelRequest->request->all();
+        $_COOKIE = $laravelRequest->cookies->all();
+        $_FILES = $laravelRequest->files->all();
+    }
+
     $app->instance('request', $laravelRequest);
     Facade::clearResolvedInstance('request');
     if ($cachedUrl === null && $app->resolved('url')) {
@@ -195,6 +234,13 @@ $handler = static function (Request $laravelRequest) use ($app, $kernel, &$cache
             } catch (\Throwable $e) {
                 error_log(sprintf('Laravel terminate error: %s: %s', $e::class, $e->getMessage()));
             }
+        }
+        if ($syncSuperglobals) {
+            $_SERVER = $baseServer;
+            $_GET = [];
+            $_POST = [];
+            $_COOKIE = [];
+            $_FILES = [];
         }
         $flushRequestState();
     }

@@ -139,12 +139,16 @@ $handler = static function (array $req): array {
     if ($path === '/api/large') {
         return ['status' => 200, 'headers' => ['content-type' => 'text/plain'], 'body' => str_repeat('Hello OxidePHP compression! ', 100)];
     }
+    if ($path === '/api/client-ip') {
+        return ['status' => 200, 'headers' => ['content-type' => 'text/plain'], 'body' => 'ip=' . ($req['remote_addr'] ?? '') . '|tp=' . ($req['headers']['traceparent'] ?? '')];
+    }
     return ['status' => 200, 'headers' => ['content-type' => 'text/plain'], 'body' => 'ok'];
 };
 while (oxide_handle_request($handler)) {}
 PHP
 
     printf '<?php\nthrow new \\RuntimeException("broken boot");\n' > "${hdir}/broken.php"
+    chmod -R a+rX "${hdir}"
 
     # Fail-fast startup barrier on broken worker
     docker rm -f matrix-broken >/dev/null 2>&1 || true
@@ -171,9 +175,17 @@ PHP
         -e OXIDE_MAX_BODY_BYTES=1024 \
         -e OXIDE_REQUEST_TIMEOUT=2 \
         -e OXIDE_DRAIN_TIMEOUT=10 \
+        -e OXIDE_TRUSTED_PROXIES=private \
         "${img}" >/dev/null
 
     wait_ready matrix-test-app "http://matrix-test-app:8080/healthz"
+
+    # Non-root container user (uid=1000 oxide), TrustedProxies anti-spoofing, and traceparent propagation
+    assert_contains "$(docker exec matrix-test-app id -u)" "1000" "php ${php_ver} runs as non-root uid 1000"
+    local ip_out
+    ip_out="$(curl_net -H "X-Forwarded-For: 1.2.3.4, 203.0.113.77, 10.0.0.5" -H "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" "http://matrix-test-app:8080/api/client-ip")"
+    assert_contains "${ip_out}" "ip=203.0.113.77" "php ${php_ver} trusted proxies client IP"
+    assert_contains "${ip_out}" "tp=00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" "php ${php_ver} traceparent forwarded"
 
     # HEAD healthz & body limit 413
     assert_contains "$(curl_net -I "http://matrix-test-app:8080/healthz")" "200 OK" "php ${php_ver} HEAD /healthz"
@@ -204,6 +216,11 @@ PHP
     local etag
     etag="$(curl_net -sI "http://matrix-test-app:8080/app.css" | grep -i '^etag:' | sed -E 's/^[Ee][Tt][Aa][Gg]:[[:space:]]*//' | tr -d '\r')"
     assert_contains "$(curl_net -o /dev/null -w '%{http_code}' -H "If-None-Match: ${etag}" "http://matrix-test-app:8080/app.css")" "304" "php ${php_ver} static 304"
+    local range_out
+    range_out="$(curl_net -i -H "Range: bytes=0-9" "http://matrix-test-app:8080/app.css")"
+    assert_contains "${range_out}" "206 Partial Content" "php ${php_ver} static 206 Range"
+    assert_contains "${range_out}" "content-range: bytes 0-9/" "php ${php_ver} static Content-Range"
+    assert_contains "${range_out}" "body { col" "php ${php_ver} static Range payload"
     assert_contains "$(curl_net "http://matrix-test-app:8080/large.txt" | wc -c | tr -d ' ')" "524288" "php ${php_ver} static stream 512KiB"
 
     # 500 error hiding + 504 watchdog timeout + recovery + 5xx Prometheus metric & error access log
@@ -217,6 +234,7 @@ PHP
     hmetrics="$(curl_net "http://matrix-test-app:9090/metrics")"
     assert_contains "${hmetrics}" 'oxide_http_responses_total{status_class="5xx"}' "php ${php_ver} metrics 5xx counter"
     assert_contains "${hmetrics}" 'oxide_timed_out_requests_total 1' "php ${php_ver} metrics timeout counter"
+    assert_contains "${hmetrics}" 'oxide_php_worker_restarts_total 0' "php ${php_ver} metrics worker restarts counter"
     assert_contains "$(docker logs matrix-test-app 2>&1)" "trace-boom-42" "php ${php_ver} error access log includes request_id"
 
     # Graceful SIGTERM drain
