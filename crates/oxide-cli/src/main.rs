@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Result};
 use clap::Parser;
-use oxide_http::HttpServerConfig;
+use oxide_http::{AccessLogMode, HttpServerConfig};
 use oxide_php::{detect_container_cpus, WorkerPool, WorkerPoolConfig};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -109,6 +109,10 @@ struct Cli {
     #[arg(long, env = "OXIDE_LOG_FORMAT", default_value = "pretty")]
     log_format: String,
 
+    /// Structured HTTP access logging: off, errors (5xx only), or all
+    #[arg(long, env = "OXIDE_ACCESS_LOG", default_value = "errors")]
+    access_log: String,
+
     /// Run as a pure-Tokio delayed mock upstream server (milliseconds) instead of PHP runtime
     #[arg(long, env = "OXIDE_MOCK_UPSTREAM_DELAY_MS")]
     mock_upstream_delay_ms: Option<u64>,
@@ -127,6 +131,17 @@ fn parse_admin_listen(raw: &str) -> Result<Option<SocketAddr>> {
         .parse::<SocketAddr>()
         .map_err(|e| anyhow!("Invalid --admin-listen address '{trimmed}': {e}"))?;
     Ok(Some(addr))
+}
+
+fn parse_access_log_mode(raw: &str) -> Result<AccessLogMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "off" | "none" | "false" | "0" => Ok(AccessLogMode::Off),
+        "errors" | "error" | "5xx" => Ok(AccessLogMode::Errors),
+        "all" | "true" | "1" => Ok(AccessLogMode::All),
+        other => Err(anyhow!(
+            "Invalid --access-log mode '{other}': expected off, errors, or all"
+        )),
+    }
 }
 
 fn main() -> Result<()> {
@@ -150,6 +165,7 @@ fn main() -> Result<()> {
     }
 
     let admin_listen_addr = parse_admin_listen(&cli.admin_listen)?;
+    let access_log = parse_access_log_mode(&cli.access_log)?;
     let workers = cli.workers.unwrap_or(container_cpus).max(1);
     let max_fibers = cli.max_fibers.max(1);
     let max_queue = cli
@@ -205,6 +221,7 @@ fn main() -> Result<()> {
             body_read_timeout_secs: cli.body_read_timeout,
             request_timeout_secs: cli.request_timeout,
             max_connections: cli.max_connections,
+            access_log,
         };
 
         oxide_http::serve_with_shutdown(pool, http_config, shutdown_signal).await
