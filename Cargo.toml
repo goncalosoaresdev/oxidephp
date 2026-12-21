@@ -29,6 +29,7 @@ http = "1.2"
 http-body-util = "0.1"
 hyper = { version = "1.5", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "http1", "http2", "server-auto", "server-graceful"] }
+memchr = "2"
 mimalloc = { version = "0.1", default-features = false }
 moka = { version = "0.12", features = ["future"] }
 parking_lot = "0.13"

@@ -1,8 +1,7 @@
 use anyhow::{Context as _, Result};
 use arc_swap::ArcSwap;
 use bytes::Bytes;
-use flate2::write::GzEncoder;
-use flate2::Compression;
+use flate2::{Compress, Compression, Crc, FlushCompress, Status};
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
@@ -19,7 +18,6 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::fmt::Write as _;
-use std::io::Write;
 use std::net::SocketAddr;
 use std::ops::Deref;
 use std::path::{Component, Path, PathBuf};
@@ -73,6 +71,7 @@ impl<T> Deref for CachePadded<T> {
 
 thread_local! {
     static ZSTD_COMPRESSOR: RefCell<Option<zstd::bulk::Compressor<'static>>> = const { RefCell::new(None) };
+    static DEFLATE_COMPRESSOR: RefCell<Option<Compress>> = const { RefCell::new(None) };
 }
 
 fn read_top_level_entries(dir: &Path) -> HashSet<String> {
@@ -92,8 +91,6 @@ fn read_top_level_entries(dir: &Path) -> HashSet<String> {
 struct PublicDirIndex {
     canonical_dir: PathBuf,
     top_entries: ArcSwap<HashSet<String>>,
-    boot_instant: Instant,
-    last_refresh_ms: AtomicU64,
 }
 
 impl PublicDirIndex {
@@ -102,37 +99,47 @@ impl PublicDirIndex {
         Arc::new(Self {
             canonical_dir,
             top_entries: ArcSwap::from_pointee(entries),
-            boot_instant: Instant::now(),
-            last_refresh_ms: AtomicU64::new(0),
         })
     }
 
-    #[inline]
-    fn maybe_refresh(self: &Arc<Self>) {
-        let now_ms = self.boot_instant.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        let last = self.last_refresh_ms.load(Ordering::Relaxed);
-        if now_ms.saturating_sub(last) >= STATIC_DIR_REFRESH_MS
-            && self
-                .last_refresh_ms
-                .compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-        {
-            let idx = Arc::clone(self);
-            tokio::task::spawn_blocking(move || {
-                let fresh = read_top_level_entries(&idx.canonical_dir);
-                idx.top_entries.store(Arc::new(fresh));
-            });
-        }
+    fn spawn_refresher(self: &Arc<Self>, mut shutdown_rx: watch::Receiver<bool>) {
+        let idx = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut last_mtime = std::fs::metadata(&idx.canonical_dir)
+                .and_then(|m| m.modified())
+                .ok();
+            let mut interval = tokio::time::interval(Duration::from_millis(STATIC_DIR_REFRESH_MS));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = interval.tick() => {
+                        let dir = idx.canonical_dir.clone();
+                        let prev = last_mtime;
+                        if let Ok(Some((fresh, new_mtime))) = tokio::task::spawn_blocking(move || {
+                            let mtime = std::fs::metadata(&dir).and_then(|m| m.modified()).ok();
+                            if mtime.is_some() && mtime == prev {
+                                return None;
+                            }
+                            Some((read_top_level_entries(&dir), mtime))
+                        }).await {
+                            last_mtime = new_mtime;
+                            idx.top_entries.store(Arc::new(fresh));
+                        }
+                    }
+                }
+            }
+        });
     }
 
     #[inline]
-    fn might_contain(self: &Arc<Self>, req_path: &str) -> bool {
+    fn might_contain(&self, req_path: &str) -> bool {
         let rel = req_path.trim_start_matches('/');
         let first_seg = rel.split('/').next().unwrap_or("");
         if first_seg.is_empty() || (first_seg.starts_with('.') && first_seg != ".well-known") {
             return false;
         }
-        self.maybe_refresh();
         self.top_entries.load().contains(first_seg)
     }
 }
@@ -180,7 +187,10 @@ impl RequestLatencyHistogram {
 
     #[inline]
     fn observe(&self, duration: Duration) {
-        let nanos = duration.as_nanos().min(u64::MAX as u128) as u64;
+        let nanos = duration
+            .as_secs()
+            .saturating_mul(1_000_000_000)
+            .saturating_add(duration.subsec_nanos() as u64);
         self.count.fetch_add(1, Ordering::Relaxed);
         self.sum_nanos.fetch_add(nanos, Ordering::Relaxed);
         for (idx, &bound) in LATENCY_BUCKET_BOUNDS_NANOS.iter().enumerate() {
@@ -339,33 +349,60 @@ enum ClientEncoding {
     Zstd,
 }
 
+#[inline]
+fn content_length_header(len: usize) -> HeaderValue {
+    let mut buf = [0u8; 20];
+    let mut n = len;
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    HeaderValue::from_bytes(&buf[pos..]).expect("ASCII decimal length is valid HeaderValue")
+}
+
 struct StaticCachedFile {
     bytes: Bytes,
+    content_len: HeaderValue,
     content_type: &'static str,
     etag: Option<HeaderValue>,
     compressible: bool,
-    zstd_body: OnceLock<Option<Bytes>>,
-    gzip_body: OnceLock<Option<Bytes>>,
+    zstd_body: OnceLock<Option<(Bytes, HeaderValue)>>,
+    gzip_body: OnceLock<Option<(Bytes, HeaderValue)>>,
 }
 
 impl StaticCachedFile {
     #[inline]
-    fn zstd_body(&self) -> Option<&Bytes> {
+    fn zstd_body(&self) -> Option<&(Bytes, HeaderValue)> {
         if !self.compressible {
             return None;
         }
         self.zstd_body
-            .get_or_init(|| compress_zstd(&self.bytes))
+            .get_or_init(|| {
+                compress_zstd(&self.bytes).map(|b| {
+                    let len = content_length_header(b.len());
+                    (b, len)
+                })
+            })
             .as_ref()
     }
 
     #[inline]
-    fn gzip_body(&self) -> Option<&Bytes> {
+    fn gzip_body(&self) -> Option<&(Bytes, HeaderValue)> {
         if !self.compressible {
             return None;
         }
         self.gzip_body
-            .get_or_init(|| compress_gzip(&self.bytes))
+            .get_or_init(|| {
+                compress_gzip(&self.bytes).map(|b| {
+                    let len = content_length_header(b.len());
+                    (b, len)
+                })
+            })
             .as_ref()
     }
 }
@@ -687,6 +724,9 @@ pub async fn serve_with_shutdown(
     });
 
     let (admin_shutdown_tx, admin_shutdown_rx) = watch::channel(false);
+    if let Some(ref pub_idx) = state.public_dir_index {
+        pub_idx.spawn_refresher(admin_shutdown_rx.clone());
+    }
     let admin_handle = if let Some((al, _)) = admin_listener {
         let admin_local = al.local_addr()?;
         info!(admin_listen = %admin_local, "Admin listener ready (/_oxide/stats, /metrics, /healthz)");
@@ -1232,8 +1272,6 @@ async fn dispatch_request(
     request_id: &HeaderValue,
     req_id_in_headers: bool,
 ) -> Result<Response<RuntimeBody>, http::Error> {
-    let encoding = negotiate_encoding(req.headers().get(header::ACCEPT_ENCODING));
-
     {
         let method = req.method();
         let path_str = req.uri().path();
@@ -1255,6 +1293,11 @@ async fn dispatch_request(
             if let Some(public_idx) = &state.public_dir_index {
                 if public_idx.might_contain(path_str) {
                     let head_only = method == Method::HEAD;
+                    let encoding = if head_only {
+                        ClientEncoding::Identity
+                    } else {
+                        negotiate_encoding(req.headers().get(header::ACCEPT_ENCODING))
+                    };
                     let inm = req
                         .headers()
                         .get(header::IF_NONE_MATCH)
@@ -1313,6 +1356,7 @@ async fn dispatch_request(
         let key = build_cache_key(req.headers().get(header::HOST), uri_str);
         if let Some(entry) = state.cache.get(&key).await {
             state.cache_hits.fetch_add(1, Ordering::Relaxed);
+            let encoding = negotiate_encoding(req.headers().get(header::ACCEPT_ENCODING));
             let inm = req
                 .headers()
                 .get(header::IF_NONE_MATCH)
@@ -1325,6 +1369,7 @@ async fn dispatch_request(
     };
 
     let (mut parts, req_body) = req.into_parts();
+    let accept_encoding = parts.headers.get(header::ACCEPT_ENCODING).cloned();
     let is_prefix_cacheable = req_cacheable
         && state
             .config
@@ -1434,6 +1479,7 @@ async fn dispatch_request(
                         state.coalesced_hits.fetch_add(1, Ordering::Relaxed);
                         "COALESCED"
                     };
+                    let encoding = negotiate_encoding(accept_encoding.as_ref());
                     build_cached_response(
                         state,
                         &entry,
@@ -1446,15 +1492,21 @@ async fn dispatch_request(
                     SingleflightError::Uncacheable(php_resp) => {
                         state.known_cacheable.invalidate(&cache_key).await;
                         if did_execute.load(Ordering::Relaxed) {
-                            build_dynamic_response(state, php_resp.clone(), encoding, Some("BYPASS"))
-                                .await
+                            build_dynamic_response(
+                                state,
+                                php_resp.clone(),
+                                accept_encoding.as_ref(),
+                                Some("BYPASS"),
+                            )
+                            .await
                         } else {
-                            execute_direct(state, php_req, encoding, Some("BYPASS")).await
+                            execute_direct(state, php_req, accept_encoding.as_ref(), Some("BYPASS"))
+                                .await
                         }
                     }
                     SingleflightError::Streamed => {
                         state.known_cacheable.invalidate(&cache_key).await;
-                        execute_direct(state, php_req, encoding, None).await
+                        execute_direct(state, php_req, accept_encoding.as_ref(), None).await
                     }
                     SingleflightError::TimedOut => Response::builder()
                         .status(StatusCode::GATEWAY_TIMEOUT)
@@ -1483,6 +1535,7 @@ async fn dispatch_request(
                     state.has_cached_entries.store(true, Ordering::Relaxed);
                     state.known_cacheable.insert(cache_key.clone(), ()).await;
                     state.cache.insert(cache_key, Arc::clone(&entry)).await;
+                    let encoding = negotiate_encoding(accept_encoding.as_ref());
                     return build_cached_response(
                         state,
                         &entry,
@@ -1491,7 +1544,7 @@ async fn dispatch_request(
                         "MISS",
                     );
                 }
-                build_dynamic_response(state, php_resp, encoding, None).await
+                build_dynamic_response(state, php_resp, accept_encoding.as_ref(), None).await
             }
             Ok(PhpExecutionOutput::Stream(stream_resp)) => {
                 state.streamed_responses.fetch_add(1, Ordering::Relaxed);
@@ -1535,6 +1588,7 @@ async fn dispatch_request(
                     state.has_cached_entries.store(true, Ordering::Relaxed);
                     state.known_cacheable.insert(key.clone(), ()).await;
                     state.cache.insert(key, Arc::clone(&entry)).await;
+                    let encoding = negotiate_encoding(accept_encoding.as_ref());
                     return build_cached_response(
                         state,
                         &entry,
@@ -1543,7 +1597,7 @@ async fn dispatch_request(
                         "MISS",
                     );
                 }
-                build_dynamic_response(state, php_resp, encoding, None).await
+                build_dynamic_response(state, php_resp, accept_encoding.as_ref(), None).await
             }
             Ok(PhpExecutionOutput::Stream(stream_resp)) => {
                 state.streamed_responses.fetch_add(1, Ordering::Relaxed);
@@ -1572,7 +1626,7 @@ async fn dispatch_request(
     }
 
     // 6c. Non-cacheable dynamic PHP execution (POST/PUT/DELETE or authenticated/cookie GET)
-    execute_direct(state, php_req, encoding, None).await
+    execute_direct(state, php_req, accept_encoding.as_ref(), None).await
 }
 
 async fn execute_pool_with_timeout(
@@ -1597,12 +1651,12 @@ async fn execute_pool_with_timeout(
 async fn execute_direct(
     state: &Arc<ServerState>,
     php_req: PhpRequest,
-    encoding: ClientEncoding,
+    accept_encoding: Option<&HeaderValue>,
     cache_status: Option<&'static str>,
 ) -> Result<Response<RuntimeBody>, http::Error> {
     match execute_pool_with_timeout(state, php_req).await {
         Ok(PhpExecutionOutput::Full(own_resp)) => {
-            build_dynamic_response(state, own_resp, encoding, cache_status).await
+            build_dynamic_response(state, own_resp, accept_encoding, cache_status).await
         }
         Ok(PhpExecutionOutput::Stream(stream_resp)) => {
             state.streamed_responses.fetch_add(1, Ordering::Relaxed);
@@ -1648,8 +1702,12 @@ fn build_cache_key(host: Option<&HeaderValue>, uri: &str) -> String {
         .map(str::trim)
         .unwrap_or("");
     let mut key = String::with_capacity(raw_host.len() + 1 + uri.len());
-    for b in raw_host.bytes() {
-        key.push(b.to_ascii_lowercase() as char);
+    if !raw_host.bytes().any(|b| b.is_ascii_uppercase()) {
+        key.push_str(raw_host);
+    } else {
+        for b in raw_host.bytes() {
+            key.push(b.to_ascii_lowercase() as char);
+        }
     }
     key.push('\0');
     key.push_str(uri);
@@ -1802,17 +1860,21 @@ fn build_cached_response(
 async fn build_dynamic_response(
     state: &ServerState,
     php_resp: PhpResponse,
-    encoding: ClientEncoding,
+    accept_encoding: Option<&HeaderValue>,
     cache_status: Option<&'static str>,
 ) -> Result<Response<RuntimeBody>, http::Error> {
-    let compressible = encoding != ClientEncoding::Identity && is_compressible(&php_resp);
+    let encoding = if is_compressible(&php_resp) {
+        negotiate_encoding(accept_encoding)
+    } else {
+        ClientEncoding::Identity
+    };
     let PhpResponse {
         status,
         headers,
         body: raw,
     } = php_resp;
 
-    let (body, enc_header) = if compressible {
+    let (body, enc_header) = if encoding != ClientEncoding::Identity {
         let compressed = if raw.len() >= ASYNC_COMPRESS_THRESHOLD {
             let raw_clone = raw.clone();
             tokio::task::spawn_blocking(move || match encoding {
@@ -2021,14 +2083,58 @@ fn compress_zstd(data: &[u8]) -> Option<Bytes> {
 }
 
 fn compress_gzip(data: &[u8]) -> Option<Bytes> {
-    let mut enc = GzEncoder::new(Vec::with_capacity(data.len() / 2), Compression::fast());
-    enc.write_all(data).ok()?;
-    let encoded = enc.finish().ok()?;
-    if encoded.len() < data.len() {
-        Some(Bytes::from(encoded))
-    } else {
-        None
-    }
+    DEFLATE_COMPRESSOR.with(|cell| {
+        let mut opt = cell.borrow_mut();
+        let comp = match opt.as_mut() {
+            Some(c) => {
+                c.reset();
+                c
+            }
+            None => opt.insert(Compress::new(Compression::fast(), false)),
+        };
+
+        let mut out = Vec::with_capacity((data.len() / 2).max(64) + 18);
+        // RFC 1952 10-byte gzip header (ID1, ID2, CM=deflate, FLG=0, MTIME=0, XFL=4 fast, OS=255)
+        out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0xff]);
+
+        let mut in_pos = 0usize;
+        while in_pos < data.len() {
+            if out.len() == out.capacity() {
+                out.reserve(out.capacity().max(4096));
+            }
+            let before_in = comp.total_in();
+            let status = comp
+                .compress_vec(&data[in_pos..], &mut out, FlushCompress::None)
+                .ok()?;
+            in_pos += (comp.total_in() - before_in) as usize;
+            if status == Status::StreamEnd {
+                break;
+            }
+        }
+        loop {
+            if out.len() == out.capacity() {
+                out.reserve(1024);
+            }
+            let status = comp
+                .compress_vec(&[], &mut out, FlushCompress::Finish)
+                .ok()?;
+            if status == Status::StreamEnd {
+                break;
+            }
+        }
+
+        // RFC 1952 8-byte trailer: CRC32 (LE) + ISIZE mod 2^32 (LE)
+        let mut crc = Crc::new();
+        crc.update(data);
+        out.extend_from_slice(&crc.sum().to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+
+        if out.len() < data.len() {
+            Some(Bytes::from(out))
+        } else {
+            None
+        }
+    })
 }
 
 enum StaticLookup {
@@ -2084,58 +2190,67 @@ fn build_static_entry_response(
     if let (Some(inm), Some(etag)) = (if_none_match, entry.etag.as_ref()) {
         if let Ok(etag_str) = etag.to_str() {
             if etag_matches(inm, etag_str) {
-                return Response::builder()
-                    .status(StatusCode::NOT_MODIFIED)
-                    .header(header::ETAG, etag.clone())
-                    .header(header::CACHE_CONTROL, "public, max-age=3600")
-                    .body(RuntimeBody::full(Bytes::new()))
-                    .ok();
+                let mut resp = Response::new(RuntimeBody::full(Bytes::new()));
+                *resp.status_mut() = StatusCode::NOT_MODIFIED;
+                let h = resp.headers_mut();
+                h.insert(header::ETAG, etag.clone());
+                h.insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=3600"),
+                );
+                return Some(resp);
             }
         }
     }
 
     let (body, enc_header, wire_len) = if head_only {
-        (Bytes::new(), None, entry.bytes.len())
+        (Bytes::new(), None, entry.content_len.clone())
     } else {
         match encoding {
             ClientEncoding::Zstd => match entry.zstd_body() {
-                Some(zb) => {
+                Some((zb, len)) => {
                     if let Some(st) = state {
                         st.compressed_responses.fetch_add(1, Ordering::Relaxed);
                     }
-                    (zb.clone(), Some("zstd"), zb.len())
+                    (zb.clone(), Some("zstd"), len.clone())
                 }
-                None => (entry.bytes.clone(), None, entry.bytes.len()),
+                None => (entry.bytes.clone(), None, entry.content_len.clone()),
             },
             ClientEncoding::Gzip => match entry.gzip_body() {
-                Some(gb) => {
+                Some((gb, len)) => {
                     if let Some(st) = state {
                         st.compressed_responses.fetch_add(1, Ordering::Relaxed);
                     }
-                    (gb.clone(), Some("gzip"), gb.len())
+                    (gb.clone(), Some("gzip"), len.clone())
                 }
-                None => (entry.bytes.clone(), None, entry.bytes.len()),
+                None => (entry.bytes.clone(), None, entry.content_len.clone()),
             },
-            ClientEncoding::Identity => (entry.bytes.clone(), None, entry.bytes.len()),
+            ClientEncoding::Identity => (entry.bytes.clone(), None, entry.content_len.clone()),
         }
     };
 
-    let mut builder = Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, entry.content_type)
-        .header(header::CONTENT_LENGTH, wire_len.to_string())
-        .header(header::CACHE_CONTROL, "public, max-age=3600");
+    let mut resp = Response::new(RuntimeBody::full(body));
+    let h = resp.headers_mut();
+    h.reserve(6);
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(entry.content_type),
+    );
+    h.insert(header::CONTENT_LENGTH, wire_len);
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=3600"),
+    );
 
     if let Some(enc) = enc_header {
-        builder = builder
-            .header(header::CONTENT_ENCODING, enc)
-            .header(header::VARY, "Accept-Encoding");
+        h.insert(header::CONTENT_ENCODING, HeaderValue::from_static(enc));
+        h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
     }
     if let Some(etag) = entry.etag.as_ref() {
-        builder = builder.header(header::ETAG, etag.clone());
+        h.insert(header::ETAG, etag.clone());
     }
 
-    builder.body(RuntimeBody::full(body)).ok()
+    Some(resp)
 }
 
 #[cfg(test)]
@@ -2261,9 +2376,11 @@ async fn try_serve_static_cached(
             etag,
         } => {
             let compressible = bytes.len() >= COMPRESS_MIN_BYTES && is_compressible_mime(content_type);
+            let content_len = content_length_header(bytes.len());
             let etag_hv = etag.as_deref().and_then(|s| HeaderValue::from_str(s).ok());
             let entry = Arc::new(StaticCachedFile {
                 bytes,
+                content_len,
                 content_type,
                 etag: etag_hv,
                 compressible,
@@ -2684,6 +2801,25 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(gzip_resp.headers().get(header::CONTENT_ENCODING).unwrap(), "gzip");
+        let gzip_bytes = gzip_resp.into_body().collect().await.unwrap().to_bytes();
+        let mut decoded = String::new();
+        std::io::Read::read_to_string(
+            &mut flate2::read::GzDecoder::new(gzip_bytes.as_ref()),
+            &mut decoded,
+        )
+        .unwrap();
+        assert_eq!(decoded, css);
+
+        // Verify thread-local deflate compressor resets cleanly across back-to-back calls
+        let second_payload = "second payload repeated many times! ".repeat(50);
+        let second_gz = compress_gzip(second_payload.as_bytes()).unwrap();
+        let mut second_decoded = String::new();
+        std::io::Read::read_to_string(
+            &mut flate2::read::GzDecoder::new(second_gz.as_ref()),
+            &mut second_decoded,
+        )
+        .unwrap();
+        assert_eq!(second_decoded, second_payload);
 
         let _ = fs::remove_dir_all(&base);
     }

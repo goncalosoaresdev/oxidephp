@@ -179,11 +179,13 @@ $releaseSandbox = static function (array $ctx) use (&$sandboxPool, $defaultLocal
         $db = $app->make('db');
         if (method_exists($db, 'getConnections')) {
             foreach ($db->getConnections() as $connection) {
-                while (method_exists($connection, 'transactionLevel') && $connection->transactionLevel() > 0) {
-                    try {
-                        $connection->rollBack();
-                    } catch (\Throwable) {
-                        break;
+                if ($connection instanceof \Illuminate\Database\Connection) {
+                    while ($connection->transactionLevel() > 0) {
+                        try {
+                            $connection->rollBack();
+                        } catch (\Throwable) {
+                            break;
+                        }
                     }
                 }
             }
