@@ -55,14 +55,14 @@ jobs:
           cache-from: type=gha,scope=matrix-pgo-php-${{ matrix.php }}
           cache-to: type=gha,scope=matrix-pgo-php-${{ matrix.php }},mode=max
 
-      - name: Build runtime image
+      - name: Build OxidePHP image
         uses: docker/build-push-action@v7
         with:
           context: .
           file: docker/Dockerfile.runtime
           load: true
           push: false
-          tags: rust-php-runtime:php${{ matrix.php }}
+          tags: oxidephp:php${{ matrix.php }}
           build-args: |
             PHP_VERSION=${{ matrix.php }}
             ENABLE_PGO=${{ inputs.enable_pgo || '1' }}

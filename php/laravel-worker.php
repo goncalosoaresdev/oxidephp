@@ -3,10 +3,10 @@
 declare(strict_types=1);
 
 /**
- * Zero-Octane Laravel Persistent Worker Bridge for Rust PHP Runtime.
+ * Zero-Octane Laravel Persistent Worker Bridge for OxidePHP.
  *
  * Boots the Laravel application ONCE per ZTS worker thread.
- * `runtime_handle_laravel_request()` hydrates `Illuminate\Http\Request` directly
+ * `oxide_handle_laravel_request()` hydrates `Illuminate\Http\Request` directly
  * in C/Rust (including nested query/POST arrays and multipart file uploads),
  * runs Laravel's HTTP Kernel, streams `BinaryFileResponse` / `StreamedResponse`
  * downloads natively without PHP memory buffering, and flushes per-request state
@@ -116,7 +116,7 @@ $handler = static function (Request $laravelRequest) use ($app, $kernel, $defaul
                 $status = $response->getStatusCode();
             }
             $respHeaders = $response->headers->all();
-            runtime_stream_start($status, $respHeaders);
+            oxide_stream_start($status, $respHeaders);
 
             if ($status !== 304 && $laravelRequest->getMethod() !== 'HEAD') {
                 $response->sendContent();
@@ -145,6 +145,6 @@ $handler = static function (Request $laravelRequest) use ($app, $kernel, $defaul
     }
 };
 
-while (runtime_handle_laravel_request($handler)) {
+while (oxide_handle_laravel_request($handler)) {
     // Persistent worker loop; exits cleanly on SIGTERM or memory/request recycle
 }

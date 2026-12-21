@@ -1,6 +1,6 @@
 [package]
-name = "runtime-http"
-description = "Hyper HTTP/1.1 & HTTP/2 server, edge cache, compression, and static asset layer for rust-php-runtime"
+name = "oxide-http"
+description = "Hyper HTTP/1.1 & HTTP/2 server, edge cache, compression, and static asset layer for OxidePHP"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -16,7 +16,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 moka.workspace = true
-runtime-php = { path = "../runtime-php" }
+oxide-php = { path = "../oxide-php" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

@@ -12,7 +12,7 @@ use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use hyper_util::server::graceful::GracefulShutdown;
 use moka::future::Cache;
 use moka::Expiry;
-use runtime_php::{PhpExecutionOutput, PhpRequest, PhpResponse, PhpStreamResponse, WorkerPool};
+use oxide_php::{PhpExecutionOutput, PhpRequest, PhpResponse, PhpStreamResponse, WorkerPool};
 use serde::Serialize;
 use std::convert::Infallible;
 use std::io::Write;
@@ -378,7 +378,7 @@ pub async fn serve_with_shutdown(
     let (admin_shutdown_tx, admin_shutdown_rx) = watch::channel(false);
     let admin_handle = if let Some((al, _)) = admin_listener {
         let admin_local = al.local_addr()?;
-        info!(admin_listen = %admin_local, "Admin listener ready (/_runtime/stats, /healthz)");
+        info!(admin_listen = %admin_local, "Admin listener ready (/_oxide/stats, /healthz)");
         let admin_state = Arc::clone(&state);
         Some(tokio::spawn(async move {
             serve_admin_listener(al, admin_state, admin_shutdown_rx).await;
@@ -398,7 +398,7 @@ pub async fn serve_with_shutdown(
         request_timeout_secs = config.request_timeout_secs,
         cache_prefixes = ?config.cache_prefixes,
         cache_ttl_secs = config.cache_ttl_secs,
-        "Rust PHP Runtime listening"
+        "OxidePHP listening"
     );
 
     let shutdown_signal = shutdown.wait();
@@ -575,7 +575,7 @@ fn handle_admin_request(
     if (method == Method::GET || method == Method::HEAD) && (path == "/healthz" || path == "/up") {
         return build_healthz_response(state, method == Method::HEAD);
     }
-    if method == Method::GET && path == "/_runtime/stats" {
+    if method == Method::GET && path == "/_oxide/stats" {
         return build_stats_response(state);
     }
     Response::builder()
@@ -611,7 +611,7 @@ fn build_healthz_response(
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::CONTENT_LENGTH, body.len().to_string())
-        .header("x-powered-by", "rust-php-runtime")
+        .header("x-powered-by", "oxidephp")
         .body(RuntimeBody::full(resp_body))
 }
 
@@ -626,7 +626,7 @@ fn build_stats_response(state: &ServerState) -> Result<Response<RuntimeBody>, ht
     };
     let payload = RuntimeStatsResponse {
         status,
-        php_version: runtime_php::php_version(),
+        php_version: oxide_php::php_version(),
         total_requests: state.total_requests.load(Ordering::Relaxed),
         edge_hits: state.edge_hits.load(Ordering::Relaxed),
         cache_hits: state.cache_hits.load(Ordering::Relaxed),
@@ -682,7 +682,7 @@ async fn dispatch_request(
         // 2. Rust Edge Fast-Path: Live Runtime Stats (opt-in on main listener; always on admin port)
         if state.config.expose_stats_on_main
             && method == Method::GET
-            && path_str == "/_runtime/stats"
+            && path_str == "/_oxide/stats"
         {
             state.edge_hits.fetch_add(1, Ordering::Relaxed);
             return build_stats_response(state);
@@ -1150,7 +1150,7 @@ fn build_cached_response(
                 return Response::builder()
                     .status(StatusCode::NOT_MODIFIED)
                     .header(header::ETAG, etag.clone())
-                    .header("x-runtime-cache", cache_status)
+                    .header("x-oxide-cache", cache_status)
                     .body(RuntimeBody::full(Bytes::new()));
             }
         }
@@ -1304,7 +1304,7 @@ fn assemble_http_response_owned(
     }
     if let Some(cs) = cache_status {
         dst.insert(
-            HeaderName::from_static("x-runtime-cache"),
+            HeaderName::from_static("x-oxide-cache"),
             HeaderValue::from_static(cs),
         );
     }

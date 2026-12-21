@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Result};
 use clap::Parser;
-use runtime_http::HttpServerConfig;
-use runtime_php::{detect_container_cpus, WorkerPool, WorkerPoolConfig};
+use oxide_http::HttpServerConfig;
+use oxide_php::{detect_container_cpus, WorkerPool, WorkerPoolConfig};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use tracing::info;
@@ -12,105 +12,105 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "runtime",
+    name = "oxidephp",
     version,
-    about = "High-performance Rust + Embedded libphp runtime for Laravel & PHP"
+    about = "OxidePHP — High-performance Rust + Embedded ZTS libphp HTTP runtime for PHP & Laravel"
 )]
 struct Cli {
     /// Address to bind public HTTP server to
-    #[arg(long, env = "RUNTIME_LISTEN", default_value = "0.0.0.0:8080")]
+    #[arg(long, env = "OXIDE_LISTEN", default_value = "0.0.0.0:8080")]
     listen: SocketAddr,
 
-    /// Internal admin address for /_runtime/stats and /healthz (set to "off" to disable)
-    #[arg(long, env = "RUNTIME_ADMIN_LISTEN", default_value = "127.0.0.1:9090")]
+    /// Internal admin address for /_oxide/stats and /healthz (set to "off" to disable)
+    #[arg(long, env = "OXIDE_ADMIN_LISTEN", default_value = "127.0.0.1:9090")]
     admin_listen: String,
 
-    /// Also expose /_runtime/stats on the main public HTTP listener (not recommended in production)
-    #[arg(long, env = "RUNTIME_EXPOSE_STATS", default_value_t = false)]
+    /// Also expose /_oxide/stats on the main public HTTP listener (not recommended in production)
+    #[arg(long, env = "OXIDE_EXPOSE_STATS", default_value_t = false)]
     expose_stats: bool,
 
     /// Path to persistent PHP worker script (e.g., php/laravel-worker.php)
-    #[arg(long, env = "RUNTIME_SCRIPT", default_value = "worker.php")]
+    #[arg(long, env = "OXIDE_SCRIPT", default_value = "worker.php")]
     script: PathBuf,
 
     /// Number of dedicated ZTS PHP worker OS threads (defaults to cgroup vCPU count)
-    #[arg(long, env = "RUNTIME_WORKERS")]
+    #[arg(long, env = "OXIDE_WORKERS")]
     workers: Option<usize>,
 
     /// Number of Tokio async HTTP threads (defaults to min(cgroup vCPUs, 2) to avoid CFS contention)
-    #[arg(long, env = "RUNTIME_HTTP_THREADS")]
+    #[arg(long, env = "OXIDE_HTTP_THREADS")]
     http_threads: Option<usize>,
 
     /// Maximum concurrent PHP Fibers per worker (used to size bounded FIFO concurrency)
-    #[arg(long, env = "RUNTIME_MAX_FIBERS", default_value_t = 64)]
+    #[arg(long, env = "OXIDE_MAX_FIBERS", default_value_t = 64)]
     max_fibers: usize,
 
     /// Maximum bounded in-flight PHP requests (FIFO semaphore; defaults to workers * max(max_fibers, 8))
-    #[arg(long, env = "RUNTIME_MAX_QUEUE")]
+    #[arg(long, env = "OXIDE_MAX_QUEUE")]
     max_queue: Option<usize>,
 
     /// Maximum concurrent TCP connections accepted by the HTTP server
-    #[arg(long, env = "RUNTIME_MAX_CONNECTIONS", default_value_t = 4096)]
+    #[arg(long, env = "OXIDE_MAX_CONNECTIONS", default_value_t = 4096)]
     max_connections: usize,
 
     /// Maximum allowed HTTP request body size in bytes (returns 413 Payload Too Large if exceeded)
-    #[arg(long, env = "RUNTIME_MAX_BODY_BYTES", default_value_t = 10 * 1024 * 1024)]
+    #[arg(long, env = "OXIDE_MAX_BODY_BYTES", default_value_t = 10 * 1024 * 1024)]
     max_body_bytes: usize,
 
     /// HTTP/1.1 header read timeout in seconds
-    #[arg(long, env = "RUNTIME_HEADER_READ_TIMEOUT", default_value_t = 10)]
+    #[arg(long, env = "OXIDE_HEADER_READ_TIMEOUT", default_value_t = 10)]
     header_read_timeout: u64,
 
     /// HTTP request body read timeout in seconds (returns 408 Request Timeout if exceeded)
-    #[arg(long, env = "RUNTIME_BODY_READ_TIMEOUT", default_value_t = 15)]
+    #[arg(long, env = "OXIDE_BODY_READ_TIMEOUT", default_value_t = 15)]
     body_read_timeout: u64,
 
     /// Per-request PHP execution timeout in seconds (0 = disabled; returns 504 Gateway Timeout)
-    #[arg(long, env = "RUNTIME_REQUEST_TIMEOUT", default_value_t = 30)]
+    #[arg(long, env = "OXIDE_REQUEST_TIMEOUT", default_value_t = 30)]
     request_timeout: u64,
 
     /// Startup timeout in seconds waiting for all PHP workers to boot and signal ready
-    #[arg(long, env = "RUNTIME_STARTUP_TIMEOUT", default_value_t = 30)]
+    #[arg(long, env = "OXIDE_STARTUP_TIMEOUT", default_value_t = 30)]
     startup_timeout: u64,
 
     /// Optional public directory to serve static files directly from Rust
-    #[arg(long, env = "RUNTIME_PUBLIC_DIR")]
+    #[arg(long, env = "OXIDE_PUBLIC_DIR")]
     public_dir: Option<PathBuf>,
 
     /// Recycle a PHP worker after N requests (0 = unlimited)
-    #[arg(long, env = "RUNTIME_MAX_REQUESTS", default_value_t = 0)]
+    #[arg(long, env = "OXIDE_MAX_REQUESTS", default_value_t = 0)]
     max_requests: u64,
 
     /// Recycle a PHP worker when Zend memory usage exceeds this many MB (0 = unlimited)
-    #[arg(long, env = "RUNTIME_MAX_MEMORY_MB", default_value_t = 128)]
+    #[arg(long, env = "OXIDE_MAX_MEMORY_MB", default_value_t = 128)]
     max_memory_mb: usize,
 
     /// Run out-of-band Zend cycle GC + heap trim every N requests per worker (0 = disabled)
-    #[arg(long, env = "RUNTIME_GC_INTERVAL", default_value_t = 250)]
+    #[arg(long, env = "OXIDE_GC_INTERVAL", default_value_t = 250)]
     gc_interval: u64,
 
     /// Include raw PHP exception messages in HTTP 500 responses (disabled by default for security)
-    #[arg(long, env = "RUNTIME_EXPOSE_ERRORS", default_value_t = false)]
+    #[arg(long, env = "OXIDE_EXPOSE_ERRORS", default_value_t = false)]
     expose_errors: bool,
 
     /// Comma-separated path prefixes to cache GET 200 responses in Rust memory
-    #[arg(long, env = "RUNTIME_CACHE_PREFIXES", value_delimiter = ',')]
+    #[arg(long, env = "OXIDE_CACHE_PREFIXES", value_delimiter = ',')]
     cache_prefixes: Vec<String>,
 
     /// TTL in seconds for the Rust in-memory response cache
-    #[arg(long, env = "RUNTIME_CACHE_TTL", default_value_t = 10)]
+    #[arg(long, env = "OXIDE_CACHE_TTL", default_value_t = 10)]
     cache_ttl: u64,
 
     /// Graceful shutdown connection drain timeout in seconds
-    #[arg(long, env = "RUNTIME_DRAIN_TIMEOUT", default_value_t = 25)]
+    #[arg(long, env = "OXIDE_DRAIN_TIMEOUT", default_value_t = 25)]
     drain_timeout: u64,
 
     /// Log format: pretty or json (recommended for structured log aggregation)
-    #[arg(long, env = "RUNTIME_LOG_FORMAT", default_value = "pretty")]
+    #[arg(long, env = "OXIDE_LOG_FORMAT", default_value = "pretty")]
     log_format: String,
 
     /// Run as a pure-Tokio delayed mock upstream server (milliseconds) instead of PHP runtime
-    #[arg(long, env = "RUNTIME_MOCK_UPSTREAM_DELAY_MS")]
+    #[arg(long, env = "OXIDE_MOCK_UPSTREAM_DELAY_MS")]
     mock_upstream_delay_ms: Option<u64>,
 }
 
@@ -141,12 +141,12 @@ fn main() -> Result<()> {
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(http_threads)
-        .thread_name("runtime-http")
+        .thread_name("oxide-http")
         .enable_all()
         .build()?;
 
     if let Some(delay_ms) = cli.mock_upstream_delay_ms {
-        return rt.block_on(runtime_http::serve_mock_upstream(cli.listen, delay_ms));
+        return rt.block_on(oxide_http::serve_mock_upstream(cli.listen, delay_ms));
     }
 
     let admin_listen_addr = parse_admin_listen(&cli.admin_listen)?;
@@ -172,7 +172,7 @@ fn main() -> Result<()> {
 
     rt.block_on(async move {
         // Install SIGINT/SIGTERM handlers BEFORE PHP's zend_signal_startup()
-        let shutdown_signal = runtime_http::ShutdownSignal::install()?;
+        let shutdown_signal = oxide_http::ShutdownSignal::install()?;
 
         let pool = WorkerPool::start(WorkerPoolConfig {
             script_path: cli.script,
@@ -207,18 +207,19 @@ fn main() -> Result<()> {
             max_connections: cli.max_connections,
         };
 
-        runtime_http::serve_with_shutdown(pool, http_config, shutdown_signal).await
+        oxide_http::serve_with_shutdown(pool, http_config, shutdown_signal).await
     })
 }
 
 fn init_tracing(format: &str) {
     let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info,runtime_http=info,runtime_php=info"));
+        .unwrap_or_else(|_| EnvFilter::new("info,oxide_http=info,oxide_php=info"));
 
     if format.eq_ignore_ascii_case("json") {
         tracing_subscriber::fmt()
             .with_env_filter(filter)
             .json()
+            .with_current_span(false)
             .init();
     } else {
         tracing_subscriber::fmt().with_env_filter(filter).init();

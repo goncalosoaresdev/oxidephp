@@ -1,6 +1,6 @@
-# Contributing to rust-php-runtime
+# Contributing to OxidePHP
 
-Thank you for your interest in contributing to **rust-php-runtime**! Every contribution — bug reports, documentation improvements, tests, and code changes — is welcome.
+Thank you for your interest in contributing to **OxidePHP**! Every contribution — bug reports, documentation improvements, tests, and code changes — is welcome.
 
 ## Code of Conduct
 
@@ -51,10 +51,10 @@ docker run --rm -v "$(pwd):/src:ro" php:8.3-cli-alpine sh -c \
 
 ## Architecture Overview
 
-- `crates/runtime-php-sys`: C SAPI bridge (`csrc/sapi_bridge.c`) embedding ZTS `libphp`, pre-interned Zend strings, atomic per-request timeout watchdog, and PHP extension functions.
-- `crates/runtime-php`: Lock-free ZTS worker pool, `multipart/form-data` upload parser, lazy Laravel hydration, and shared Tokio async I/O bridge.
-- `crates/runtime-http`: Hyper HTTP/1.1 & HTTP/2 server, edge cache with singleflight coalescing, compression (`zstd`/`gzip`), hardened static file server, admin stats server, and graceful `SIGTERM` drain.
-- `crates/runtime-cli`: CLI argument/env parsing, cgroup CPU detection, structured tracing, and `mimalloc` allocator setup.
+- `crates/oxide-php-sys`: C SAPI bridge (`csrc/sapi_bridge.c`) embedding ZTS `libphp`, pre-interned Zend strings, atomic per-request timeout watchdog, and `oxide_*` PHP extension functions.
+- `crates/oxide-php`: Lock-free ZTS worker pool, `multipart/form-data` upload parser, lazy Laravel hydration, and shared Tokio async I/O bridge.
+- `crates/oxide-http`: Hyper HTTP/1.1 & HTTP/2 server, edge cache with singleflight coalescing, compression (`zstd`/`gzip`), hardened static file server, admin stats server, and graceful `SIGTERM` drain.
+- `crates/oxide-cli`: CLI binary (`oxidephp`), argument/env parsing, cgroup CPU detection, structured tracing, and `mimalloc` allocator setup.
 - `php/`: Persistent PHP and zero-Octane Laravel workers (sync and Fiber async modes).
 
 ## Reporting Security Issues

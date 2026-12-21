@@ -1,6 +1,6 @@
 [package]
-name = "runtime-php-sys"
-description = "Low-level C SAPI bridge and FFI bindings for embedded ZTS libphp"
+name = "oxide-php-sys"
+description = "Low-level C SAPI bridge and FFI bindings for embedded ZTS libphp in OxidePHP"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

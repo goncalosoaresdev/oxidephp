@@ -1748,28 +1748,28 @@ static PHP_FUNCTION(runtime_submit_http) {
 }
 
 static const zend_function_entry runtime_functions[] = {
-    PHP_FE(runtime_handle_request, arginfo_runtime_handle_request)
-    PHP_FE(runtime_handle_laravel_request, arginfo_runtime_handle_laravel_request)
-    PHP_FE(runtime_stream_start, arginfo_runtime_stream_start)
-    PHP_FE(runtime_stream_chunk, arginfo_runtime_stream_chunk)
-    PHP_FE(runtime_poll_event, arginfo_runtime_poll_event)
-    PHP_FE(runtime_poll_laravel_event, arginfo_runtime_poll_event)
-    PHP_FE(runtime_finish_request, arginfo_runtime_finish_request)
-    PHP_FE(runtime_submit_sleep, arginfo_runtime_submit_sleep)
-    PHP_FE(runtime_submit_http, arginfo_runtime_submit_http)
+    PHP_NAMED_FE(oxide_handle_request, PHP_FN(runtime_handle_request), arginfo_runtime_handle_request)
+    PHP_NAMED_FE(oxide_handle_laravel_request, PHP_FN(runtime_handle_laravel_request), arginfo_runtime_handle_laravel_request)
+    PHP_NAMED_FE(oxide_stream_start, PHP_FN(runtime_stream_start), arginfo_runtime_stream_start)
+    PHP_NAMED_FE(oxide_stream_chunk, PHP_FN(runtime_stream_chunk), arginfo_runtime_stream_chunk)
+    PHP_NAMED_FE(oxide_poll_event, PHP_FN(runtime_poll_event), arginfo_runtime_poll_event)
+    PHP_NAMED_FE(oxide_poll_laravel_event, PHP_FN(runtime_poll_laravel_event), arginfo_runtime_poll_event)
+    PHP_NAMED_FE(oxide_finish_request, PHP_FN(runtime_finish_request), arginfo_runtime_finish_request)
+    PHP_NAMED_FE(oxide_submit_sleep, PHP_FN(runtime_submit_sleep), arginfo_runtime_submit_sleep)
+    PHP_NAMED_FE(oxide_submit_http, PHP_FN(runtime_submit_http), arginfo_runtime_submit_http)
     PHP_FE_END
 };
 
 static zend_module_entry runtime_ext_module_entry = {
     STANDARD_MODULE_HEADER,
-    "runtime",
+    "oxide",
     runtime_functions,
     PHP_MINIT(runtime),
     NULL,
     NULL,
     NULL,
     NULL,
-    "0.3.0",
+    "0.1.0",
     STANDARD_MODULE_PROPERTIES
 };
 
@@ -1827,7 +1827,7 @@ static char *runtime_sapi_read_cookies(void) {
 
 static void runtime_sapi_register_server_variables(zval *track_vars_array) {
     php_import_environment_variables(track_vars_array);
-    php_register_variable("SERVER_SOFTWARE", "rust-php-runtime/0.3", track_vars_array);
+    php_register_variable("SERVER_SOFTWARE", "oxidephp/0.1", track_vars_array);
     php_register_variable("GATEWAY_INTERFACE", "CGI/1.1", track_vars_array);
 }
 
@@ -1844,8 +1844,8 @@ static void runtime_sapi_log_message(const char *message, int syslog_type_int) {
 }
 
 static sapi_module_struct runtime_sapi_module = {
-    .name = "runtime",
-    .pretty_name = "Rust PHP Runtime",
+    .name = "oxide",
+    .pretty_name = "OxidePHP",
     .startup = runtime_sapi_startup,
     .shutdown = php_module_shutdown_wrapper,
     .activate = runtime_sapi_activate,

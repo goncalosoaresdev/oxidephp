@@ -104,7 +104,7 @@ COPY crates ./crates
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
-    cargo build --release --bin runtime
+    cargo build --release --bin oxidephp
 
 # Optional test stage: docker build -f docker/Dockerfile.runtime --target test .
 FROM builder AS test
@@ -130,7 +130,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=builder /usr/local/lib/libphp.so* /usr/local/lib/
 COPY --from=builder /usr/local/lib/php/extensions /usr/local/lib/php/extensions
 COPY --from=builder /usr/local/bin/php /usr/local/bin/php
-COPY --from=builder /build/target/release/runtime /usr/local/bin/runtime
+COPY --from=builder /build/target/release/oxidephp /usr/local/bin/oxidephp
 
 RUN ldconfig \
     && mkdir -p /usr/local/etc/php/conf.d \
@@ -140,7 +140,7 @@ RUN ldconfig \
         echo "date.timezone=UTC"; \
         echo "upload_max_filesize=64M"; \
         echo "post_max_size=64M"; \
-    } > /usr/local/etc/php/conf.d/10-runtime.ini \
+    } > /usr/local/etc/php/conf.d/10-oxide.ini \
     && echo "extension=redis.so" > /usr/local/etc/php/conf.d/20-redis.ini \
     && { \
         if find /usr/local/lib/php/extensions -name 'opcache.so' -print -quit | grep -q .; then \
@@ -166,13 +166,13 @@ COPY php/laravel-async-worker.php /app/laravel-async-worker.php
 ENV MIMALLOC_EAGER_COMMIT=0
 ENV MIMALLOC_PURGE_DELAY=10
 
-ENV RUNTIME_LISTEN=0.0.0.0:8080
-ENV RUNTIME_SCRIPT=/app/worker.php
-ENV RUNTIME_CACHE_PREFIXES=/api/cached
-ENV RUNTIME_CACHE_TTL=30
-ENV RUNTIME_MAX_MEMORY_MB=128
-ENV RUNTIME_GC_INTERVAL=250
+ENV OXIDE_LISTEN=0.0.0.0:8080
+ENV OXIDE_SCRIPT=/app/worker.php
+ENV OXIDE_CACHE_PREFIXES=/api/cached
+ENV OXIDE_CACHE_TTL=30
+ENV OXIDE_MAX_MEMORY_MB=128
+ENV OXIDE_GC_INTERVAL=250
 
 EXPOSE 8080
 
-ENTRYPOINT ["/usr/local/bin/runtime"]
+ENTRYPOINT ["/usr/local/bin/oxidephp"]

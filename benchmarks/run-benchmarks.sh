@@ -19,14 +19,14 @@ cleanup() {
 trap cleanup EXIT
 
 echo "=== Building Docker images ==="
-docker build -f "${ROOT_DIR}/docker/Dockerfile.runtime" -t rust-php-runtime:latest "${ROOT_DIR}"
+docker build -f "${ROOT_DIR}/docker/Dockerfile.runtime" -t oxidephp:latest "${ROOT_DIR}"
 docker build -f "${ROOT_DIR}/docker/Dockerfile.bench-frankenphp" -t bench-frankenphp:latest "${ROOT_DIR}"
 docker build -f "${ROOT_DIR}/docker/Dockerfile.laravel-rust" -t bench-laravel-rust:latest "${ROOT_DIR}"
 docker build -f "${ROOT_DIR}/docker/Dockerfile.laravel-frankenphp" -t bench-laravel-frankenphp:latest "${ROOT_DIR}"
 
 echo ""
 echo "=== Image Sizes ==="
-for img in rust-php-runtime:latest bench-frankenphp:latest bench-laravel-rust:latest bench-laravel-frankenphp:latest; do
+for img in oxidephp:latest bench-frankenphp:latest bench-laravel-rust:latest bench-laravel-frankenphp:latest; do
     docker image inspect --format '{{index .RepoTags 0}} -> {{.Size}} bytes' "$img" \
         | awk '{printf "%-36s %.1f MB\n", $1, $3/1048576}'
 done
@@ -87,9 +87,9 @@ echo ""
 echo "=== Starting Pure-PHP Worker Containers (${CPUS} vCPU, ${MEMORY} RAM, ${WORKERS} workers) ==="
 docker run -d --name bench-rust --network "${NET_NAME}" \
     --cpus="${CPUS}" --memory="${MEMORY}" \
-    -e RUNTIME_ADMIN_LISTEN=0.0.0.0:9090 \
-    -e RUNTIME_CACHE_PREFIXES=/api/cached \
-    rust-php-runtime:latest >/dev/null
+    -e OXIDE_ADMIN_LISTEN=0.0.0.0:9090 \
+    -e OXIDE_CACHE_PREFIXES=/api/cached \
+    oxidephp:latest >/dev/null
 
 docker run -d --name bench-frankenphp --network "${NET_NAME}" \
     --cpus="${CPUS}" --memory="${MEMORY}" \
@@ -118,7 +118,7 @@ run_case "3g_large_raw_frankenphp" bench-frankenphp "http://bench-frankenphp:808
 run_case "3h_sse_stream_rust" bench-rust "http://bench-rust:8080/api/stream"
 
 echo "=== Runtime Live Stats (Rust Pure-PHP) ==="
-docker run --rm --network "${NET_NAME}" curlimages/curl:8.11.1 -s "http://bench-rust:9090/_runtime/stats"
+docker run --rm --network "${NET_NAME}" curlimages/curl:8.11.1 -s "http://bench-rust:9090/_oxide/stats"
 echo ""
 
 docker rm -f bench-rust bench-frankenphp >/dev/null 2>&1 || true
@@ -128,8 +128,8 @@ echo ""
 echo "=== Starting Real Laravel Containers (${CPUS} vCPU, ${MEMORY} RAM, ${WORKERS} workers) ==="
 docker run -d --name bench-laravel-rust --network "${NET_NAME}" \
     --cpus="${CPUS}" --memory="${MEMORY}" \
-    -e RUNTIME_ADMIN_LISTEN=0.0.0.0:9090 \
-    -e RUNTIME_CACHE_PREFIXES=/api/cached \
+    -e OXIDE_ADMIN_LISTEN=0.0.0.0:9090 \
+    -e OXIDE_CACHE_PREFIXES=/api/cached \
     bench-laravel-rust:latest >/dev/null
 
 docker run -d --name bench-laravel-frankenphp --network "${NET_NAME}" \
@@ -153,6 +153,6 @@ run_case "5a_laravel_edge_cached_rust" bench-laravel-rust "http://bench-laravel-
 
 echo ""
 echo "=== Runtime Live Stats (Rust Laravel) ==="
-docker run --rm --network "${NET_NAME}" curlimages/curl:8.11.1 -s "http://bench-laravel-rust:9090/_runtime/stats"
+docker run --rm --network "${NET_NAME}" curlimages/curl:8.11.1 -s "http://bench-laravel-rust:9090/_oxide/stats"
 echo ""
 echo "Done! Raw outputs saved to ${RESULTS_DIR}"

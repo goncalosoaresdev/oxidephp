@@ -66,14 +66,14 @@ jobs:
           cache-from: type=gha,scope=ci-php-${{ matrix.php }}
           cache-to: type=gha,scope=ci-php-${{ matrix.php }},mode=max
 
-      - name: Build runtime image (rust-php-runtime:php${{ matrix.php }})
+      - name: Build OxidePHP image (oxidephp:php${{ matrix.php }})
         uses: docker/build-push-action@v7
         with:
           context: .
           file: docker/Dockerfile.runtime
           load: true
           push: false
-          tags: rust-php-runtime:php${{ matrix.php }}
+          tags: oxidephp:php${{ matrix.php }}
           build-args: |
             PHP_VERSION=${{ matrix.php }}
             ENABLE_PGO=0
@@ -81,7 +81,7 @@ jobs:
 
       - name: Verify bundled PHP extensions
         run: |
-          EXTS="$(docker run --rm --entrypoint /usr/local/bin/php "rust-php-runtime:php${{ matrix.php }}" -r 'echo implode(",", get_loaded_extensions());')"
+          EXTS="$(docker run --rm --entrypoint /usr/local/bin/php "oxidephp:php${{ matrix.php }}" -r 'echo implode(",", get_loaded_extensions());')"
           echo "Loaded extensions: ${EXTS}"
           for ext in pdo_mysql mysqli pdo_sqlite redis zip soap intl exif sockets "Zend OPcache"; do
             if [[ ",${EXTS}," != *",${ext},"* ]]; then

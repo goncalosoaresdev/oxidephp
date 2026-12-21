@@ -37,8 +37,8 @@ body:
       options:
         - "laravel-worker.php (Sync Laravel)"
         - "laravel-async-worker.php (Fiber Async Laravel)"
-        - "Custom PHP worker (runtime_handle_request)"
-        - "Custom Fiber PHP worker (runtime_poll_event)"
+        - "Custom PHP worker (oxide_handle_request)"
+        - "Custom Fiber PHP worker (oxide_poll_event)"
     validations:
       required: true
 
@@ -59,6 +59,6 @@ body:
   - type: textarea
     id: logs
     attributes:
-      label: Relevant Logs & /_runtime/stats Output
+      label: Relevant Logs & /_oxide/stats Output
       render: shell
-      description: Paste container logs or `/_runtime/stats` JSON (redact any secrets).
+      description: Paste container logs or `/_oxide/stats` JSON (redact any secrets).

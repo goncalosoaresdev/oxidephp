@@ -14,13 +14,13 @@ Security fixes are applied to the `main` branch and the latest minor release ser
 
 Instead, please use GitHub's private vulnerability reporting feature:
 
-- Go to the **Security** tab of `goncalosoaresdev/rust-php-runtime` and click **"Report a vulnerability"** (GitHub Private Vulnerability Reporting).
+- Go to the **Security** tab of `goncalosoaresdev/oxidephp` and click **"Report a vulnerability"** (GitHub Private Vulnerability Reporting).
 
 Please include as much of the following as possible:
 
 - A clear description of the vulnerability and its potential impact (e.g., request smuggling, cache poisoning, path traversal, memory safety / C SAPI crash, cross-request state leak).
 - Steps to reproduce or a minimal proof of concept.
-- Affected PHP version, worker mode (`laravel-worker.php`, `laravel-async-worker.php`, or custom), and relevant `RUNTIME_*` environment variables.
+- Affected PHP version, worker mode (`laravel-worker.php`, `laravel-async-worker.php`, or custom), and relevant `OXIDE_*` environment variables.
 
 ## Disclosure Process
 

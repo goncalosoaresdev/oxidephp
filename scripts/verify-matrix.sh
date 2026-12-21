@@ -80,7 +80,7 @@ start_mock_upstream() {
 
 verify_php_version() {
     local php_ver="$1"
-    local img="rust-php-runtime:php${php_ver}"
+    local img="oxidephp:php${php_ver}"
 
     echo ""
     echo "============================================================"
@@ -110,9 +110,9 @@ verify_php_version() {
     # 2. Verify Sync Pure-PHP Worker
     docker rm -f matrix-test-app >/dev/null 2>&1 || true
     docker run -d --name matrix-test-app --network "${NET_NAME}" \
-        -e RUNTIME_WORKERS=2 \
-        -e RUNTIME_ADMIN_LISTEN=0.0.0.0:9090 \
-        -e RUNTIME_CACHE_PREFIXES=/api/cached \
+        -e OXIDE_WORKERS=2 \
+        -e OXIDE_ADMIN_LISTEN=0.0.0.0:9090 \
+        -e OXIDE_CACHE_PREFIXES=/api/cached \
         "${img}" >/dev/null
 
     wait_ready matrix-test-app "http://matrix-test-app:8080/healthz"
@@ -122,7 +122,7 @@ verify_php_version() {
     assert_contains "${health}" '"status":"ok"' "php ${php_ver} /healthz"
 
     # Stats must NOT be exposed on public :8080 by default
-    main_stats_code="$(curl_net -o /dev/null -w '%{http_code}' "http://matrix-test-app:8080/_runtime/stats")"
+    main_stats_code="$(curl_net -o /dev/null -w '%{http_code}' "http://matrix-test-app:8080/_oxide/stats")"
     if [ "${main_stats_code}" != "404" ]; then
         echo "ASSERTION FAILED (php ${php_ver} public stats hidden): expected 404, got ${main_stats_code}"
         return 1
@@ -135,9 +135,9 @@ verify_php_version() {
     assert_contains "${compute}" '"sum":' "php ${php_ver} /api/compute"
 
     cache1="$(curl_net -i "http://matrix-test-app:8080/api/cached/json")"
-    assert_contains "${cache1}" 'x-runtime-cache: MISS' "php ${php_ver} cache MISS"
+    assert_contains "${cache1}" 'x-oxide-cache: MISS' "php ${php_ver} cache MISS"
     cache2="$(curl_net -i "http://matrix-test-app:8080/api/cached/json")"
-    assert_contains "${cache2}" 'x-runtime-cache: HIT' "php ${php_ver} cache HIT"
+    assert_contains "${cache2}" 'x-oxide-cache: HIT' "php ${php_ver} cache HIT"
 
     zstd_hdr="$(curl_net -sI -H "Accept-Encoding: zstd" "http://matrix-test-app:8080/api/large")"
     assert_contains "${zstd_hdr}" 'content-encoding: zstd' "php ${php_ver} zstd"
@@ -148,8 +148,8 @@ verify_php_version() {
     stream_out="$(curl_net "http://matrix-test-app:8080/api/stream")"
     assert_contains "${stream_out}" '"chunk":8' "php ${php_ver} SSE stream"
 
-    stats="$(curl_net "http://matrix-test-app:9090/_runtime/stats")"
-    assert_contains "${stats}" "\"php_version\":\"${exact_php}\"" "php ${php_ver} admin /_runtime/stats"
+    stats="$(curl_net "http://matrix-test-app:9090/_oxide/stats")"
+    assert_contains "${stats}" "\"php_version\":\"${exact_php}\"" "php ${php_ver} admin /_oxide/stats"
 
     assert_no_php_errors matrix-test-app "PHP ${php_ver} sync worker"
     docker rm -f matrix-test-app >/dev/null
@@ -157,10 +157,10 @@ verify_php_version() {
     # 3. Verify Async Fiber + Tokio I/O Worker
     start_mock_upstream "${img}"
     docker run -d --name matrix-test-app --network "${NET_NAME}" \
-        -e RUNTIME_WORKERS=2 \
-        -e RUNTIME_ADMIN_LISTEN=0.0.0.0:9090 \
-        -e RUNTIME_SCRIPT=/app/async-worker.php \
-        -e RUNTIME_MAX_FIBERS=32 \
+        -e OXIDE_WORKERS=2 \
+        -e OXIDE_ADMIN_LISTEN=0.0.0.0:9090 \
+        -e OXIDE_SCRIPT=/app/async-worker.php \
+        -e OXIDE_MAX_FIBERS=32 \
         -e UPSTREAM_URL=http://matrix-mock-upstream:9000/users/42 \
         "${img}" >/dev/null
 
@@ -174,7 +174,7 @@ verify_php_version() {
     io_sleep="$(curl_net "http://matrix-test-app:8080/api/io/sleep")"
     assert_contains "${io_sleep}" '"slept_ms":20' "php ${php_ver} async sleep"
 
-    async_stats="$(curl_net "http://matrix-test-app:9090/_runtime/stats")"
+    async_stats="$(curl_net "http://matrix-test-app:9090/_oxide/stats")"
     assert_contains "${async_stats}" "\"php_version\":\"${exact_php}\"" "php ${php_ver} async stats"
 
     assert_no_php_errors matrix-test-app "PHP ${php_ver} async fiber worker"
@@ -187,8 +187,8 @@ verify_php_version() {
 verify_laravel_combo() {
     local laravel_ver="$1"
     local php_ver="$2"
-    local runtime_img="rust-php-runtime:php${php_ver}"
-    local laravel_img="rust-php-laravel:${laravel_ver}-php${php_ver}"
+    local runtime_img="oxidephp:php${php_ver}"
+    local laravel_img="oxidephp-laravel:${laravel_ver}-php${php_ver}"
 
     echo ""
     echo "============================================================"
@@ -212,9 +212,9 @@ verify_laravel_combo() {
     # 1. Verify Sync Zero-Octane Laravel Worker
     docker rm -f matrix-test-app >/dev/null 2>&1 || true
     docker run -d --name matrix-test-app --network "${NET_NAME}" \
-        -e RUNTIME_WORKERS=2 \
-        -e RUNTIME_ADMIN_LISTEN=0.0.0.0:9090 \
-        -e RUNTIME_CACHE_PREFIXES=/api/cached \
+        -e OXIDE_WORKERS=2 \
+        -e OXIDE_ADMIN_LISTEN=0.0.0.0:9090 \
+        -e OXIDE_CACHE_PREFIXES=/api/cached \
         "${laravel_img}" >/dev/null
 
     wait_ready matrix-test-app "http://matrix-test-app:8080/api/laravel/json"
@@ -226,11 +226,11 @@ verify_laravel_combo() {
     assert_contains "${ljson}" "\"php_version\":\"${php_ver}." "Laravel ${laravel_ver}/PHP ${php_ver} php_version"
 
     lcache1="$(curl_net -i "http://matrix-test-app:8080/api/cached/laravel")"
-    assert_contains "${lcache1}" 'x-runtime-cache: MISS' "Laravel ${laravel_ver}/PHP ${php_ver} cache MISS"
+    assert_contains "${lcache1}" 'x-oxide-cache: MISS' "Laravel ${laravel_ver}/PHP ${php_ver} cache MISS"
     lcache2="$(curl_net -i "http://matrix-test-app:8080/api/cached/laravel")"
-    assert_contains "${lcache2}" 'x-runtime-cache: HIT' "Laravel ${laravel_ver}/PHP ${php_ver} cache HIT"
+    assert_contains "${lcache2}" 'x-oxide-cache: HIT' "Laravel ${laravel_ver}/PHP ${php_ver} cache HIT"
 
-    lstats="$(curl_net "http://matrix-test-app:9090/_runtime/stats")"
+    lstats="$(curl_net "http://matrix-test-app:9090/_oxide/stats")"
     assert_contains "${lstats}" "\"php_version\":\"${php_ver}." "Laravel ${laravel_ver}/PHP ${php_ver} stats"
 
     assert_no_php_errors matrix-test-app "Laravel ${laravel_ver} / PHP ${php_ver} sync worker"
@@ -238,10 +238,10 @@ verify_laravel_combo() {
 
     # 2. Verify Async Fiber + Tokio Http::get() Laravel Worker
     docker run -d --name matrix-test-app --network "${NET_NAME}" \
-        -e RUNTIME_WORKERS=2 \
-        -e RUNTIME_SCRIPT=/app/laravel-async-worker.php \
-        -e RUNTIME_MAX_FIBERS=32 \
-        -e BENCH_RUNTIME=rust-php-fibers \
+        -e OXIDE_WORKERS=2 \
+        -e OXIDE_SCRIPT=/app/laravel-async-worker.php \
+        -e OXIDE_MAX_FIBERS=32 \
+        -e BENCH_RUNTIME=oxidephp-fibers \
         -e UPSTREAM_URL=http://matrix-mock-upstream:9000/users/42 \
         "${laravel_img}" >/dev/null
 

@@ -3,9 +3,9 @@
 declare(strict_types=1);
 
 /**
- * Laravel 12 Fiber + Tokio Async I/O Worker (Zero Octane).
+ * OxidePHP Laravel Fiber + Tokio Async I/O Worker (Zero Octane).
  *
- * - Hydrates Illuminate\Http\Request directly in C via runtime_poll_laravel_event().
+ * - Hydrates Illuminate\Http\Request directly in C via oxide_poll_laravel_event().
  * - Isolates Laravel's static Container & Facade root per concurrent Fiber via a
  *   reusable pool of cloned Application sandboxes (swapped on every Fiber switch).
  * - Automatically plugs a Tokio-backed reqwest HTTP/2 handler into Laravel's `Http::`
@@ -13,8 +13,8 @@ declare(strict_types=1);
  */
 
 $appDir = getenv('LARAVEL_APP_DIR') ?: getcwd();
-$maxFibers = max(1, (int) (getenv('RUNTIME_MAX_FIBERS') ?: 64));
-$exposeErrors = in_array(strtolower((string) (getenv('RUNTIME_EXPOSE_ERRORS') ?: 'false')), ['1', 'true', 'yes'], true);
+$maxFibers = max(1, (int) (getenv('OXIDE_MAX_FIBERS') ?: 64));
+$exposeErrors = in_array(strtolower((string) (getenv('OXIDE_EXPOSE_ERRORS') ?: 'false')), ['1', 'true', 'yes'], true);
 
 require $appDir . '/vendor/autoload.php';
 
@@ -30,7 +30,7 @@ final class RuntimeAsyncGuzzleHandler
             $headers[$name] = implode(', ', $values);
         }
 
-        $opId = runtime_submit_http(
+        $opId = oxide_submit_http(
             $request->getMethod(),
             (string) $request->getUri(),
             $headers,
@@ -231,7 +231,7 @@ $handler = static function (\Illuminate\Http\Request $laravelRequest, array $ctx
 $waiting = [];
 $activeCount = 0;
 
-while (($event = runtime_poll_laravel_event($activeCount, $maxFibers)) !== null) {
+while (($event = oxide_poll_laravel_event($activeCount, $maxFibers)) !== null) {
     if ($event['type'] === 'request') {
         $reqId = (int) $event['req_id'];
         /** @var \Illuminate\Http\Request $laravelReq */
@@ -247,7 +247,7 @@ while (($event = runtime_poll_laravel_event($activeCount, $maxFibers)) !== null)
                 $resp = $fiber->getReturn();
                 $releaseSandbox($ctx);
                 $activeCount--;
-                runtime_finish_request(
+                oxide_finish_request(
                     $reqId,
                     (int) ($resp['status'] ?? 200),
                     (array) ($resp['headers'] ?? []),
@@ -265,7 +265,7 @@ while (($event = runtime_poll_laravel_event($activeCount, $maxFibers)) !== null)
             error_log(sprintf('Laravel fiber error: Uncaught %s: %s in %s:%d', $e::class, $e->getMessage(), $e->getFile(), $e->getLine()));
             $releaseSandbox($ctx);
             $activeCount--;
-            runtime_finish_request(
+            oxide_finish_request(
                 $reqId,
                 500,
                 ['content-type' => 'text/plain; charset=utf-8'],
@@ -290,7 +290,7 @@ while (($event = runtime_poll_laravel_event($activeCount, $maxFibers)) !== null)
                 $resp = $fiber->getReturn();
                 $releaseSandbox($ctx);
                 $activeCount--;
-                runtime_finish_request(
+                oxide_finish_request(
                     $reqId,
                     (int) ($resp['status'] ?? 200),
                     (array) ($resp['headers'] ?? []),
@@ -303,7 +303,7 @@ while (($event = runtime_poll_laravel_event($activeCount, $maxFibers)) !== null)
             error_log(sprintf('Laravel fiber error: Uncaught %s: %s in %s:%d', $e::class, $e->getMessage(), $e->getFile(), $e->getLine()));
             $releaseSandbox($ctx);
             $activeCount--;
-            runtime_finish_request(
+            oxide_finish_request(
                 $reqId,
                 500,
                 ['content-type' => 'text/plain; charset=utf-8'],

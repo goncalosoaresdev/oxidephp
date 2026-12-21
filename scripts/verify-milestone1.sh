@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PHP_VERSION="${PHP_VERSION:-8.4}"
 ENABLE_PGO="${ENABLE_PGO:-1}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
-IMG="rust-php-runtime:php${PHP_VERSION}"
+IMG="oxidephp:php${PHP_VERSION}"
 NET_NAME="runtime-m1-verify-net"
 CURL_IMAGE="${CURL_IMAGE:-curlimages/curl:8.11.1}"
 TMP_DIR="$(mktemp -d)"
@@ -179,13 +179,13 @@ $handler = static function (array $req) use (&$hits): array {
     ];
 };
 
-while (runtime_handle_request($handler)) {
+while (oxide_handle_request($handler)) {
 }
 EOF
 
 cat <<'EOF' > "${TMP_DIR}/broken-worker.php"
 <?php
-// Syntax / fatal boot error before entering runtime_handle_request
+// Syntax / fatal boot error before entering oxide_handle_request
 throw new \RuntimeException('BOOT_FAILURE_TEST');
 EOF
 
@@ -194,9 +194,9 @@ echo "=== 3. Testing Fail-Fast Startup Readiness Barrier ==="
 set +e
 broken_out="$(docker run --rm --name m1-broken \
     -v "${TMP_DIR}/broken-worker.php:/app/broken.php:ro" \
-    -e RUNTIME_SCRIPT=/app/broken.php \
-    -e RUNTIME_WORKERS=2 \
-    -e RUNTIME_STARTUP_TIMEOUT=5 \
+    -e OXIDE_SCRIPT=/app/broken.php \
+    -e OXIDE_WORKERS=2 \
+    -e OXIDE_STARTUP_TIMEOUT=5 \
     "${IMG}" 2>&1)"
 broken_rc=$?
 set -e
@@ -212,14 +212,14 @@ docker run -d --name m1-app --network "${NET_NAME}" \
     -v "${TMP_DIR}/m1-worker.php:/app/m1-worker.php:ro" \
     -v "${TMP_DIR}/public:/var/www/public:ro" \
     -v "${TMP_DIR}/outside_secret.txt:/var/www/outside_secret.txt:ro" \
-    -e RUNTIME_SCRIPT=/app/m1-worker.php \
-    -e RUNTIME_PUBLIC_DIR=/var/www/public \
-    -e RUNTIME_WORKERS=2 \
-    -e RUNTIME_ADMIN_LISTEN=0.0.0.0:9090 \
-    -e RUNTIME_CACHE_PREFIXES=/api/cached \
-    -e RUNTIME_MAX_BODY_BYTES=1024 \
-    -e RUNTIME_REQUEST_TIMEOUT=2 \
-    -e RUNTIME_DRAIN_TIMEOUT=10 \
+    -e OXIDE_SCRIPT=/app/m1-worker.php \
+    -e OXIDE_PUBLIC_DIR=/var/www/public \
+    -e OXIDE_WORKERS=2 \
+    -e OXIDE_ADMIN_LISTEN=0.0.0.0:9090 \
+    -e OXIDE_CACHE_PREFIXES=/api/cached \
+    -e OXIDE_MAX_BODY_BYTES=1024 \
+    -e OXIDE_REQUEST_TIMEOUT=2 \
+    -e OXIDE_DRAIN_TIMEOUT=10 \
     "${IMG}" >/dev/null
 
 for _ in $(seq 1 40); do
@@ -233,9 +233,9 @@ echo ""
 echo "=== 5. Admin Port Isolation & Health Probes ==="
 assert_eq "$(curl_net -o /dev/null -w '%{http_code}' -I "http://m1-app:8080/healthz")" "200" "HEAD /healthz returns 200"
 assert_eq "$(curl_net -o /dev/null -w '%{http_code}' -I "http://m1-app:9090/up")" "200" "HEAD :9090/up returns 200"
-assert_eq "$(curl_net -o /dev/null -w '%{http_code}' "http://m1-app:8080/_runtime/stats")" "404" "public :8080/_runtime/stats hidden (404)"
-admin_stats="$(curl_net "http://m1-app:9090/_runtime/stats")"
-assert_contains "${admin_stats}" "\"php_version\":\"${PHP_VERSION}." "admin :9090/_runtime/stats reachable"
+assert_eq "$(curl_net -o /dev/null -w '%{http_code}' "http://m1-app:8080/_oxide/stats")" "404" "public :8080/_oxide/stats hidden (404)"
+admin_stats="$(curl_net "http://m1-app:9090/_oxide/stats")"
+assert_contains "${admin_stats}" "\"php_version\":\"${PHP_VERSION}." "admin :9090/_oxide/stats reachable"
 assert_contains "${admin_stats}" '"cancelled_requests":' "admin stats exposes cancelled_requests"
 
 echo ""
@@ -255,24 +255,24 @@ echo "=== 7. Edge Cache Security (Host, Auth, Cookie, Set-Cookie, Vary, q=0) ===
 c_a1="$(curl_net -i -H "Host: tenant-a.test" "http://m1-app:8080/api/cached/echo")"
 c_a2="$(curl_net -i -H "Host: tenant-a.test" "http://m1-app:8080/api/cached/echo")"
 c_b1="$(curl_net -i -H "Host: tenant-b.test" "http://m1-app:8080/api/cached/echo")"
-assert_contains "${c_a1}" "x-runtime-cache: MISS" "tenant-a first request MISS"
-assert_contains "${c_a2}" "x-runtime-cache: HIT" "tenant-a second request HIT"
-assert_contains "${c_b1}" "x-runtime-cache: MISS" "tenant-b isolated from tenant-a (MISS)"
+assert_contains "${c_a1}" "x-oxide-cache: MISS" "tenant-a first request MISS"
+assert_contains "${c_a2}" "x-oxide-cache: HIT" "tenant-a second request HIT"
+assert_contains "${c_b1}" "x-oxide-cache: MISS" "tenant-b isolated from tenant-a (MISS)"
 assert_contains "${c_b1}" '"host":"tenant-b.test"' "tenant-b received its own host body"
 
 c_auth="$(curl_net -i -H "Host: tenant-a.test" -H "Authorization: Bearer tok" "http://m1-app:8080/api/cached/echo")"
-assert_not_contains "${c_auth}" "x-runtime-cache: HIT" "Authorization request bypasses edge cache"
+assert_not_contains "${c_auth}" "x-oxide-cache: HIT" "Authorization request bypasses edge cache"
 
 c_cookie="$(curl_net -i -H "Host: tenant-a.test" -H "Cookie: sid=abc" "http://m1-app:8080/api/cached/echo")"
-assert_not_contains "${c_cookie}" "x-runtime-cache: HIT" "Cookie request bypasses edge cache"
+assert_not_contains "${c_cookie}" "x-oxide-cache: HIT" "Cookie request bypasses edge cache"
 
 sc1="$(curl_net -i "http://m1-app:8080/api/cached/set-cookie")"
 sc2="$(curl_net -i "http://m1-app:8080/api/cached/set-cookie")"
-assert_not_contains "${sc2}" "x-runtime-cache: HIT" "Set-Cookie response is NEVER cached"
+assert_not_contains "${sc2}" "x-oxide-cache: HIT" "Set-Cookie response is NEVER cached"
 
 vo1="$(curl_net -i "http://m1-app:8080/api/cached/vary-origin")"
 vo2="$(curl_net -i "http://m1-app:8080/api/cached/vary-origin")"
-assert_not_contains "${vo2}" "x-runtime-cache: HIT" "Vary: Origin response is NEVER cached"
+assert_not_contains "${vo2}" "x-oxide-cache: HIT" "Vary: Origin response is NEVER cached"
 
 enc_q0="$(curl_net -sI -H "Accept-Encoding: zstd;q=0, gzip" "http://m1-app:8080/api/large")"
 assert_contains "${enc_q0}" "content-encoding: gzip" "Accept-Encoding zstd;q=0 falls back to gzip"

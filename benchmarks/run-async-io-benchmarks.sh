@@ -19,7 +19,7 @@ cleanup() {
 trap cleanup EXIT
 
 echo "=== Building Docker images (PGO libphp is cached) ==="
-docker build -f "${ROOT_DIR}/docker/Dockerfile.runtime" -t rust-php-runtime:latest "${ROOT_DIR}"
+docker build -f "${ROOT_DIR}/docker/Dockerfile.runtime" -t oxidephp:latest "${ROOT_DIR}"
 docker build -f "${ROOT_DIR}/docker/Dockerfile.bench-frankenphp" -t bench-frankenphp:latest "${ROOT_DIR}"
 docker build -f "${ROOT_DIR}/docker/Dockerfile.laravel-rust" -t bench-laravel-rust:latest "${ROOT_DIR}"
 docker build -f "${ROOT_DIR}/docker/Dockerfile.laravel-frankenphp" -t bench-laravel-frankenphp:latest "${ROOT_DIR}"
@@ -72,7 +72,7 @@ run_case() {
 echo ""
 echo "=== Starting Pure-Tokio Mock Upstream (${UPSTREAM_DELAY_MS}ms simulated RDS/API latency) ==="
 docker run -d --name mock-upstream --network "${NET_NAME}" \
-    rust-php-runtime:latest \
+    oxidephp:latest \
     --listen 0.0.0.0:9000 \
     --mock-upstream-delay-ms "${UPSTREAM_DELAY_MS}" >/dev/null
 
@@ -82,11 +82,11 @@ echo ""
 echo "=== Part A: Pure-PHP 20ms HTTP I/O (${CPUS} vCPU, ${MEMORY} RAM) ==="
 docker run -d --name bench-rust-fibers --network "${NET_NAME}" \
     --cpus="${CPUS}" --memory="${MEMORY}" \
-    -e RUNTIME_ADMIN_LISTEN=0.0.0.0:9090 \
-    -e RUNTIME_SCRIPT=/app/async-worker.php \
-    -e RUNTIME_MAX_FIBERS=64 \
+    -e OXIDE_ADMIN_LISTEN=0.0.0.0:9090 \
+    -e OXIDE_SCRIPT=/app/async-worker.php \
+    -e OXIDE_MAX_FIBERS=64 \
     -e UPSTREAM_URL=http://mock-upstream:9000/users/42 \
-    rust-php-runtime:latest >/dev/null
+    oxidephp:latest >/dev/null
 
 docker run -d --name bench-frankenphp-io --network "${NET_NAME}" \
     --cpus="${CPUS}" --memory="${MEMORY}" \
@@ -103,7 +103,7 @@ run_case "A2_pure_php_20ms_http_frankenphp_c64" bench-frankenphp-io 64 "http://b
 run_case "A3_pure_php_20ms_http_rust_fibers_c128" bench-rust-fibers 128 "http://bench-rust-fibers:8080/api/io/http"
 
 echo "=== Runtime Live Stats (Rust Fibers Pure-PHP) ==="
-docker run --rm --network "${NET_NAME}" curlimages/curl:8.11.1 -s "http://bench-rust-fibers:9090/_runtime/stats"
+docker run --rm --network "${NET_NAME}" curlimages/curl:8.11.1 -s "http://bench-rust-fibers:9090/_oxide/stats"
 echo ""
 
 docker rm -f bench-rust-fibers bench-frankenphp-io >/dev/null 2>&1 || true
@@ -112,10 +112,10 @@ echo ""
 echo "=== Part B: Real Laravel 12 Http::get() 20ms I/O (${CPUS} vCPU, ${MEMORY} RAM) ==="
 docker run -d --name bench-laravel-fibers --network "${NET_NAME}" \
     --cpus="${CPUS}" --memory="${MEMORY}" \
-    -e RUNTIME_ADMIN_LISTEN=0.0.0.0:9090 \
-    -e RUNTIME_SCRIPT=/app/laravel-async-worker.php \
-    -e RUNTIME_MAX_FIBERS=64 \
-    -e BENCH_RUNTIME=rust-php-fibers \
+    -e OXIDE_ADMIN_LISTEN=0.0.0.0:9090 \
+    -e OXIDE_SCRIPT=/app/laravel-async-worker.php \
+    -e OXIDE_MAX_FIBERS=64 \
+    -e BENCH_RUNTIME=oxidephp-fibers \
     -e UPSTREAM_URL=http://mock-upstream:9000/users/42 \
     bench-laravel-rust:latest >/dev/null
 
@@ -133,6 +133,6 @@ run_case "B2_laravel_20ms_http_frankenphp_octane_c64" bench-laravel-octane-io 64
 run_case "B3_laravel_20ms_http_rust_fibers_c128" bench-laravel-fibers 128 "http://bench-laravel-fibers:8080/api/laravel/io"
 
 echo "=== Runtime Live Stats (Rust Fibers Laravel) ==="
-docker run --rm --network "${NET_NAME}" curlimages/curl:8.11.1 -s "http://bench-laravel-fibers:9090/_runtime/stats"
+docker run --rm --network "${NET_NAME}" curlimages/curl:8.11.1 -s "http://bench-laravel-fibers:9090/_oxide/stats"
 echo ""
 echo "Done! Async I/O results saved to ${RESULTS_DIR}"

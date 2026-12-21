@@ -88,7 +88,7 @@ jobs:
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.description=High-performance Rust + embedded ZTS libphp ${{ matrix.php }} runtime
+            org.opencontainers.image.description=OxidePHP — High-performance Rust + embedded ZTS libphp ${{ matrix.php }} runtime
           outputs: type=image,name=${{ needs.prepare.outputs.image_name }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=release-php-${{ matrix.php }}-${{ matrix.arch }}
           cache-to: type=gha,scope=release-php-${{ matrix.php }}-${{ matrix.arch }},mode=max

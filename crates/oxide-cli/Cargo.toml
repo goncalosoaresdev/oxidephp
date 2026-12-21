@@ -1,6 +1,6 @@
 [package]
-name = "runtime-cli"
-description = "CLI entrypoint for rust-php-runtime (Rust + embedded ZTS libphp HTTP server)"
+name = "oxide-cli"
+description = "CLI entrypoint for OxidePHP (Rust + embedded ZTS libphp HTTP server)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,15 +8,15 @@ repository.workspace = true
 homepage.workspace = true
 
 [[bin]]
-name = "runtime"
+name = "oxidephp"
 path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
 mimalloc.workspace = true
-runtime-http = { path = "../runtime-http" }
-runtime-php = { path = "../runtime-php" }
+oxide-http = { path = "../oxide-http" }
+oxide-php = { path = "../oxide-php" }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

@@ -11,7 +11,7 @@ $bootedAt = microtime(true);
 $counter = 0;
 
 $largePayload = json_encode([
-    'runtime' => 'rust-php',
+    'runtime' => 'oxidephp',
     'records' => array_map(
         static fn (int $i): array => [
             'id' => $i,
@@ -19,7 +19,7 @@ $largePayload = json_encode([
             'name' => "Service Record #{$i}",
             'region' => ($i % 2 === 0) ? 'us-east-1' : 'eu-west-1',
             'status' => ($i % 5 === 0) ? 'degraded' : 'healthy',
-            'tags' => ['docker', 'linux', 'php', 'rust-runtime'],
+            'tags' => ['docker', 'linux', 'php', 'oxidephp'],
         ],
         range(1, 50)
     ),
@@ -36,7 +36,7 @@ $handler = static function (array $req) use ($bootedAt, &$counter, $largePayload
                 'content-type' => 'application/json',
             ],
             'body' => json_encode([
-                'runtime' => 'rust-php',
+                'runtime' => 'oxidephp',
                 'php_version' => PHP_VERSION,
                 'path' => $path,
                 'method' => $req['method'],
@@ -59,7 +59,7 @@ $handler = static function (array $req) use ($bootedAt, &$counter, $largePayload
         return [
             'status' => 200,
             'headers' => ['content-type' => 'application/json'],
-            'body' => json_encode(['runtime' => 'rust-php', 'sum' => $sum], JSON_THROW_ON_ERROR),
+            'body' => json_encode(['runtime' => 'oxidephp', 'sum' => $sum], JSON_THROW_ON_ERROR),
         ];
     }
 
@@ -86,14 +86,14 @@ $handler = static function (array $req) use ($bootedAt, &$counter, $largePayload
         ];
     }
 
-    // Native chunked/SSE streaming directly from PHP into Hyper via runtime_stream_chunk()
+    // Native chunked/SSE streaming directly from PHP into Hyper via oxide_stream_chunk()
     if ($path === '/api/stream') {
-        runtime_stream_start(200, [
+        oxide_stream_start(200, [
             'content-type' => 'text/event-stream',
             'cache-control' => 'no-cache',
         ]);
         for ($i = 1; $i <= 8; $i++) {
-            if (!runtime_stream_chunk("event: tick\ndata: {\"chunk\":{$i},\"runtime\":\"rust-php\"}\n\n")) {
+            if (!oxide_stream_chunk("event: tick\ndata: {\"chunk\":{$i},\"runtime\":\"oxidephp\"}\n\n")) {
                 break;
             }
         }
@@ -107,6 +107,6 @@ $handler = static function (array $req) use ($bootedAt, &$counter, $largePayload
     ];
 };
 
-while (runtime_handle_request($handler)) {
+while (oxide_handle_request($handler)) {
     // Keep serving requests
 }

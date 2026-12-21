@@ -1,21 +1,21 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/runtime-php-sys",
-    "crates/runtime-php",
-    "crates/runtime-http",
-    "crates/runtime-cli",
+    "crates/oxide-php-sys",
+    "crates/oxide-php",
+    "crates/oxide-http",
+    "crates/oxide-cli",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-authors = ["Gonçalo Soares", "rust-php-runtime contributors"]
-repository = "https://github.com/goncalosoaresdev/rust-php-runtime"
-homepage = "https://github.com/goncalosoaresdev/rust-php-runtime"
+authors = ["Gonçalo Soares", "OxidePHP contributors"]
+repository = "https://github.com/goncalosoaresdev/oxidephp"
+homepage = "https://github.com/goncalosoaresdev/oxidephp"
 readme = "README.md"
-keywords = ["php", "laravel", "http", "runtime", "libphp"]
+keywords = ["php", "laravel", "http", "oxidephp", "libphp"]
 categories = ["web-programming::http-server"]
 
 [workspace.dependencies]

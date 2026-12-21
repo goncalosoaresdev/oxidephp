@@ -3,27 +3,27 @@
 declare(strict_types=1);
 
 /**
- * Pure-PHP 8.4 Fiber + Tokio Async I/O Worker.
- * Multiplexes up to RUNTIME_MAX_FIBERS concurrent requests on a single ZTS OS thread,
+ * Pure-PHP Fiber + Tokio Async I/O Worker for OxidePHP.
+ * Multiplexes up to OXIDE_MAX_FIBERS concurrent requests on a single ZTS OS thread,
  * suspending Fibers on non-blocking Tokio HTTP/2 (reqwest) and timer I/O.
  */
 
-$maxFibers = max(1, (int) (getenv('RUNTIME_MAX_FIBERS') ?: 64));
+$maxFibers = max(1, (int) (getenv('OXIDE_MAX_FIBERS') ?: 64));
 $upstreamUrl = getenv('UPSTREAM_URL') ?: 'http://mock-upstream:9000/users/42';
-$exposeErrors = in_array(strtolower((string) (getenv('RUNTIME_EXPOSE_ERRORS') ?: 'false')), ['1', 'true', 'yes'], true);
+$exposeErrors = in_array(strtolower((string) (getenv('OXIDE_EXPOSE_ERRORS') ?: 'false')), ['1', 'true', 'yes'], true);
 
-function runtime_async_sleep(int $ms): void
+function oxide_async_sleep(int $ms): void
 {
-    $opId = runtime_submit_sleep($ms);
+    $opId = oxide_submit_sleep($ms);
     if ($opId <= 0) {
         throw new \RuntimeException('Async I/O queue saturated');
     }
     Fiber::suspend($opId);
 }
 
-function runtime_async_http(string $method, string $url, array $headers = [], string $body = ''): array
+function oxide_async_http(string $method, string $url, array $headers = [], string $body = ''): array
 {
-    $opId = runtime_submit_http($method, $url, $headers, $body);
+    $opId = oxide_submit_http($method, $url, $headers, $body);
     if ($opId <= 0) {
         throw new \RuntimeException('Async I/O queue saturated');
     }
@@ -42,20 +42,20 @@ $handler = static function (array $req) use ($upstreamUrl): array {
     $path = $req['path'];
 
     if ($path === '/api/io/http') {
-        $up = runtime_async_http('GET', $upstreamUrl);
+        $up = oxide_async_http('GET', $upstreamUrl);
         return [
             'status' => 200,
             'headers' => ['content-type' => 'application/json'],
-            'body' => '{"runtime":"rust-php-fibers","upstream_status":' . $up['status'] . ',"upstream":' . $up['body'] . '}',
+            'body' => '{"runtime":"oxidephp-fibers","upstream_status":' . $up['status'] . ',"upstream":' . $up['body'] . '}',
         ];
     }
 
     if ($path === '/api/io/sleep') {
-        runtime_async_sleep(20);
+        oxide_async_sleep(20);
         return [
             'status' => 200,
             'headers' => ['content-type' => 'application/json'],
-            'body' => '{"runtime":"rust-php-fibers","slept_ms":20}',
+            'body' => '{"runtime":"oxidephp-fibers","slept_ms":20}',
         ];
     }
 
@@ -70,7 +70,7 @@ $handler = static function (array $req) use ($upstreamUrl): array {
 $waiting = [];
 $activeCount = 0;
 
-while (($event = runtime_poll_event($activeCount, $maxFibers)) !== null) {
+while (($event = oxide_poll_event($activeCount, $maxFibers)) !== null) {
     if ($event['type'] === 'request') {
         $reqId = (int) $event['req_id'];
         $fiber = new Fiber($handler);
@@ -81,7 +81,7 @@ while (($event = runtime_poll_event($activeCount, $maxFibers)) !== null) {
             if ($fiber->isTerminated()) {
                 $resp = $fiber->getReturn();
                 $activeCount--;
-                runtime_finish_request(
+                oxide_finish_request(
                     $reqId,
                     (int) ($resp['status'] ?? 200),
                     (array) ($resp['headers'] ?? []),
@@ -93,7 +93,7 @@ while (($event = runtime_poll_event($activeCount, $maxFibers)) !== null) {
         } catch (\Throwable $e) {
             error_log(sprintf('Fiber request error: Uncaught %s: %s in %s:%d', $e::class, $e->getMessage(), $e->getFile(), $e->getLine()));
             $activeCount--;
-            runtime_finish_request(
+            oxide_finish_request(
                 $reqId,
                 500,
                 ['content-type' => 'text/plain; charset=utf-8'],
@@ -115,7 +115,7 @@ while (($event = runtime_poll_event($activeCount, $maxFibers)) !== null) {
             if ($fiber->isTerminated()) {
                 $resp = $fiber->getReturn();
                 $activeCount--;
-                runtime_finish_request(
+                oxide_finish_request(
                     $reqId,
                     (int) ($resp['status'] ?? 200),
                     (array) ($resp['headers'] ?? []),
@@ -127,7 +127,7 @@ while (($event = runtime_poll_event($activeCount, $maxFibers)) !== null) {
         } catch (\Throwable $e) {
             error_log(sprintf('Fiber request error: Uncaught %s: %s in %s:%d', $e::class, $e->getMessage(), $e->getFile(), $e->getLine()));
             $activeCount--;
-            runtime_finish_request(
+            oxide_finish_request(
                 $reqId,
                 500,
                 ['content-type' => 'text/plain; charset=utf-8'],

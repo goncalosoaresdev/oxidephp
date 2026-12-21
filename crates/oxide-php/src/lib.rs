@@ -4,7 +4,7 @@ use bytes::{Bytes, BytesMut};
 use crossbeam_channel::{bounded, select, Receiver, Sender};
 use http::{HeaderName, HeaderValue};
 use parking_lot::Mutex;
-use runtime_php_sys::{
+use oxide_php_sys::{
     runtime_php_init, runtime_php_run_worker, runtime_php_shutdown, runtime_php_version,
     RuntimeCRequest, RuntimeEvent, RuntimeHeader, RuntimeRustCallbacks, RuntimeUploadedFile,
     RuntimeWorkerOptions, RUNTIME_AFTER_CONTINUE, RUNTIME_AFTER_GC, RUNTIME_AFTER_RECYCLE,
@@ -272,7 +272,7 @@ fn write_upload_temp_file(data: &[u8]) -> std::io::Result<PathBuf> {
     let dir = std::env::temp_dir();
     for _ in 0..8 {
         let seq = UPLOAD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!("runtime-upload-{pid}-{seq}.tmp"));
+        let path = dir.join(format!("oxide-upload-{pid}-{seq}.tmp"));
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
