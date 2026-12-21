@@ -2,7 +2,7 @@ use anyhow::{anyhow, Context, Result};
 use arc_swap::ArcSwapOption;
 use bytes::{Bytes, BytesMut};
 use crossbeam_channel::{bounded, select, Receiver, Sender};
-use http::{HeaderName, HeaderValue};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Uri};
 use parking_lot::Mutex;
 use oxide_php_sys::{
     runtime_php_init, runtime_php_run_worker, runtime_php_shutdown, runtime_php_version,
@@ -87,35 +87,34 @@ pub fn detect_container_cpus() -> usize {
 
 #[derive(Debug, Clone)]
 pub struct PhpRequest {
-    pub method: String,
-    pub uri: String,
-    pub path: String,
-    pub query: String,
+    pub method: Method,
+    pub uri: Uri,
     pub body: Bytes,
     pub remote_addr: Arc<str>,
-    pub headers: Vec<(String, String)>,
+    pub headers: Arc<HeaderMap>,
 }
 
 #[inline]
 fn static_cgi_header_key(name: &str) -> Option<&'static str> {
-    match name.len() {
-        4 if name.eq_ignore_ascii_case("host") => Some("HTTP_HOST"),
-        6 if name.eq_ignore_ascii_case("accept") => Some("HTTP_ACCEPT"),
-        6 if name.eq_ignore_ascii_case("cookie") => Some("HTTP_COOKIE"),
-        6 if name.eq_ignore_ascii_case("origin") => Some("HTTP_ORIGIN"),
-        7 if name.eq_ignore_ascii_case("referer") => Some("HTTP_REFERER"),
-        10 if name.eq_ignore_ascii_case("user-agent") => Some("HTTP_USER_AGENT"),
-        10 if name.eq_ignore_ascii_case("connection") => Some("HTTP_CONNECTION"),
-        12 if name.eq_ignore_ascii_case("x-request-id") => Some("HTTP_X_REQUEST_ID"),
-        13 if name.eq_ignore_ascii_case("authorization") => Some("HTTP_AUTHORIZATION"),
-        13 if name.eq_ignore_ascii_case("cache-control") => Some("HTTP_CACHE_CONTROL"),
-        13 if name.eq_ignore_ascii_case("if-none-match") => Some("HTTP_IF_NONE_MATCH"),
-        15 if name.eq_ignore_ascii_case("accept-encoding") => Some("HTTP_ACCEPT_ENCODING"),
-        15 if name.eq_ignore_ascii_case("accept-language") => Some("HTTP_ACCEPT_LANGUAGE"),
-        15 if name.eq_ignore_ascii_case("x-forwarded-for") => Some("HTTP_X_FORWARDED_FOR"),
-        16 if name.eq_ignore_ascii_case("x-forwarded-host") => Some("HTTP_X_FORWARDED_HOST"),
-        16 if name.eq_ignore_ascii_case("x-requested-with") => Some("HTTP_X_REQUESTED_WITH"),
-        17 if name.eq_ignore_ascii_case("x-forwarded-proto") => Some("HTTP_X_FORWARDED_PROTO"),
+    // http::HeaderName::as_str() is guaranteed lowercase ASCII, enabling exact byte matches.
+    match name {
+        "host" => Some("HTTP_HOST"),
+        "accept" => Some("HTTP_ACCEPT"),
+        "cookie" => Some("HTTP_COOKIE"),
+        "origin" => Some("HTTP_ORIGIN"),
+        "referer" => Some("HTTP_REFERER"),
+        "user-agent" => Some("HTTP_USER_AGENT"),
+        "connection" => Some("HTTP_CONNECTION"),
+        "x-request-id" => Some("HTTP_X_REQUEST_ID"),
+        "authorization" => Some("HTTP_AUTHORIZATION"),
+        "cache-control" => Some("HTTP_CACHE_CONTROL"),
+        "if-none-match" => Some("HTTP_IF_NONE_MATCH"),
+        "accept-encoding" => Some("HTTP_ACCEPT_ENCODING"),
+        "accept-language" => Some("HTTP_ACCEPT_LANGUAGE"),
+        "x-forwarded-for" => Some("HTTP_X_FORWARDED_FOR"),
+        "x-forwarded-host" => Some("HTTP_X_FORWARDED_HOST"),
+        "x-requested-with" => Some("HTTP_X_REQUESTED_WITH"),
+        "x-forwarded-proto" => Some("HTTP_X_FORWARDED_PROTO"),
         _ => None,
     }
 }
@@ -958,16 +957,31 @@ fn populate_c_request(
     c_uploaded_files: &mut Vec<RuntimeUploadedFile>,
     out: &mut RuntimeCRequest,
 ) {
-    fill_c_headers(&req.headers, c_headers);
+    c_headers.clear();
+    c_headers.reserve(req.headers.len());
+    for (name, value) in req.headers.iter() {
+        if let Ok(v) = value.to_str() {
+            push_c_header(c_headers, name.as_str(), v);
+        }
+    }
 
-    out.method = req.method.as_ptr() as *const c_char;
-    out.method_len = req.method.len();
-    out.uri = req.uri.as_ptr() as *const c_char;
-    out.uri_len = req.uri.len();
-    out.path = req.path.as_ptr() as *const c_char;
-    out.path_len = req.path.len();
-    out.query = req.query.as_ptr() as *const c_char;
-    out.query_len = req.query.len();
+    let method_str = req.method.as_str();
+    let path_str = req.uri.path();
+    let query_str = req.uri.query().unwrap_or("");
+    let uri_str = req
+        .uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or(path_str);
+
+    out.method = method_str.as_ptr() as *const c_char;
+    out.method_len = method_str.len();
+    out.uri = uri_str.as_ptr() as *const c_char;
+    out.uri_len = uri_str.len();
+    out.path = path_str.as_ptr() as *const c_char;
+    out.path_len = path_str.len();
+    out.query = query_str.as_ptr() as *const c_char;
+    out.query_len = query_str.len();
     out.body = req.body.as_ptr() as *const c_char;
     out.body_len = req.body.len();
     out.remote_addr = req.remote_addr.as_ptr() as *const c_char;
@@ -1000,21 +1014,23 @@ fn populate_c_request(
     // never reallocates while we store pointers into c_server_vars in Pass 2.
     let mut host_header: Option<&str> = None;
     let mut forwarded_https = false;
-    for (name, value) in &req.headers {
-        if name.eq_ignore_ascii_case("host") {
-            host_header = Some(value.as_str());
-        } else if name.eq_ignore_ascii_case("x-forwarded-proto")
-            && value.trim().eq_ignore_ascii_case("https")
-        {
+    for (name, value) in req.headers.iter() {
+        let Ok(v) = value.to_str() else {
+            continue;
+        };
+        let n = name.as_str();
+        if *name == http::header::HOST {
+            host_header = Some(v);
+        } else if n == "x-forwarded-proto" && v.trim().eq_ignore_ascii_case("https") {
             forwarded_https = true;
         }
-        if !name.eq_ignore_ascii_case("content-type")
-            && !name.eq_ignore_ascii_case("content-length")
-            && static_cgi_header_key(name).is_none()
+        if *name != http::header::CONTENT_TYPE
+            && *name != http::header::CONTENT_LENGTH
+            && static_cgi_header_key(n).is_none()
         {
-            let mut key = String::with_capacity(5 + name.len());
+            let mut key = String::with_capacity(5 + n.len());
             key.push_str("HTTP_");
-            for b in name.bytes() {
+            for b in n.bytes() {
                 if b == b'-' {
                     key.push('_');
                 } else {
@@ -1030,10 +1046,10 @@ fn populate_c_request(
         .unwrap_or(("localhost", "8080"));
 
     c_server_vars.reserve(req.headers.len() + 12);
-    push_c_header(c_server_vars, "REQUEST_METHOD", &req.method);
-    push_c_header(c_server_vars, "REQUEST_URI", &req.uri);
-    push_c_header(c_server_vars, "PATH_INFO", &req.path);
-    push_c_header(c_server_vars, "QUERY_STRING", &req.query);
+    push_c_header(c_server_vars, "REQUEST_METHOD", method_str);
+    push_c_header(c_server_vars, "REQUEST_URI", uri_str);
+    push_c_header(c_server_vars, "PATH_INFO", path_str);
+    push_c_header(c_server_vars, "QUERY_STRING", query_str);
     push_c_header(c_server_vars, "REMOTE_ADDR", &req.remote_addr);
     push_c_header(c_server_vars, "SERVER_PROTOCOL", "HTTP/1.1");
     push_c_header(c_server_vars, "SERVER_NAME", server_name);
@@ -1046,36 +1062,39 @@ fn populate_c_request(
     let mut multipart_boundary: Option<String> = None;
     let mut custom_idx = 0usize;
 
-    for (name, value) in &req.headers {
-        if name.eq_ignore_ascii_case("host") {
+    for (name, value) in req.headers.iter() {
+        let Ok(v) = value.to_str() else {
+            continue;
+        };
+        let n = name.as_str();
+        if *name == http::header::HOST {
             has_host = true;
-            push_c_header(c_server_vars, "HTTP_HOST", value);
-        } else if name.eq_ignore_ascii_case("content-type") {
-            if value.len() >= 33
-                && value.as_bytes()[..33]
-                    .eq_ignore_ascii_case(b"application/x-www-form-urlencoded")
+            push_c_header(c_server_vars, "HTTP_HOST", v);
+        } else if *name == http::header::CONTENT_TYPE {
+            if v.len() >= 33
+                && v.as_bytes()[..33].eq_ignore_ascii_case(b"application/x-www-form-urlencoded")
             {
                 is_form_urlencoded = true;
-            } else if value.len() >= 19
-                && value.as_bytes()[..19].eq_ignore_ascii_case(b"multipart/form-data")
+            } else if v.len() >= 19
+                && v.as_bytes()[..19].eq_ignore_ascii_case(b"multipart/form-data")
             {
-                multipart_boundary = extract_multipart_boundary(value);
+                multipart_boundary = extract_multipart_boundary(v);
             }
-            push_c_header(c_server_vars, "CONTENT_TYPE", value);
-            push_c_header(c_server_vars, "HTTP_CONTENT_TYPE", value);
-        } else if name.eq_ignore_ascii_case("content-length") {
-            push_c_header(c_server_vars, "CONTENT_LENGTH", value);
-            push_c_header(c_server_vars, "HTTP_CONTENT_LENGTH", value);
+            push_c_header(c_server_vars, "CONTENT_TYPE", v);
+            push_c_header(c_server_vars, "HTTP_CONTENT_TYPE", v);
+        } else if *name == http::header::CONTENT_LENGTH {
+            push_c_header(c_server_vars, "CONTENT_LENGTH", v);
+            push_c_header(c_server_vars, "HTTP_CONTENT_LENGTH", v);
         } else {
-            if name.eq_ignore_ascii_case("cookie") {
-                parse_cookies(value, cookies);
+            if *name == http::header::COOKIE {
+                parse_cookies(v, cookies);
             }
-            if let Some(static_key) = static_cgi_header_key(name) {
-                push_c_header(c_server_vars, static_key, value);
+            if let Some(static_key) = static_cgi_header_key(n) {
+                push_c_header(c_server_vars, static_key, v);
             } else {
                 let owned_key = &owned_header_keys[custom_idx];
                 custom_idx += 1;
-                push_c_header(c_server_vars, owned_key, value);
+                push_c_header(c_server_vars, owned_key, v);
             }
         }
     }
@@ -1084,8 +1103,8 @@ fn populate_c_request(
         push_c_header(c_server_vars, "HTTP_HOST", "localhost");
     }
 
-    if !req.query.is_empty() {
-        parse_urlencoded(&req.query, query_params);
+    if !query_str.is_empty() {
+        parse_urlencoded(query_str, query_params);
     }
 
     if let Some(boundary) = multipart_boundary {
@@ -1773,22 +1792,23 @@ mod tests {
 
     #[test]
     fn test_lazy_laravel_hydration_and_skip_mode() {
+        let mut headers = HeaderMap::new();
+        headers.insert(http::header::HOST, HeaderValue::from_static("api.example.com"));
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/x-www-form-urlencoded"),
+        );
+        headers.insert(http::header::COOKIE, HeaderValue::from_static("sid=xyz"));
+        headers.insert(
+            HeaderName::from_static("x-custom-header"),
+            HeaderValue::from_static("val"),
+        );
         let req = PhpRequest {
-            method: "POST".to_string(),
-            uri: "/users?page=2&q=rust+php".to_string(),
-            path: "/users".to_string(),
-            query: "page=2&q=rust+php".to_string(),
+            method: Method::POST,
+            uri: "/users?page=2&q=rust+php".parse().unwrap(),
             body: Bytes::from_static(b"name=Alice+Smith&role=admin"),
             remote_addr: Arc::from("10.0.0.5"),
-            headers: vec![
-                ("host".to_string(), "api.example.com".to_string()),
-                (
-                    "content-type".to_string(),
-                    "application/x-www-form-urlencoded".to_string(),
-                ),
-                ("cookie".to_string(), "sid=xyz".to_string()),
-                ("x-custom-header".to_string(), "val".to_string()),
-            ],
+            headers: Arc::new(headers),
         };
 
         let mut owned_header_keys = Vec::new();

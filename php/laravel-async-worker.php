@@ -147,7 +147,16 @@ $releaseSandbox = static function (array $ctx) use (&$sandboxPool, $defaultLocal
     }
     if ($app->resolved('session')) {
         $session = $app->make('session');
-        if (method_exists($session, 'driver')) {
+        if (method_exists($session, 'getDrivers')) {
+            foreach ($session->getDrivers() as $store) {
+                if (method_exists($store, 'flush')) {
+                    $store->flush();
+                }
+                if (method_exists($store, 'setId')) {
+                    $store->setId(null);
+                }
+            }
+        } elseif (method_exists($session, 'driver')) {
             $store = $session->driver();
             if (method_exists($store, 'flush')) {
                 $store->flush();

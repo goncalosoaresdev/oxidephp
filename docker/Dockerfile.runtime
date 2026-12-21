@@ -183,6 +183,9 @@ RUN ldconfig \
         echo "date.timezone=UTC"; \
         echo "upload_max_filesize=64M"; \
         echo "post_max_size=64M"; \
+        echo "realpath_cache_size=16M"; \
+        echo "realpath_cache_ttl=600"; \
+        echo "zend.assertions=-1"; \
     } > /usr/local/etc/php/conf.d/10-oxide.ini \
     && echo "extension=redis.so" > /usr/local/etc/php/conf.d/20-redis.ini \
     && { \
@@ -192,8 +195,8 @@ RUN ldconfig \
         echo "opcache.enable=1"; \
         echo "opcache.enable_cli=1"; \
         echo "opcache.validate_timestamps=0"; \
-        echo "opcache.memory_consumption=128"; \
-        echo "opcache.interned_strings_buffer=16"; \
+        echo "opcache.memory_consumption=192"; \
+        echo "opcache.interned_strings_buffer=32"; \
         echo "opcache.max_accelerated_files=20000"; \
         echo "opcache.jit=tracing"; \
         echo "opcache.jit_buffer_size=64M"; \
