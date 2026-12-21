@@ -144,6 +144,16 @@ struct Cli {
     #[arg(long, env = "OXIDE_TRUSTED_PROXIES", value_delimiter = ',')]
     trusted_proxies: Vec<String>,
 
+    /// Opt-in oxide-gateway integration mode: emits in-band X-Oxide-Load / X-Oxide-Draining
+    /// telemetry headers, passes through PHP X-Oxide-Cache/Purge-Tags, and clamps PHP timeouts
+    /// to incoming X-Oxide-Deadline-Ms (disabled by default for standalone deployments).
+    #[arg(long, env = "OXIDE_GATEWAY_MODE", default_value_t = false)]
+    gateway_mode: bool,
+
+    /// Optional Unix Domain Socket path to also serve HTTP/1.1 & h2c on (e.g. /run/oxide/app.sock)
+    #[arg(long, env = "OXIDE_UNIX_SOCKET")]
+    unix_socket: Option<PathBuf>,
+
     /// Run as a pure-Tokio delayed mock upstream server (milliseconds) instead of PHP runtime
     #[arg(long, env = "OXIDE_MOCK_UPSTREAM_DELAY_MS")]
     mock_upstream_delay_ms: Option<u64>,
@@ -301,9 +311,9 @@ fn main() -> Result<()> {
 
     // Fail-fast validation before booting embedded libphp workers
     let amqp_consumer_cfg = if effective_mode == RuntimeMode::Amqp {
-        let url = amqp_url.clone().ok_or_else(|| {
-            anyhow!("AMQP mode requires --amqp-url / OXIDE_AMQP_URL to be set")
-        })?;
+        let url = amqp_url
+            .clone()
+            .ok_or_else(|| anyhow!("AMQP mode requires --amqp-url / OXIDE_AMQP_URL to be set"))?;
         validate_amqp_url(&url)?;
         if amqp_queues.is_empty() {
             return Err(anyhow!(
@@ -437,6 +447,8 @@ fn main() -> Result<()> {
             max_connections: cli.max_connections,
             access_log,
             trusted_proxies,
+            gateway_mode: cli.gateway_mode,
+            unix_socket: cli.unix_socket,
         };
 
         let res = oxide_http::serve_with_shutdown(pool, http_config, shutdown_signal).await;

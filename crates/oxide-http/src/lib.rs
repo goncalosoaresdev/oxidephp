@@ -28,6 +28,8 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+#[cfg(unix)]
+use tokio::net::UnixListener;
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{mpsc, watch, Semaphore};
 use tracing::{error, info, warn};
@@ -42,6 +44,11 @@ const STATIC_CACHE_TTL_SECS: u64 = 5;
 
 const X_REQUEST_ID_NAME: HeaderName = HeaderName::from_static("x-request-id");
 const X_OXIDE_CACHE_NAME: HeaderName = HeaderName::from_static("x-oxide-cache");
+const X_OXIDE_LOAD_NAME: HeaderName = HeaderName::from_static("x-oxide-load");
+const X_OXIDE_DRAINING_NAME: HeaderName = HeaderName::from_static("x-oxide-draining");
+const X_OXIDE_DEADLINE_MS_NAME: HeaderName = HeaderName::from_static("x-oxide-deadline-ms");
+const X_OXIDE_CACHE_TAGS_NAME: HeaderName = HeaderName::from_static("x-oxide-cache-tags");
+const X_OXIDE_PURGE_TAGS_NAME: HeaderName = HeaderName::from_static("x-oxide-purge-tags");
 const X_FORWARDED_FOR_NAME: HeaderName = HeaderName::from_static("x-forwarded-for");
 const TRACEPARENT_NAME: HeaderName = HeaderName::from_static("traceparent");
 
@@ -116,8 +123,14 @@ impl TrustedProxies {
                 cidrs.push(IpCidr::from_v4(Ipv4Addr::new(172, 16, 0, 0), 12));
                 cidrs.push(IpCidr::from_v4(Ipv4Addr::new(192, 168, 0, 0), 16));
                 cidrs.push(IpCidr::from_v6(Ipv6Addr::LOCALHOST, 128));
-                cidrs.push(IpCidr::from_v6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7));
-                cidrs.push(IpCidr::from_v6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10));
+                cidrs.push(IpCidr::from_v6(
+                    Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0),
+                    7,
+                ));
+                cidrs.push(IpCidr::from_v6(
+                    Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0),
+                    10,
+                ));
                 continue;
             }
             if let Some((ip_part, prefix_part)) = s.split_once('/') {
@@ -367,9 +380,7 @@ impl RequestLatencyHistogram {
 
 #[inline]
 fn is_valid_request_id(raw: &str) -> bool {
-    !raw.is_empty()
-        && raw.len() <= 128
-        && raw.bytes().all(|b| (0x21..=0x7E).contains(&b))
+    !raw.is_empty() && raw.len() <= 128 && raw.bytes().all(|b| (0x21..=0x7E).contains(&b))
 }
 
 #[inline]
@@ -471,6 +482,12 @@ pub struct HttpServerConfig {
     pub max_connections: usize,
     pub access_log: AccessLogMode,
     pub trusted_proxies: TrustedProxies,
+    /// Opt-in `oxide-gateway` integration mode (default `false` so standalone OxidePHP never
+    /// emits internal `X-Oxide-Load`/`X-Oxide-Draining` headers or trusts external `X-Oxide-Deadline-Ms`).
+    pub gateway_mode: bool,
+    /// Optional Unix Domain Socket listener path (e.g. `/run/oxide/app.sock`) for zero-TCP
+    /// sidecar / local proxy deployments.
+    pub unix_socket: Option<PathBuf>,
 }
 
 impl Default for HttpServerConfig {
@@ -491,6 +508,8 @@ impl Default for HttpServerConfig {
             max_connections: 4096,
             access_log: AccessLogMode::Errors,
             trusted_proxies: TrustedProxies::default(),
+            gateway_mode: false,
+            unix_socket: None,
         }
     }
 }
@@ -801,10 +820,10 @@ impl ShutdownSignal {
         #[cfg(unix)]
         {
             use tokio::signal::unix::{signal, SignalKind};
-            let sigint = signal(SignalKind::interrupt())
-                .context("Failed to install SIGINT handler")?;
-            let sigterm = signal(SignalKind::terminate())
-                .context("Failed to install SIGTERM handler")?;
+            let sigint =
+                signal(SignalKind::interrupt()).context("Failed to install SIGINT handler")?;
+            let sigterm =
+                signal(SignalKind::terminate()).context("Failed to install SIGTERM handler")?;
             Ok(Self { sigint, sigterm })
         }
         #[cfg(not(unix))]
@@ -932,8 +951,10 @@ pub async fn serve_with_shutdown(
 
     info!(
         listen = %local_addr,
+        unix_socket = ?config.unix_socket,
         admin_listen = ?config.admin_listen_addr,
         expose_stats_on_main = config.expose_stats_on_main,
+        gateway_mode = config.gateway_mode,
         max_connections = config.max_connections,
         max_body_bytes = config.max_body_bytes,
         header_read_timeout_secs = config.header_read_timeout_secs,
@@ -960,6 +981,7 @@ pub async fn serve_with_shutdown(
         .http2()
         .timer(TokioTimer::new())
         .adaptive_window(true)
+        .max_frame_size(Some(64 * 1024))
         .max_concurrent_streams(Some(256))
         .max_header_list_size(64 * 1024)
         .keep_alive_interval(Some(Duration::from_secs(30)))
@@ -968,6 +990,87 @@ pub async fn serve_with_shutdown(
 
     let graceful = GracefulShutdown::new();
     let conn_limiter = Arc::new(Semaphore::new(config.max_connections.max(1)));
+
+    // Optional Unix Domain Socket listener (zero-TCP sidecar / local proxy transport)
+    #[cfg(unix)]
+    let uds_handle = if let Some(ref sock_path) = config.unix_socket {
+        if let Some(parent) = sock_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let _ = std::fs::remove_file(sock_path);
+        let uds_listener = UnixListener::bind(sock_path).with_context(|| {
+            format!(
+                "Failed to bind Unix Domain Socket listener on {}",
+                sock_path.display()
+            )
+        })?;
+        info!(unix_socket = %sock_path.display(), "Unix Domain Socket listener ready");
+        let uds_state = Arc::clone(&state);
+        let uds_builder = Arc::clone(&builder);
+        let uds_limiter = Arc::clone(&conn_limiter);
+        let mut uds_shutdown = admin_shutdown_tx.subscribe();
+        let uds_drain_secs = config.drain_timeout_secs;
+        let sock_cleanup = sock_path.clone();
+        Some(tokio::spawn(async move {
+            let uds_graceful = GracefulShutdown::new();
+            let peer_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+            let peer_str: Arc<str> = Arc::from("127.0.0.1");
+            loop {
+                let permit = tokio::select! {
+                    _ = uds_shutdown.changed() => break,
+                    p = Arc::clone(&uds_limiter).acquire_owned() => match p {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    }
+                };
+                let accepted = tokio::select! {
+                    _ = uds_shutdown.changed() => {
+                        drop(permit);
+                        break;
+                    }
+                    res = uds_listener.accept() => res,
+                };
+                let (stream, _) = match accepted {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        drop(permit);
+                        warn!(error = %e, "Failed to accept Unix socket connection");
+                        continue;
+                    }
+                };
+                let io = TokioIo::new(stream);
+                let st = Arc::clone(&uds_state);
+                let conn_guard = ActiveConnGuard::enter(Arc::clone(&uds_state));
+                let b = Arc::clone(&uds_builder);
+                let w = uds_graceful.watcher();
+                let ip_str = Arc::clone(&peer_str);
+                tokio::spawn(async move {
+                    let _p = permit;
+                    let _g = conn_guard;
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let st_inner = Arc::clone(&st);
+                        let ip_inner = Arc::clone(&ip_str);
+                        async move { handle_request(st_inner, req, peer_ip, ip_inner).await }
+                    });
+                    let conn = b.serve_connection(io, svc);
+                    if let Err(err) = w.watch(conn).await {
+                        let msg = err.to_string();
+                        if !msg.contains("connection closed") && !msg.contains("reset by peer") {
+                            warn!(error = %err, "UDS HTTP connection error");
+                        }
+                    }
+                });
+            }
+            let _ =
+                tokio::time::timeout(Duration::from_secs(uds_drain_secs), uds_graceful.shutdown())
+                    .await;
+            let _ = std::fs::remove_file(&sock_cleanup);
+        }))
+    } else {
+        None
+    };
 
     loop {
         let permit = match Arc::clone(&conn_limiter).try_acquire_owned() {
@@ -1049,6 +1152,10 @@ pub async fn serve_with_shutdown(
     }
 
     if let Some(handle) = admin_handle {
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+    #[cfg(unix)]
+    if let Some(handle) = uds_handle {
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
     }
 
@@ -1165,12 +1272,18 @@ fn build_healthz_response(
     } else {
         Bytes::from_static(body)
     };
-    Response::builder()
+    let mut builder = Response::builder()
         .status(status)
-        .header(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))
+        .header(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )
         .header(header::CONTENT_LENGTH, content_len)
-        .header("x-powered-by", HeaderValue::from_static("oxidephp"))
-        .body(RuntimeBody::full(resp_body))
+        .header("x-powered-by", HeaderValue::from_static("oxidephp"));
+    if draining && state.config.gateway_mode {
+        builder = builder.header(&X_OXIDE_DRAINING_NAME, HeaderValue::from_static("1"));
+    }
+    builder.body(RuntimeBody::full(resp_body))
 }
 
 fn build_stats_response(state: &ServerState) -> Result<Response<RuntimeBody>, http::Error> {
@@ -1432,10 +1545,11 @@ async fn handle_request(
         None
     };
 
-    let client_ip = state
-        .config
-        .trusted_proxies
-        .resolve_client_ip(peer_ip, &peer_ip_str, req.headers());
+    let client_ip =
+        state
+            .config
+            .trusted_proxies
+            .resolve_client_ip(peer_ip, &peer_ip_str, req.headers());
     let (request_id, req_id_in_headers) = state.resolve_request_id(req.headers());
     let mut res = dispatch_request(
         &state,
@@ -1502,9 +1616,111 @@ async fn handle_request(
         if !resp.headers().contains_key(&X_REQUEST_ID_NAME) {
             resp.headers_mut().insert(X_REQUEST_ID_NAME, request_id);
         }
+
+        apply_gateway_contract_headers(&state, resp.headers_mut());
     }
 
     res
+}
+
+/// Applies optional `oxide-gateway` integration headers on responses when `--gateway-mode`
+/// is enabled, or strips internal surrogate-key tags when running standalone so PHP/Laravel
+/// apps never leak internal headers directly to public clients.
+#[inline]
+fn apply_gateway_contract_headers(state: &ServerState, headers: &mut HeaderMap) {
+    if state.config.gateway_mode {
+        let in_flight = state.in_flight.load(Ordering::Relaxed);
+        let workers = state.pool.active_workers();
+        let mem_mb_x10 = (state.pool.peak_memory_bytes() as u64).saturating_mul(10) / (1024 * 1024);
+        let draining = state.draining.load(Ordering::Relaxed);
+        if let Some(load_hv) = format_oxide_load_header(in_flight, workers, mem_mb_x10, draining) {
+            headers.insert(X_OXIDE_LOAD_NAME, load_hv);
+        }
+        if draining {
+            headers.insert(X_OXIDE_DRAINING_NAME, HeaderValue::from_static("1"));
+        }
+    } else {
+        // Standalone safety: strip any gateway-only surrogate tag headers emitted by PHP
+        headers.remove(&X_OXIDE_CACHE_TAGS_NAME);
+        headers.remove(&X_OXIDE_PURGE_TAGS_NAME);
+    }
+}
+
+/// Formats `in_flight=<n>;workers=<w>;mem_mb=<m.d>;draining=<0|1>` on the stack (zero String alloc).
+#[inline]
+fn format_oxide_load_header(
+    in_flight: usize,
+    workers: usize,
+    mem_mb_x10: u64,
+    draining: bool,
+) -> Option<HeaderValue> {
+    let mut buf = [0u8; 96];
+    let mut pos = 0usize;
+
+    #[inline]
+    fn push_bytes(buf: &mut [u8], pos: &mut usize, b: &[u8]) {
+        let end = *pos + b.len();
+        if end <= buf.len() {
+            buf[*pos..end].copy_from_slice(b);
+            *pos = end;
+        }
+    }
+
+    #[inline]
+    fn push_u64(buf: &mut [u8], pos: &mut usize, mut n: u64) {
+        let mut digits = [0u8; 20];
+        let mut idx = 20;
+        loop {
+            idx -= 1;
+            digits[idx] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        push_bytes(buf, pos, &digits[idx..]);
+    }
+
+    push_bytes(&mut buf, &mut pos, b"in_flight=");
+    push_u64(&mut buf, &mut pos, in_flight as u64);
+    push_bytes(&mut buf, &mut pos, b";workers=");
+    push_u64(&mut buf, &mut pos, workers as u64);
+    push_bytes(&mut buf, &mut pos, b";mem_mb=");
+    push_u64(&mut buf, &mut pos, mem_mb_x10 / 10);
+    push_bytes(&mut buf, &mut pos, b".");
+    push_u64(&mut buf, &mut pos, mem_mb_x10 % 10);
+    if draining {
+        push_bytes(&mut buf, &mut pos, b";draining=1");
+    }
+
+    HeaderValue::from_bytes(&buf[..pos]).ok()
+}
+
+/// Resolves effective PHP execution timeout, clamping to `X-Oxide-Deadline-Ms` ONLY when
+/// `gateway_mode` is enabled (never exceeding `config.request_timeout_secs`).
+#[inline]
+fn resolve_effective_timeout(config: &HttpServerConfig, headers: &HeaderMap) -> Option<Duration> {
+    let base = if config.request_timeout_secs > 0 {
+        Some(Duration::from_secs(config.request_timeout_secs))
+    } else {
+        None
+    };
+    if !config.gateway_mode {
+        return base;
+    }
+    let Some(ms) = headers
+        .get(&X_OXIDE_DEADLINE_MS_NAME)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+    else {
+        return base;
+    };
+    let deadline = Duration::from_millis(ms.max(10));
+    Some(match base {
+        Some(max_dur) => deadline.min(max_dur),
+        None => deadline,
+    })
 }
 
 async fn dispatch_request(
@@ -1538,7 +1754,9 @@ async fn dispatch_request(
                     let range_hdr = if head_only {
                         None
                     } else {
-                        req.headers().get(header::RANGE).and_then(|v| v.to_str().ok())
+                        req.headers()
+                            .get(header::RANGE)
+                            .and_then(|v| v.to_str().ok())
                     };
                     let encoding = if head_only || range_hdr.is_some() {
                         ClientEncoding::Identity
@@ -1580,7 +1798,9 @@ async fn dispatch_request(
         if let Ok(cl_str) = cl_val.to_str() {
             if let Ok(cl) = cl_str.trim().parse::<usize>() {
                 if cl > state.config.max_body_bytes {
-                    state.rejected_body_too_large.fetch_add(1, Ordering::Relaxed);
+                    state
+                        .rejected_body_too_large
+                        .fetch_add(1, Ordering::Relaxed);
                     return Response::builder()
                         .status(StatusCode::PAYLOAD_TOO_LARGE)
                         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
@@ -1637,9 +1857,7 @@ async fn dispatch_request(
     };
 
     if !req_id_in_headers {
-        parts
-            .headers
-            .insert(X_REQUEST_ID_NAME, request_id.clone());
+        parts.headers.insert(X_REQUEST_ID_NAME, request_id.clone());
     }
 
     // Fast-path empty bodies (GET/HEAD/DELETE) without registering a Tokio timer wheel entry
@@ -1652,7 +1870,9 @@ async fn dispatch_request(
             Ok(Ok(collected)) => collected.to_bytes(),
             Ok(Err(err)) => {
                 if err.downcast_ref::<LengthLimitError>().is_some() {
-                    state.rejected_body_too_large.fetch_add(1, Ordering::Relaxed);
+                    state
+                        .rejected_body_too_large
+                        .fetch_add(1, Ordering::Relaxed);
                     return Response::builder()
                         .status(StatusCode::PAYLOAD_TOO_LARGE)
                         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
@@ -1881,14 +2101,14 @@ async fn execute_pool_with_timeout(
     state: &ServerState,
     php_req: PhpRequest,
 ) -> std::result::Result<PhpExecutionOutput, SingleflightError> {
-    if state.config.request_timeout_secs == 0 {
+    let effective_timeout = resolve_effective_timeout(&state.config, &php_req.headers);
+    let Some(timeout) = effective_timeout else {
         return state
             .pool
             .execute(php_req)
             .await
             .map_err(|e| SingleflightError::WorkerFailed(e.to_string()));
-    }
-    let timeout = Duration::from_secs(state.config.request_timeout_secs);
+    };
     match tokio::time::timeout(timeout, state.pool.execute(php_req)).await {
         Ok(Ok(output)) => Ok(output),
         Ok(Err(e)) => Err(SingleflightError::WorkerFailed(e.to_string())),
@@ -2300,7 +2520,11 @@ fn is_compressible(resp: &PhpResponse) -> bool {
     if resp.headers.contains_key(header::CONTENT_ENCODING) {
         return false;
     }
-    match resp.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
+    match resp
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
         Some(ct) => is_compressible_mime(ct),
         None => true,
     }
@@ -2566,7 +2790,9 @@ fn build_static_entry_response(
                     );
                     h.insert(header::CONTENT_LENGTH, content_length_header(e - s));
                     h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-                    if let Ok(cr) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_len}")) {
+                    if let Ok(cr) =
+                        HeaderValue::from_str(&format!("bytes {start}-{end}/{total_len}"))
+                    {
                         h.insert(header::CONTENT_RANGE, cr);
                     }
                     h.insert(
@@ -2752,13 +2978,19 @@ async fn try_serve_static_cached(
             content_type,
             file_len,
             etag,
-        } => (RuntimeBody::full(Bytes::new()), content_type, file_len, etag),
+        } => (
+            RuntimeBody::full(Bytes::new()),
+            content_type,
+            file_len,
+            etag,
+        ),
         StaticLookup::Inline {
             bytes,
             content_type,
             etag,
         } => {
-            let compressible = bytes.len() >= COMPRESS_MIN_BYTES && is_compressible_mime(content_type);
+            let compressible =
+                bytes.len() >= COMPRESS_MIN_BYTES && is_compressible_mime(content_type);
             let content_len = content_length_header(bytes.len());
             let etag_hv = etag.as_deref().and_then(|s| HeaderValue::from_str(s).ok());
             let entry = Arc::new(StaticCachedFile {
@@ -2939,7 +3171,10 @@ mod tests {
         assert!(!is_request_cacheable(&Method::POST, &empty));
 
         let mut with_auth = HeaderMap::new();
-        with_auth.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer abc"));
+        with_auth.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer abc"),
+        );
         assert!(!is_request_cacheable(&Method::GET, &with_auth));
 
         let mut with_cookie = HeaderMap::new();
@@ -3018,7 +3253,10 @@ mod tests {
         }
 
         // s-maxage takes precedence over max-age
-        let smax = make_resp(200, vec![("cache-control", "public, max-age=10, s-maxage=45")]);
+        let smax = make_resp(
+            200,
+            vec![("cache-control", "public, max-age=10, s-maxage=45")],
+        );
         assert_eq!(
             determine_cache_ttl(&smax, false, 30),
             Some(Duration::from_secs(45))
@@ -3047,10 +3285,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_static_serving_blocks_dotfiles_php_and_symlink_escapes() {
-        let base = std::env::temp_dir().join(format!(
-            "runtime_http_static_test_{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("runtime_http_static_test_{}", std::process::id()));
         let public = base.join("public");
         let outside = base.join("secret.txt");
         let _ = fs::remove_dir_all(&base);
@@ -3067,26 +3303,48 @@ mod tests {
         let canon_pub = tokio::fs::canonicalize(&public).await.unwrap();
 
         // Blocked cases
-        assert!(try_serve_static(&canon_pub, "/.env", false, None).await.is_none());
-        assert!(try_serve_static(&canon_pub, "/index.php", false, None).await.is_none());
-        assert!(try_serve_static(&canon_pub, "/../secret.txt", false, None).await.is_none());
+        assert!(try_serve_static(&canon_pub, "/.env", false, None)
+            .await
+            .is_none());
+        assert!(try_serve_static(&canon_pub, "/index.php", false, None)
+            .await
+            .is_none());
+        assert!(try_serve_static(&canon_pub, "/../secret.txt", false, None)
+            .await
+            .is_none());
         #[cfg(unix)]
-        assert!(try_serve_static(&canon_pub, "/escape.txt", false, None).await.is_none());
+        assert!(try_serve_static(&canon_pub, "/escape.txt", false, None)
+            .await
+            .is_none());
 
         // Allowed cases + ETag 304
-        let ok = try_serve_static(&canon_pub, "/hello.txt", false, None).await.unwrap();
+        let ok = try_serve_static(&canon_pub, "/hello.txt", false, None)
+            .await
+            .unwrap();
         assert_eq!(ok.status(), StatusCode::OK);
-        let etag = ok.headers().get(header::ETAG).unwrap().to_str().unwrap().to_string();
-        let not_mod = try_serve_static(&canon_pub, "/hello.txt", false, Some(&etag)).await.unwrap();
+        let etag = ok
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let not_mod = try_serve_static(&canon_pub, "/hello.txt", false, Some(&etag))
+            .await
+            .unwrap();
         assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
 
-        let well_known = try_serve_static(&canon_pub, "/.well-known/acme", false, None).await.unwrap();
+        let well_known = try_serve_static(&canon_pub, "/.well-known/acme", false, None)
+            .await
+            .unwrap();
         assert_eq!(well_known.status(), StatusCode::OK);
 
         // Large file (> 256 KiB) streams cleanly
         let big_bytes = vec![b'A'; (STATIC_INLINE_MAX_BYTES as usize) + 4096];
         fs::write(public.join("big.txt"), &big_bytes).unwrap();
-        let big_resp = try_serve_static(&canon_pub, "/big.txt", false, None).await.unwrap();
+        let big_resp = try_serve_static(&canon_pub, "/big.txt", false, None)
+            .await
+            .unwrap();
         assert_eq!(big_resp.status(), StatusCode::OK);
         assert_eq!(
             big_resp.headers().get(header::CONTENT_LENGTH).unwrap(),
@@ -3203,8 +3461,14 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(zstd_resp.status(), StatusCode::OK);
-        assert_eq!(zstd_resp.headers().get(header::CONTENT_ENCODING).unwrap(), "zstd");
-        assert_eq!(zstd_resp.headers().get(header::VARY).unwrap(), "Accept-Encoding");
+        assert_eq!(
+            zstd_resp.headers().get(header::CONTENT_ENCODING).unwrap(),
+            "zstd"
+        );
+        assert_eq!(
+            zstd_resp.headers().get(header::VARY).unwrap(),
+            "Accept-Encoding"
+        );
         let zstd_bytes = zstd_resp.into_body().collect().await.unwrap().to_bytes();
         assert!(zstd_bytes.len() < css.len());
 
@@ -3219,7 +3483,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(gzip_resp.headers().get(header::CONTENT_ENCODING).unwrap(), "gzip");
+        assert_eq!(
+            gzip_resp.headers().get(header::CONTENT_ENCODING).unwrap(),
+            "gzip"
+        );
         let gzip_bytes = gzip_resp.into_body().collect().await.unwrap().to_bytes();
         let mut decoded = String::new();
         std::io::Read::read_to_string(
@@ -3288,10 +3555,8 @@ mod tests {
             ByteRange::Unsatisfiable
         );
 
-        let base = std::env::temp_dir().join(format!(
-            "runtime_http_range_test_{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("runtime_http_range_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
         fs::write(base.join("small.txt"), b"0123456789ABCDEF").unwrap();
@@ -3315,7 +3580,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(r1.status(), StatusCode::PARTIAL_CONTENT);
-        assert_eq!(r1.headers().get(header::CONTENT_RANGE).unwrap(), "bytes 4-9/16");
+        assert_eq!(
+            r1.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes 4-9/16"
+        );
         let b1 = r1.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&b1[..], b"456789");
 
@@ -3332,7 +3600,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(r416.status(), StatusCode::RANGE_NOT_SATISFIABLE);
-        assert_eq!(r416.headers().get(header::CONTENT_RANGE).unwrap(), "bytes */16");
+        assert_eq!(
+            r416.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes */16"
+        );
 
         // Streamed (> 256 KiB) 206 Partial Content with seek + exact byte count
         let r_big = try_serve_static_cached(
@@ -3357,7 +3628,10 @@ mod tests {
     fn test_cached_entry_variants_and_fast_compression() {
         let payload = "{\"message\":\"hello oxidephp cache compression test\"}".repeat(20);
         let mut headers = HeaderMap::new();
-        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
         let entry = build_cache_entry(
             PhpResponse {
                 status: 200,
@@ -3392,5 +3666,48 @@ mod tests {
         // Dynamic fast zstd (-1) compresses cleanly too
         let fast_zstd = compress_zstd(payload.as_bytes()).expect("fast zstd");
         assert!(fast_zstd.len() < payload.len());
+    }
+
+    #[test]
+    fn test_gateway_mode_is_strictly_opt_in_and_clamps_deadline() {
+        let mut standalone = HttpServerConfig::default();
+        assert!(
+            !standalone.gateway_mode,
+            "gateway_mode must default to false"
+        );
+        standalone.request_timeout_secs = 30;
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(X_OXIDE_DEADLINE_MS_NAME, HeaderValue::from_static("1500"));
+
+        // Standalone mode ignores external X-Oxide-Deadline-Ms completely
+        assert_eq!(
+            resolve_effective_timeout(&standalone, &hdrs),
+            Some(Duration::from_secs(30))
+        );
+
+        // Opt-in gateway mode clamps timeout down to incoming deadline, never extending past 30s
+        let mut gw = standalone.clone();
+        gw.gateway_mode = true;
+        assert_eq!(
+            resolve_effective_timeout(&gw, &hdrs),
+            Some(Duration::from_millis(1500))
+        );
+        hdrs.insert(X_OXIDE_DEADLINE_MS_NAME, HeaderValue::from_static("999999"));
+        assert_eq!(
+            resolve_effective_timeout(&gw, &hdrs),
+            Some(Duration::from_secs(30))
+        );
+
+        let load = format_oxide_load_header(12, 16, 1845, false).unwrap();
+        assert_eq!(
+            load.to_str().unwrap(),
+            "in_flight=12;workers=16;mem_mb=184.5"
+        );
+        let load_drain = format_oxide_load_header(3, 8, 960, true).unwrap();
+        assert_eq!(
+            load_drain.to_str().unwrap(),
+            "in_flight=3;workers=8;mem_mb=96.0;draining=1"
+        );
     }
 }
