@@ -267,6 +267,14 @@ verify_php_version() {
     fi
     local exact_php="${cli_out%%|*}"
 
+    # Verify install-oxide-extensions helper, php-config, and already-loaded no-op skip
+    local ext_helper_out
+    ext_helper_out="$(docker run --rm --entrypoint sh "${img}" -c 'install-oxide-extensions --list && /usr/local/bin/php-config --version && install-oxide-extensions redis' 2>&1)"
+    assert_contains "${ext_helper_out}" "pdo_pgsql" "install-oxide-extensions --list (${php_ver})"
+    assert_contains "${ext_helper_out}" "amqp" "install-oxide-extensions --list PECL (${php_ver})"
+    assert_contains "${ext_helper_out}" "${exact_php}" "php-config --version (${php_ver})"
+    assert_contains "${ext_helper_out}" "redis is already loaded; skipping" "install-oxide-extensions skip (${php_ver})"
+
     # 2. Verify Sync Pure-PHP Worker
     docker rm -f matrix-test-app >/dev/null 2>&1 || true
     docker run -d --name matrix-test-app --network "${NET_NAME}" \

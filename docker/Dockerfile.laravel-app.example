@@ -12,6 +12,9 @@ FROM ${OXIDE_IMAGE}
 
 WORKDIR /var/www/app
 
+# Optional: install extra PHP core or PECL extensions in a single slim layer
+# RUN install-oxide-extensions pdo_pgsql gd amqp imagick apcu igbinary
+
 # Copy your Laravel application (including vendor/ and built public/ assets,
 # or run composer install + npm run build in an earlier build stage).
 COPY . /var/www/app

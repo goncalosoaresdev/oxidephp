@@ -38,6 +38,24 @@ No PHP-FPM, no Nginx/Caddy sidecar, and no Laravel Octane required — a single 
 
 **Bundled PHP Extensions:** `pdo_mysql`, `mysqli` (`mysqlnd`), `pdo_sqlite`, `redis` (`phpredis`), `sodium` (+ `argon2i`/`argon2id` password hashing), `zip`, `soap`, `intl`, `exif`, `sockets`, `bcmath`, `curl`, `mbstring`, `openssl`, `fileinfo`, `xml`, `dom`, `simplexml`, `pcntl`, `session`, `zlib`, `Zend OPcache`.
 
+### Installing Additional PHP Extensions
+
+Every OxidePHP image ships with `install-oxide-extensions` (plus `phpize`, `php-config`, and ZTS PHP headers) so downstream Dockerfiles can add bundled PHP core extensions or PECL extensions in a single slim layer — temporary build tools and `-dev` headers are automatically purged while keeping only minimal runtime shared libraries:
+
+```dockerfile
+FROM ghcr.io/goncalosoaresdev/oxidephp:php8.3
+
+# Core extensions (pdo_pgsql, gd, gmp, bz2, ldap, ffi, xsl, ...) and PECL (amqp, imagick, apcu, igbinary, ...)
+RUN install-oxide-extensions pdo_pgsql gd amqp igbinary
+
+# Pin a specific PECL version or pass custom compile/configure flags:
+RUN OXIDE_EXT_CFLAGS="-O3" \
+    OXIDE_EXT_CONFIGURE_FLAGS="--with-webp --with-jpeg" \
+    install-oxide-extensions amqp-2.1.2
+```
+
+Run `install-oxide-extensions --list` to inspect the built-in extension catalog, or pass `OXIDE_EXT_APT_BUILD_DEPS` / `OXIDE_EXT_APT_RUNTIME_DEPS` for arbitrary third-party PECL packages needing custom system libraries.
+
 ---
 
 ## Quick Start
@@ -118,7 +136,8 @@ docker/
   Dockerfile.laravel-app.example      # Drop-in Dockerfile for existing Laravel apps
   docker-compose.laravel.example.yml  # Local Docker Compose test harness
 scripts/
-  verify-matrix.sh      # End-to-end PHP (8.2–8.6), hardening & Laravel (12–13) verification
+  install-oxide-extensions  # Single-layer core & PECL PHP extension installer for app Dockerfiles
+  verify-matrix.sh          # End-to-end PHP (8.2–8.6), hardening & Laravel (12–13) verification
 ```
 
 ---
