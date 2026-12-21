@@ -139,3 +139,10 @@ jobs:
           PHP_VERSIONS: ""
           LARAVEL_MATRIX: "${{ matrix.laravel }}:${{ matrix.php }}"
         run: ./scripts/verify-matrix.sh
+
+      - name: Run RabbitMQ / AMQP consumer & publisher checks
+        if: matrix.php == '8.3'
+        env:
+          SKIP_BUILD: "1"
+          OXIDE_AMQP_IMAGE: oxidephp:php8.3
+        run: ./scripts/verify-amqp.sh
