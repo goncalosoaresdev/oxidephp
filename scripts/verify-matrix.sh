@@ -15,7 +15,7 @@ SKIP_BUILD="${SKIP_BUILD:-0}"
 SUMMARY_LINES=()
 
 cleanup() {
-    docker rm -f matrix-mock-upstream matrix-test-app matrix-broken >/dev/null 2>&1 || true
+    docker rm -f matrix-curl matrix-mock-upstream matrix-test-app matrix-broken >/dev/null 2>&1 || true
     docker network rm "${NET_NAME}" >/dev/null 2>&1 || true
     rm -rf "${TMP_DIR}"
 }
@@ -24,8 +24,11 @@ trap cleanup EXIT
 cleanup
 docker network create "${NET_NAME}" >/dev/null
 
+# Start one persistent curl helper container (avoids spawning ~45 ephemeral docker run containers per PHP version)
+docker run -d --name matrix-curl --network "${NET_NAME}" --entrypoint sleep "${CURL_IMAGE}" 3600 >/dev/null
+
 curl_net() {
-    docker run --rm --network "${NET_NAME}" "${CURL_IMAGE}" -sS "$@"
+    docker exec matrix-curl curl -sS "$@"
 }
 
 wait_ready() {
