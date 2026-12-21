@@ -38,6 +38,8 @@ const ASYNC_COMPRESS_THRESHOLD: usize = 16 * 1024;
 const STATIC_INLINE_MAX_BYTES: u64 = 256 * 1024;
 const STATIC_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const STATIC_DIR_REFRESH_MS: u64 = 2_000;
+const STATIC_CACHE_MAX_ENTRIES: u64 = 256;
+const STATIC_CACHE_TTL_SECS: u64 = 5;
 
 const X_REQUEST_ID_NAME: HeaderName = HeaderName::from_static("x-request-id");
 const X_OXIDE_CACHE_NAME: HeaderName = HeaderName::from_static("x-oxide-cache");
@@ -337,6 +339,37 @@ enum ClientEncoding {
     Zstd,
 }
 
+struct StaticCachedFile {
+    bytes: Bytes,
+    content_type: &'static str,
+    etag: Option<HeaderValue>,
+    compressible: bool,
+    zstd_body: OnceLock<Option<Bytes>>,
+    gzip_body: OnceLock<Option<Bytes>>,
+}
+
+impl StaticCachedFile {
+    #[inline]
+    fn zstd_body(&self) -> Option<&Bytes> {
+        if !self.compressible {
+            return None;
+        }
+        self.zstd_body
+            .get_or_init(|| compress_zstd(&self.bytes))
+            .as_ref()
+    }
+
+    #[inline]
+    fn gzip_body(&self) -> Option<&Bytes> {
+        if !self.compressible {
+            return None;
+        }
+        self.gzip_body
+            .get_or_init(|| compress_gzip(&self.bytes))
+            .as_ref()
+    }
+}
+
 struct CachedEntry {
     response: PhpResponse,
     ttl: Duration,
@@ -392,8 +425,10 @@ struct ServerState {
     pool: Arc<WorkerPool>,
     config: HttpServerConfig,
     public_dir_index: Option<Arc<PublicDirIndex>>,
+    static_cache: Cache<String, Arc<StaticCachedFile>>,
     cache: Cache<String, Arc<CachedEntry>>,
     known_cacheable: Cache<String, ()>,
+    has_cached_entries: AtomicBool,
     req_id_prefix: u32,
     draining: CachePadded<AtomicBool>,
     in_flight: CachePadded<AtomicUsize>,
@@ -607,6 +642,11 @@ pub async fn serve_with_shutdown(
         None => None,
     };
 
+    let static_cache = Cache::builder()
+        .max_capacity(STATIC_CACHE_MAX_ENTRIES)
+        .time_to_live(Duration::from_secs(STATIC_CACHE_TTL_SECS))
+        .build();
+
     let cache = Cache::builder()
         .max_capacity(config.cache_max_entries)
         .expire_after(CacheEntryExpiry)
@@ -622,8 +662,10 @@ pub async fn serve_with_shutdown(
         pool: Arc::clone(&pool),
         config: config.clone(),
         public_dir_index,
+        static_cache,
         cache,
         known_cacheable,
+        has_cached_entries: AtomicBool::new(false),
         req_id_prefix: generate_boot_req_id_prefix(),
         draining: CachePadded::new(AtomicBool::new(false)),
         in_flight: CachePadded::new(AtomicUsize::new(0)),
@@ -696,16 +738,19 @@ pub async fn serve_with_shutdown(
     let conn_limiter = Arc::new(Semaphore::new(config.max_connections.max(1)));
 
     loop {
-        let permit = tokio::select! {
-            _ = &mut shutdown_signal => {
-                info!("Received shutdown signal; flipping /healthz to 503 and draining connections");
-                state.draining.store(true, Ordering::SeqCst);
-                break;
-            }
-            permit = Arc::clone(&conn_limiter).acquire_owned() => match permit {
-                Ok(p) => p,
-                Err(_) => break,
-            }
+        let permit = match Arc::clone(&conn_limiter).try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => tokio::select! {
+                _ = &mut shutdown_signal => {
+                    info!("Received shutdown signal; flipping /healthz to 503 and draining connections");
+                    state.draining.store(true, Ordering::SeqCst);
+                    break;
+                }
+                permit = Arc::clone(&conn_limiter).acquire_owned() => match permit {
+                    Ok(p) => p,
+                    Err(_) => break,
+                }
+            },
         };
 
         let accepted = tokio::select! {
@@ -1187,6 +1232,8 @@ async fn dispatch_request(
     request_id: &HeaderValue,
     req_id_in_headers: bool,
 ) -> Result<Response<RuntimeBody>, http::Error> {
+    let encoding = negotiate_encoding(req.headers().get(header::ACCEPT_ENCODING));
+
     {
         let method = req.method();
         let path_str = req.uri().path();
@@ -1203,18 +1250,28 @@ async fn dispatch_request(
             }
         }
 
-        // 3. Rust Edge Fast-Path: Static File Serving (zero-syscall miss via top-level dir index)
+        // 3. Rust Edge Fast-Path: Static File Serving (zero-syscall miss + in-memory compressed cache)
         if (method == Method::GET || method == Method::HEAD) && path_str != "/" {
             if let Some(public_idx) = &state.public_dir_index {
                 if public_idx.might_contain(path_str) {
+                    let head_only = method == Method::HEAD;
                     let inm = req
                         .headers()
                         .get(header::IF_NONE_MATCH)
                         .and_then(|v| v.to_str().ok());
-                    if let Some(resp) = try_serve_static(
+                    if let Some(cached) = state.static_cache.get(path_str).await {
+                        if let Some(resp) =
+                            build_static_cached_response(state, &cached, head_only, encoding, inm)
+                        {
+                            state.edge_hits.fetch_add(1, Ordering::Relaxed);
+                            return Ok(resp);
+                        }
+                    } else if let Some(resp) = try_serve_static_cached(
+                        Some(state),
                         &public_idx.canonical_dir,
                         path_str,
-                        method == Method::HEAD,
+                        head_only,
+                        encoding,
                         inm,
                     )
                     .await
@@ -1242,11 +1299,12 @@ async fn dispatch_request(
         }
     }
 
-    let encoding = negotiate_encoding(req.headers().get(header::ACCEPT_ENCODING));
     let req_cacheable = is_request_cacheable(req.method(), req.headers());
+    let cache_active =
+        !state.config.cache_prefixes.is_empty() || state.has_cached_entries.load(Ordering::Relaxed);
 
-    // 4. Rust Edge Fast-Path: Cache HIT (zero request cloning)
-    let cache_key = if req_cacheable {
+    // 4. Rust Edge Fast-Path: Cache HIT (skips key alloc + Moka lookup when cache is unused)
+    let cache_key = if req_cacheable && cache_active {
         let uri_str = req
             .uri()
             .path_and_query()
@@ -1274,8 +1332,13 @@ async fn dispatch_request(
             .iter()
             .any(|prefix| parts.uri.path().starts_with(prefix));
 
-    let if_none_match = if cache_key.is_some() {
+    let if_none_match = if req_cacheable {
         parts.headers.get(header::IF_NONE_MATCH).cloned()
+    } else {
+        None
+    };
+    let lazy_cache_meta = if req_cacheable && cache_key.is_none() {
+        Some((parts.headers.get(header::HOST).cloned(), parts.uri.clone()))
     } else {
         None
     };
@@ -1350,6 +1413,9 @@ async fn dispatch_request(
                                 is_prefix_cacheable,
                                 state_inner.config.cache_ttl_secs,
                             ) {
+                                state_inner
+                                    .has_cached_entries
+                                    .store(true, Ordering::Relaxed);
                                 Ok(Arc::new(build_cache_entry(php_resp, ttl)))
                             } else {
                                 Err(SingleflightError::Uncacheable(php_resp))
@@ -1414,6 +1480,7 @@ async fn dispatch_request(
                     determine_cache_ttl(&php_resp, false, state.config.cache_ttl_secs)
                 {
                     let entry = Arc::new(build_cache_entry(php_resp, ttl));
+                    state.has_cached_entries.store(true, Ordering::Relaxed);
                     state.known_cacheable.insert(cache_key.clone(), ()).await;
                     state.cache.insert(cache_key, Arc::clone(&entry)).await;
                     return build_cached_response(
@@ -1452,7 +1519,59 @@ async fn dispatch_request(
         };
     }
 
-    // 6b. Non-cacheable dynamic PHP execution (POST/PUT/DELETE or authenticated/cookie GET)
+    // 6b. Cacheable GET when cache is empty (zero key alloc / zero Moka lookup unless response opts in)
+    if let Some((host_hdr, req_uri)) = lazy_cache_meta {
+        return match execute_pool_with_timeout(state, php_req).await {
+            Ok(PhpExecutionOutput::Full(php_resp)) => {
+                if let Some(ttl) =
+                    determine_cache_ttl(&php_resp, false, state.config.cache_ttl_secs)
+                {
+                    let uri_str = req_uri
+                        .path_and_query()
+                        .map(|pq| pq.as_str())
+                        .unwrap_or_else(|| req_uri.path());
+                    let key = build_cache_key(host_hdr.as_ref(), uri_str);
+                    let entry = Arc::new(build_cache_entry(php_resp, ttl));
+                    state.has_cached_entries.store(true, Ordering::Relaxed);
+                    state.known_cacheable.insert(key.clone(), ()).await;
+                    state.cache.insert(key, Arc::clone(&entry)).await;
+                    return build_cached_response(
+                        state,
+                        &entry,
+                        encoding,
+                        if_none_match.as_ref().and_then(|v| v.to_str().ok()),
+                        "MISS",
+                    );
+                }
+                build_dynamic_response(state, php_resp, encoding, None).await
+            }
+            Ok(PhpExecutionOutput::Stream(stream_resp)) => {
+                state.streamed_responses.fetch_add(1, Ordering::Relaxed);
+                build_stream_response(stream_resp)
+            }
+            Err(SingleflightError::TimedOut) => Response::builder()
+                .status(StatusCode::GATEWAY_TIMEOUT)
+                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                .body(RuntimeBody::full(Bytes::from_static(b"Gateway Timeout"))),
+            Err(SingleflightError::WorkerFailed(msg)) => {
+                error!(error = %msg, "PHP worker execution failed");
+                Response::builder()
+                    .status(StatusCode::BAD_GATEWAY)
+                    .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                    .body(RuntimeBody::full(Bytes::from_static(
+                        b"PHP runtime worker error",
+                    )))
+            }
+            Err(_) => Response::builder()
+                .status(StatusCode::BAD_GATEWAY)
+                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                .body(RuntimeBody::full(Bytes::from_static(
+                    b"PHP runtime worker error",
+                ))),
+        };
+    }
+
+    // 6c. Non-cacheable dynamic PHP execution (POST/PUT/DELETE or authenticated/cookie GET)
     execute_direct(state, php_req, encoding, None).await
 }
 
@@ -1547,22 +1666,20 @@ fn determine_cache_ttl(
     }
 
     // Never cache responses that set cookies or vary on unsupported headers (or `*`)
-    for (k, v) in &resp.headers {
-        if k == header::SET_COOKIE {
+    if resp.headers.contains_key(header::SET_COOKIE) {
+        return None;
+    }
+    for v in resp.headers.get_all(header::VARY) {
+        let Ok(vary_str) = v.to_str() else {
             return None;
-        }
-        if k == header::VARY {
-            let Ok(vary_str) = v.to_str() else {
+        };
+        for field in vary_str.split(',') {
+            let f = field.trim();
+            if f.is_empty() {
+                continue;
+            }
+            if f == "*" || !f.eq_ignore_ascii_case("accept-encoding") {
                 return None;
-            };
-            for field in vary_str.split(',') {
-                let f = field.trim();
-                if f.is_empty() {
-                    continue;
-                }
-                if f == "*" || !f.eq_ignore_ascii_case("accept-encoding") {
-                    return None;
-                }
             }
         }
     }
@@ -1572,10 +1689,7 @@ fn determine_cache_ttl(
     let mut s_maxage: Option<u64> = None;
     let mut max_age: Option<u64> = None;
 
-    for (k, v) in &resp.headers {
-        if k != header::CACHE_CONTROL {
-            continue;
-        }
+    for v in resp.headers.get_all(header::CACHE_CONTROL) {
         has_cc = true;
         let Ok(cc) = v.to_str() else {
             return None;
@@ -1626,11 +1740,7 @@ fn determine_cache_ttl(
 }
 
 fn build_cache_entry(response: PhpResponse, ttl: Duration) -> CachedEntry {
-    let etag = response
-        .headers
-        .iter()
-        .find(|(k, _)| k == header::ETAG)
-        .map(|(_, v)| v.clone());
+    let etag = response.headers.get(header::ETAG).cloned();
     let compressible = is_compressible(&response);
 
     CachedEntry {
@@ -1755,14 +1865,14 @@ fn build_stream_response(
 
 fn assemble_http_response(
     status_code: u16,
-    headers: &[(HeaderName, HeaderValue)],
+    headers: &HeaderMap,
     body: RuntimeBody,
     cache_status: Option<&'static str>,
     content_encoding: Option<&'static str>,
 ) -> Result<Response<RuntimeBody>, http::Error> {
     assemble_http_response_owned(
         status_code,
-        headers.iter().cloned(),
+        headers.clone(),
         body,
         cache_status,
         content_encoding,
@@ -1771,53 +1881,32 @@ fn assemble_http_response(
 
 fn assemble_http_response_owned(
     status_code: u16,
-    headers: impl IntoIterator<Item = (HeaderName, HeaderValue)>,
+    mut headers: HeaderMap,
     body: RuntimeBody,
     cache_status: Option<&'static str>,
     content_encoding: Option<&'static str>,
 ) -> Result<Response<RuntimeBody>, http::Error> {
     let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::OK);
-    let mut resp = Response::new(body);
-    *resp.status_mut() = status;
 
-    let iter = headers.into_iter();
-    let (lower, _) = iter.size_hint();
-    let dst = resp.headers_mut();
-    dst.reserve(lower + 4);
-    let mut has_content_type = false;
-    let mut has_vary = false;
-
-    for (name, value) in iter {
-        if name == header::TRANSFER_ENCODING || name == header::CONTENT_LENGTH {
-            continue;
-        }
-        if name == header::CONTENT_TYPE {
-            has_content_type = true;
-        } else if name == header::VARY {
-            has_vary = true;
-        }
-        dst.append(name, value);
-    }
-
-    if !has_content_type {
-        dst.insert(
+    if !headers.contains_key(header::CONTENT_TYPE) {
+        headers.insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("text/html; charset=utf-8"),
         );
     }
     if let Some(enc) = content_encoding {
-        dst.insert(header::CONTENT_ENCODING, HeaderValue::from_static(enc));
-        if !has_vary {
-            dst.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static(enc));
+        if !headers.contains_key(header::VARY) {
+            headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
         }
     }
     if let Some(cs) = cache_status {
-        dst.insert(
-            HeaderName::from_static("x-oxide-cache"),
-            HeaderValue::from_static(cs),
-        );
+        headers.insert(X_OXIDE_CACHE_NAME, HeaderValue::from_static(cs));
     }
 
+    let mut resp = Response::new(body);
+    *resp.status_mut() = status;
+    *resp.headers_mut() = headers;
     Ok(resp)
 }
 
@@ -1890,26 +1979,26 @@ fn etag_matches(if_none_match: &str, current_etag: &str) -> bool {
     false
 }
 
+#[inline]
+fn is_compressible_mime(ct: &str) -> bool {
+    starts_with_ignore_ascii_case(ct, "application/json")
+        || starts_with_ignore_ascii_case(ct, "text/")
+        || starts_with_ignore_ascii_case(ct, "application/javascript")
+        || starts_with_ignore_ascii_case(ct, "application/xml")
+        || starts_with_ignore_ascii_case(ct, "image/svg+xml")
+}
+
 fn is_compressible(resp: &PhpResponse) -> bool {
     if resp.body.len() < COMPRESS_MIN_BYTES {
         return false;
     }
-    let mut compressible_ct = true;
-    for (k, v) in &resp.headers {
-        if k == header::CONTENT_ENCODING {
-            return false;
-        }
-        if k == header::CONTENT_TYPE {
-            if let Ok(ct) = v.to_str() {
-                compressible_ct = starts_with_ignore_ascii_case(ct, "application/json")
-                    || starts_with_ignore_ascii_case(ct, "text/")
-                    || starts_with_ignore_ascii_case(ct, "application/javascript")
-                    || starts_with_ignore_ascii_case(ct, "application/xml")
-                    || starts_with_ignore_ascii_case(ct, "image/svg+xml");
-            }
-        }
+    if resp.headers.contains_key(header::CONTENT_ENCODING) {
+        return false;
     }
-    compressible_ct
+    match resp.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
+        Some(ct) => is_compressible_mime(ct),
+        None => true,
+    }
 }
 
 fn compress_zstd(data: &[u8]) -> Option<Bytes> {
@@ -1954,7 +2043,6 @@ enum StaticLookup {
     Inline {
         bytes: Bytes,
         content_type: &'static str,
-        file_len: u64,
         etag: Option<String>,
     },
     Stream {
@@ -1976,10 +2064,104 @@ fn is_blocked_php_extension(path: &Path) -> bool {
         })
 }
 
+fn build_static_cached_response(
+    state: &ServerState,
+    entry: &StaticCachedFile,
+    head_only: bool,
+    encoding: ClientEncoding,
+    if_none_match: Option<&str>,
+) -> Option<Response<RuntimeBody>> {
+    build_static_entry_response(Some(state), entry, head_only, encoding, if_none_match)
+}
+
+fn build_static_entry_response(
+    state: Option<&ServerState>,
+    entry: &StaticCachedFile,
+    head_only: bool,
+    encoding: ClientEncoding,
+    if_none_match: Option<&str>,
+) -> Option<Response<RuntimeBody>> {
+    if let (Some(inm), Some(etag)) = (if_none_match, entry.etag.as_ref()) {
+        if let Ok(etag_str) = etag.to_str() {
+            if etag_matches(inm, etag_str) {
+                return Response::builder()
+                    .status(StatusCode::NOT_MODIFIED)
+                    .header(header::ETAG, etag.clone())
+                    .header(header::CACHE_CONTROL, "public, max-age=3600")
+                    .body(RuntimeBody::full(Bytes::new()))
+                    .ok();
+            }
+        }
+    }
+
+    let (body, enc_header, wire_len) = if head_only {
+        (Bytes::new(), None, entry.bytes.len())
+    } else {
+        match encoding {
+            ClientEncoding::Zstd => match entry.zstd_body() {
+                Some(zb) => {
+                    if let Some(st) = state {
+                        st.compressed_responses.fetch_add(1, Ordering::Relaxed);
+                    }
+                    (zb.clone(), Some("zstd"), zb.len())
+                }
+                None => (entry.bytes.clone(), None, entry.bytes.len()),
+            },
+            ClientEncoding::Gzip => match entry.gzip_body() {
+                Some(gb) => {
+                    if let Some(st) = state {
+                        st.compressed_responses.fetch_add(1, Ordering::Relaxed);
+                    }
+                    (gb.clone(), Some("gzip"), gb.len())
+                }
+                None => (entry.bytes.clone(), None, entry.bytes.len()),
+            },
+            ClientEncoding::Identity => (entry.bytes.clone(), None, entry.bytes.len()),
+        }
+    };
+
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, entry.content_type)
+        .header(header::CONTENT_LENGTH, wire_len.to_string())
+        .header(header::CACHE_CONTROL, "public, max-age=3600");
+
+    if let Some(enc) = enc_header {
+        builder = builder
+            .header(header::CONTENT_ENCODING, enc)
+            .header(header::VARY, "Accept-Encoding");
+    }
+    if let Some(etag) = entry.etag.as_ref() {
+        builder = builder.header(header::ETAG, etag.clone());
+    }
+
+    builder.body(RuntimeBody::full(body)).ok()
+}
+
+#[cfg(test)]
 async fn try_serve_static(
     canonical_public_dir: &Path,
     req_path: &str,
     head_only: bool,
+    if_none_match: Option<&str>,
+) -> Option<Response<RuntimeBody>> {
+    try_serve_static_cached(
+        None,
+        canonical_public_dir,
+        req_path,
+        head_only,
+        ClientEncoding::Identity,
+        if_none_match,
+    )
+    .await
+}
+
+async fn try_serve_static_cached(
+    state: Option<&ServerState>,
+    canonical_public_dir: &Path,
+    req_path: &str,
+    head_only: bool,
+    encoding: ClientEncoding,
     if_none_match: Option<&str>,
 ) -> Option<Response<RuntimeBody>> {
     let rel = req_path.trim_start_matches('/');
@@ -2046,7 +2228,6 @@ async fn try_serve_static(
             return Some(StaticLookup::Inline {
                 bytes,
                 content_type,
-                file_len,
                 etag,
             });
         }
@@ -2077,9 +2258,25 @@ async fn try_serve_static(
         StaticLookup::Inline {
             bytes,
             content_type,
-            file_len,
             etag,
-        } => (RuntimeBody::full(bytes), content_type, file_len, etag),
+        } => {
+            let compressible = bytes.len() >= COMPRESS_MIN_BYTES && is_compressible_mime(content_type);
+            let etag_hv = etag.as_deref().and_then(|s| HeaderValue::from_str(s).ok());
+            let entry = Arc::new(StaticCachedFile {
+                bytes,
+                content_type,
+                etag: etag_hv,
+                compressible,
+                zstd_body: OnceLock::new(),
+                gzip_body: OnceLock::new(),
+            });
+            if let Some(st) = state {
+                st.static_cache
+                    .insert(req_path.to_string(), Arc::clone(&entry))
+                    .await;
+            }
+            return build_static_entry_response(state, &entry, false, encoding, None);
+        }
         StaticLookup::Stream {
             canonical,
             content_type,
@@ -2190,12 +2387,13 @@ mod tests {
     use std::fs;
 
     fn make_resp(status: u16, headers: Vec<(&'static str, &'static str)>) -> PhpResponse {
+        let mut map = HeaderMap::new();
+        for (k, v) in headers {
+            map.append(HeaderName::from_static(k), HeaderValue::from_static(v));
+        }
         PhpResponse {
             status,
-            headers: headers
-                .into_iter()
-                .map(|(k, v)| (HeaderName::from_static(k), HeaderValue::from_static(v)))
-                .collect(),
+            headers: map,
             body: Bytes::from_static(b"hello world"),
         }
     }
@@ -2443,6 +2641,49 @@ mod tests {
         assert!(!idx.might_contain("/api/v1/users/123"));
         assert!(!idx.might_contain("/.env"));
         assert!(!idx.might_contain("/"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_static_serving_compresses_compressible_assets() {
+        let base = std::env::temp_dir().join(format!(
+            "runtime_http_static_compress_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let css = "body { color: #111; background: #fff; }\n".repeat(40);
+        fs::write(base.join("app.css"), &css).unwrap();
+
+        let canon = tokio::fs::canonicalize(&base).await.unwrap();
+        let zstd_resp = try_serve_static_cached(
+            None,
+            &canon,
+            "/app.css",
+            false,
+            ClientEncoding::Zstd,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(zstd_resp.status(), StatusCode::OK);
+        assert_eq!(zstd_resp.headers().get(header::CONTENT_ENCODING).unwrap(), "zstd");
+        assert_eq!(zstd_resp.headers().get(header::VARY).unwrap(), "Accept-Encoding");
+        let zstd_bytes = zstd_resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(zstd_bytes.len() < css.len());
+
+        let gzip_resp = try_serve_static_cached(
+            None,
+            &canon,
+            "/app.css",
+            false,
+            ClientEncoding::Gzip,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(gzip_resp.headers().get(header::CONTENT_ENCODING).unwrap(), "gzip");
 
         let _ = fs::remove_dir_all(&base);
     }

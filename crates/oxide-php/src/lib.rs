@@ -459,14 +459,14 @@ fn from_hex(b: u8) -> Option<u8> {
 #[derive(Debug, Clone)]
 pub struct PhpResponse {
     pub status: u16,
-    pub headers: Vec<(HeaderName, HeaderValue)>,
+    pub headers: HeaderMap,
     pub body: Bytes,
 }
 
 #[derive(Debug)]
 pub struct PhpStreamResponse {
     pub status: u16,
-    pub headers: Vec<(HeaderName, HeaderValue)>,
+    pub headers: HeaderMap,
     pub chunks: mpsc::Receiver<Bytes>,
 }
 
@@ -838,15 +838,16 @@ impl WorkerPool {
     }
 
     pub async fn execute(&self, request: PhpRequest) -> Result<PhpExecutionOutput> {
-        let tx = self
-            .tx
-            .load_full()
-            .ok_or_else(|| anyhow!("PHP worker pool is shutting down"))?;
-
-        let permit = Arc::clone(&self.limiter)
-            .acquire_owned()
-            .await
-            .map_err(|_| anyhow!("PHP worker pool closed"))?;
+        let permit = match Arc::clone(&self.limiter).try_acquire_owned() {
+            Ok(p) => p,
+            Err(tokio::sync::TryAcquireError::Closed) => {
+                return Err(anyhow!("PHP worker pool closed"));
+            }
+            Err(tokio::sync::TryAcquireError::NoPermits) => Arc::clone(&self.limiter)
+                .acquire_owned()
+                .await
+                .map_err(|_| anyhow!("PHP worker pool closed"))?,
+        };
 
         let (resp_tx, resp_rx) = oneshot::channel();
         let job = Job {
@@ -855,8 +856,14 @@ impl WorkerPool {
             _permit: permit,
         };
 
-        tx.try_send(job)
-            .map_err(|_| anyhow!("PHP worker pool queue closed or saturated"))?;
+        {
+            let tx_guard = self.tx.load();
+            let tx = tx_guard
+                .as_ref()
+                .ok_or_else(|| anyhow!("PHP worker pool is shutting down"))?;
+            tx.try_send(job)
+                .map_err(|_| anyhow!("PHP worker pool queue closed or saturated"))?;
+        }
 
         resp_rx
             .await
@@ -1134,6 +1141,34 @@ fn populate_c_request(
     out.uploaded_files_len = c_uploaded_files.len();
 }
 
+unsafe fn parse_c_response_headers(
+    headers: *const RuntimeHeader,
+    headers_len: usize,
+) -> HeaderMap {
+    let mut out = HeaderMap::with_capacity(headers_len + 4);
+    if headers.is_null() || headers_len == 0 {
+        return out;
+    }
+    let hdr_slice = slice::from_raw_parts(headers, headers_len);
+    for h in hdr_slice {
+        if h.name.is_null() || h.value.is_null() {
+            continue;
+        }
+        let name_bytes = slice::from_raw_parts(h.name.cast::<u8>(), h.name_len);
+        let val_bytes = slice::from_raw_parts(h.value.cast::<u8>(), h.value_len);
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(name_bytes),
+            HeaderValue::from_bytes(val_bytes),
+        ) {
+            if hn == http::header::TRANSFER_ENCODING || hn == http::header::CONTENT_LENGTH {
+                continue;
+            }
+            out.append(hn, hv);
+        }
+    }
+    out
+}
+
 unsafe fn parse_c_headers(
     headers: *const RuntimeHeader,
     headers_len: usize,
@@ -1232,7 +1267,7 @@ unsafe extern "C" fn cb_send_response(
     }
     state.response_sent = true;
 
-    let resp_headers = parse_c_headers(headers, headers_len);
+    let resp_headers = parse_c_response_headers(headers, headers_len);
     let body_bytes = if !body.is_null() && body_len > 0 {
         Bytes::copy_from_slice(slice::from_raw_parts(body, body_len))
     } else {
@@ -1268,7 +1303,7 @@ unsafe extern "C" fn cb_start_stream(
         ..
     } = job;
 
-    let resp_headers = parse_c_headers(headers, headers_len);
+    let resp_headers = parse_c_response_headers(headers, headers_len);
     let (chunk_tx, chunk_rx) = mpsc::channel::<Bytes>(16);
 
     state.response_sent = true;
@@ -1346,12 +1381,14 @@ unsafe extern "C" fn cb_after_request(rust_ctx: *mut c_void, memory_bytes: usize
 
     if let Some(job) = state.current_job.take() {
         if !state.response_sent {
+            let mut headers = HeaderMap::with_capacity(2);
+            headers.insert(
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain"),
+            );
             let _ = job.respond_to.send(PhpExecutionOutput::Full(PhpResponse {
                 status: 500,
-                headers: vec![(
-                    http::header::CONTENT_TYPE,
-                    HeaderValue::from_static("text/plain"),
-                )],
+                headers,
                 body: Bytes::from_static(b"Empty response from PHP worker"),
             }));
         }
@@ -1568,7 +1605,7 @@ unsafe extern "C" fn cb_finish_request(
 ) -> c_int {
     let state = &mut *(rust_ctx as *mut WorkerState);
 
-    let resp_headers = parse_c_headers(headers, headers_len);
+    let resp_headers = parse_c_response_headers(headers, headers_len);
     let body_bytes = if !body.is_null() && body_len > 0 {
         Bytes::copy_from_slice(slice::from_raw_parts(body, body_len))
     } else {
