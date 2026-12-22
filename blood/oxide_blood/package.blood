@@ -33,7 +33,7 @@ Package {
                 "-I/usr/local/include/php/ext",
                 "-I/usr/local/include/php/ext/date/lib",
             ]
-            libs: ["php", "pthread"]
+            libs: ["php", "pthread", "zstd", "z"]
             ld_flags: ["-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib"]
         }
     }

@@ -23,6 +23,15 @@ priv const ADMIN_ROUTE_METRICS: u32 = 102u32
 priv const HEALTHZ_OK_JSON: str = "{\"status\":\"ok\"}"
 priv const HEALTHZ_DRAINING_JSON: str = "{\"status\":\"draining\"}"
 
+priv const METHOD_GET_BYTES: [u8; 3] = [71u8, 69u8, 84u8]
+priv const METHOD_HEAD_BYTES: [u8; 4] = [72u8, 69u8, 65u8, 68u8]
+priv const METHOD_POST_BYTES: [u8; 4] = [80u8, 79u8, 83u8, 84u8]
+priv const METHOD_PUT_BYTES: [u8; 3] = [80u8, 85u8, 84u8]
+priv const METHOD_DELETE_BYTES: [u8; 6] = [68u8, 69u8, 76u8, 69u8, 84u8, 69u8]
+priv const METHOD_PATCH_BYTES: [u8; 5] = [80u8, 65u8, 84u8, 67u8, 72u8]
+priv const METHOD_OPTIONS_BYTES: [u8; 7] = [79u8, 80u8, 84u8, 73u8, 79u8, 78u8, 83u8]
+priv const REMOTE_LOOPBACK_BYTES: [u8; 9] = [49u8, 50u8, 55u8, 46u8, 48u8, 46u8, 48u8, 46u8, 49u8]
+
 pub struct RuntimeConfig {
     pub listen_addr: u32,
     pub listen_port: u16,
@@ -43,15 +52,6 @@ pub struct RuntimeConfig {
     pub expose_errors: bool,
 }
 
-priv const METHOD_GET_BYTES: [u8; 3] = [71u8, 69u8, 84u8]
-priv const METHOD_HEAD_BYTES: [u8; 4] = [72u8, 69u8, 65u8, 68u8]
-priv const METHOD_POST_BYTES: [u8; 4] = [80u8, 79u8, 83u8, 84u8]
-priv const METHOD_PUT_BYTES: [u8; 3] = [80u8, 85u8, 84u8]
-priv const METHOD_DELETE_BYTES: [u8; 6] = [68u8, 69u8, 76u8, 69u8, 84u8, 69u8]
-priv const METHOD_PATCH_BYTES: [u8; 5] = [80u8, 65u8, 84u8, 67u8, 72u8]
-priv const METHOD_OPTIONS_BYTES: [u8; 7] = [79u8, 80u8, 84u8, 73u8, 79u8, 78u8, 83u8]
-priv const REMOTE_LOOPBACK_BYTES: [u8; 9] = [49u8, 50u8, 55u8, 46u8, 48u8, 46u8, 48u8, 46u8, 49u8]
-
 pub struct RuntimeShared {
     pub pool_handle: u64,
     pub php_version: str,
@@ -59,16 +59,39 @@ pub struct RuntimeShared {
     pub cache_ttl_secs: u64,
     pub edge_cache: cache.ShardedCache<str, CachedEntry>,
     pub cache_populated: std.sync.Atomic<bool>,
-    pub zstd_sc0: std.sync.Mutex<std.compress.zstd.CompressScratch>,
-    pub zstd_sc1: std.sync.Mutex<std.compress.zstd.CompressScratch>,
-    pub zstd_sc2: std.sync.Mutex<std.compress.zstd.CompressScratch>,
-    pub zstd_sc3: std.sync.Mutex<std.compress.zstd.CompressScratch>,
     pub total_requests: std.sync.Atomic<u64>,
     pub cache_hits: std.sync.Atomic<u64>,
     pub cache_misses: std.sync.Atomic<u64>,
     pub compressed_responses: std.sync.Atomic<u64>,
     pub php_errors: std.sync.Atomic<u64>,
     pub draining: std.sync.Atomic<bool>,
+}
+
+priv struct WakeSlot {
+    priv wake: Option<http.OffloadWake>,
+    priv closed: bool,
+}
+
+priv fn release_wake_slot(move s: std.sync.Shared<std.sync.Mutex<WakeSlot>>) {
+    std.sync.Shared.release_mutex_with<WakeSlot>(move s, |move ws: WakeSlot| {
+        if move ws.wake is .Some(w) { w.release() }
+    })
+}
+
+priv fn signal_wake_slot(slot: std.sync.Shared<std.sync.Mutex<WakeSlot>>) {
+    let wake_opt: Option<http.OffloadWake> = std.sync.Shared.with_mutex<WakeSlot, Option<http.OffloadWake>>(
+        slot,
+        |mut ws: WakeSlot| -> Option<http.OffloadWake> {
+            match ws.wake {
+                .Some(w) => Option.Some(w.share()),
+                .None => Option.None,
+            }
+        },
+    )
+    if move wake_opt is .Some(w) {
+        w.signal()
+        w.release()
+    }
 }
 
 priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
@@ -104,7 +127,6 @@ priv fn env_bool(name: str, fallback: bool) -> bool needs { std.sys.Env } {
 pub fn detect_container_cpus() -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
     let host_cpus: u64 = std.num.max<u64>(std.tasks.Tasks.width(), 1u64)
 
-    // cgroup v2: /sys/fs/cgroup/cpu.max -> "<quota> <period>" or "max <period>"
     let v2: str = std.sys.Fs.read_text("/sys/fs/cgroup/cpu.max") ?? ""
     if v2.len() > 0u64 {
         let parsed: Option<u64> = parse_cgroup_v2_cpus(v2)
@@ -113,7 +135,6 @@ pub fn detect_container_cpus() -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
         }
     }
 
-    // cgroup v1: cpu.cfs_quota_us / cpu.cfs_period_us
     let q_str: str = std.sys.Fs.read_text("/sys/fs/cgroup/cpu/cpu.cfs_quota_us") ?? ""
     let p_str: str = std.sys.Fs.read_text("/sys/fs/cgroup/cpu/cpu.cfs_period_us") ?? ""
     if q_str.len() > 0u64 && p_str.len() > 0u64 {
@@ -134,60 +155,55 @@ pub fn detect_container_cpus() -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
 
 pub fn parse_cgroup_v2_cpus(content: str) -> Option<u64> {
     let trimmed: str = trim_ascii(content)
-    let bytes: Vec<u8> = std.bytes.of_str(trimmed)
-    let n: u64 = bytes.len()
+    let n: u64 = trimmed.len()
     let i: u64 = 0u64
-    while i < n && bytes[i] != 32u8 && bytes[i] != 9u8 {
+    while i < n && trimmed.byte(i) != 32u8 && trimmed.byte(i) != 9u8 {
         i += 1u64
     }
     if i == 0u64 || i >= n { return Option.None }
-    let q_s: str = std.text.from_utf8_lossy(bytes.view_of()[0u64..i])
+    let q_s: str = trimmed[0u64..i]
     if q_s == "max" { return Option.None }
-    while i < n && (bytes[i] == 32u8 || bytes[i] == 9u8) {
+    while i < n && (trimmed.byte(i) == 32u8 || trimmed.byte(i) == 9u8) {
         i += 1u64
     }
     if i >= n { return Option.None }
-    let p_s: str = std.text.from_utf8_lossy(bytes.view_of()[i..n])
-    let .Some(quota) = parse_u64_simple(q_s) else { return Option.None }
-    let .Some(period) = parse_u64_simple(p_s) else { return Option.None }
+    let .Some(quota) = parse_u64_slice(trimmed, 0u64, q_s.len()) else { return Option.None }
+    let .Some(period) = parse_u64_slice(trimmed, i, n) else { return Option.None }
     if quota == 0u64 || period == 0u64 { return Option.None }
     Option.Some((quota + period - 1u64) / period)
 }
 
 pub fn trim_ascii(s: str) -> str {
-    let bytes: Vec<u8> = std.bytes.of_str(s)
-    let n: u64 = bytes.len()
+    let n: u64 = s.len()
     let start: u64 = 0u64
-    while start < n && is_ascii_ws(bytes[start]) {
+    while start < n && is_ascii_ws(s.byte(start)) {
         start += 1u64
     }
     let end: u64 = n
-    while end > start && is_ascii_ws(bytes[end - 1u64]) {
+    while end > start && is_ascii_ws(s.byte(end - 1u64)) {
         end -= 1u64
     }
-    std.text.from_utf8_lossy(bytes.view_of()[start..end])
+    let sub: str = s[start..end]
+    sub.clone()
 }
 
 priv fn is_ascii_ws(b: u8) -> bool {
     b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
 }
 
-/// Parse `"host:port"` into IPv4 host-order u32 + u16 port.
 pub fn parse_host_port(spec: str, default_addr: u32, default_port: u16) -> (u32, u16) {
-    let bytes: Vec<u8> = std.bytes.of_str(spec)
-    let n: u64 = bytes.len()
+    let n: u64 = spec.len()
     let colon: u64 = n
     let i: u64 = 0u64
     while i < n {
-        if bytes[i] == 58u8 { colon = i }
+        if spec.byte(i) == 58u8 { colon = i }
         i += 1u64
     }
     if colon >= n {
         return (default_addr, default_port)
     }
-    let host_s: str = std.text.from_utf8_lossy(bytes.view_of()[0u64..colon])
-    let port_s: str = std.text.from_utf8_lossy(bytes.view_of()[(colon + 1u64)..n])
-    let port: u16 = (parse_u64_simple(port_s) ?? default_port.to_u64()).to_u16()
+    let host_s: str = spec[0u64..colon]
+    let port: u16 = (parse_u64_slice(spec, colon + 1u64, n) ?? default_port.to_u64()).to_u16()
     let addr: u32 = if host_s == "0.0.0.0" || host_s == "" || host_s == "*" {
         http.ANY_ADDR
     } else if host_s == "127.0.0.1" || host_s == "localhost" {
@@ -199,16 +215,14 @@ pub fn parse_host_port(spec: str, default_addr: u32, default_port: u16) -> (u32,
 }
 
 priv fn parse_ipv4(s: str) -> Option<u32> {
-    let bytes: Vec<u8> = std.bytes.of_str(s)
-    let n: u64 = bytes.len()
+    let n: u64 = s.len()
     let parts: Vec<u32> = Vec.new()
     let start: u64 = 0u64
     let i: u64 = 0u64
     while i <= n {
-        if i == n || bytes[i] == 46u8 {
+        if i == n || s.byte(i) == 46u8 {
             if i == start { return Option.None }
-            let seg: str = std.text.from_utf8_lossy(bytes.view_of()[start..i])
-            let .Some(v) = parse_u64_simple(seg) else { return Option.None }
+            let .Some(v) = parse_u64_slice(s, start, i) else { return Option.None }
             if v > 255u64 { return Option.None }
             parts.push(v.to_u32())
             start = i + 1u64
@@ -221,18 +235,18 @@ priv fn parse_ipv4(s: str) -> Option<u32> {
 
 pub fn split_csv(raw: str) -> Vec<str> {
     let out: Vec<str> = Vec.new()
-    if raw.len() == 0u64 { return out }
-    let bytes: Vec<u8> = std.bytes.of_str(raw)
-    let n: u64 = bytes.len()
+    let n: u64 = raw.len()
+    if n == 0u64 { return out }
     let i: u64 = 0u64
     while i < n {
         let start: u64 = i
-        while i < n && bytes[i] != 44u8 {
+        while i < n && raw.byte(i) != 44u8 {
             i += 1u64
         }
         let end: u64 = i
         if i < n { i += 1u64 }
-        let part: str = trim_ascii(std.text.from_utf8_lossy(bytes.view_of()[start..end]))
+        let seg: str = raw[start..end]
+        let part: str = trim_ascii(seg.clone())
         if part.len() > 0u64 {
             out.push(part)
         }
@@ -279,19 +293,6 @@ priv fn load_config() -> RuntimeConfig needs { std.sys.Env, std.sys.Fs, std.task
     }
 }
 
-priv fn method_code_len(m: http.Method) -> (u8, u64) {
-    match m {
-        http.Method.Get => (0u8, 3u64),
-        http.Method.Head => (1u8, 4u64),
-        http.Method.Post => (2u8, 4u64),
-        http.Method.Put => (3u8, 3u64),
-        http.Method.Delete => (4u8, 6u64),
-        http.Method.Patch => (5u8, 5u64),
-        http.Method.Options => (6u8, 7u64),
-        _ => (0u8, 3u64),
-    }
-}
-
 priv fn span_slice(rx: [u8], sp: std.bytes.Span) -> [u8] from { rx } {
     let start: u64 = sp.off.to_u64()
     let end: u64 = start + sp.len.to_u64()
@@ -302,7 +303,14 @@ priv fn span_slice(rx: [u8], sp: std.bytes.Span) -> [u8] from { rx } {
     }
 }
 
-/// Build host-partitioned cache key (`"host|target"`).
+priv fn enc_to_c_flag(enc: Encoding) -> i32 {
+    match enc {
+        Encoding.None => 0i32,
+        Encoding.Gzip => 1i32,
+        Encoding.Zstd => 2i32,
+    }
+}
+
 priv fn make_cache_key(req: http.Request) -> str {
     let host: str = req.header("host") ?? "localhost"
     let rx: [u8] = req.rx.view_of()
@@ -326,10 +334,6 @@ priv fn mark_draining(shared: std.sync.Shared<RuntimeShared>) {
 priv fn release_shared(move s: std.sync.Shared<RuntimeShared>) {
     std.sync.Shared.release_with<RuntimeShared>(move s, |move st: RuntimeShared| {
         st.edge_cache.close()
-        let _ = std.sync.Mutex.into_inner(move st.zstd_sc0)
-        let _ = std.sync.Mutex.into_inner(move st.zstd_sc1)
-        let _ = std.sync.Mutex.into_inner(move st.zstd_sc2)
-        let _ = std.sync.Mutex.into_inner(move st.zstd_sc3)
     })
 }
 
@@ -341,8 +345,6 @@ priv fn close_signals_quiet(move w: std.sys.SignalWatcher) needs { std.sys.Signa
     }
 }
 
-/// Zero-waste cache lookup: uses `peek_view_at` inside the shard mutex so ONLY the single
-/// requested body variant (raw/gzip/zstd) is copied out, never the full CachedEntry.
 priv fn shard_get_response(st: RuntimeShared, key: str, enc: Encoding, now_ns: u64) -> Option<http.Response> {
     let shard: view std.sync.Mutex<cache.Cache<str, CachedEntry>> = st.edge_cache.shard_for_str(key)
     let resp: Option<http.Response> = std.sync.Mutex.with<cache.Cache<str, CachedEntry>, Option<http.Response>>(
@@ -406,82 +408,200 @@ priv fn store_edge_cache(
     )
 }
 
-priv fn build_response_with_shared_zstd(
+/// Direct 1-hop `http.WorkerLane` bypassing `http.WorkerPool` completely:
+/// submits non-blocking from the HTTP reactor straight into the ZTS libphp worker ring
+/// and drains completed (and already worker-compressed) responses in batches.
+priv layer DirectPhpWorkerLane(
+    shard_idx: u32,
+    pool_handle: u64,
+    wake_slot: std.sync.Shared<std.sync.Mutex<WakeSlot>>,
     shared: std.sync.Shared<RuntimeShared>,
-    req_id: u64,
-    status: u16,
-    move content_type: str,
-    move headers: str,
-    move body: Vec<u8>,
-    enc: Encoding,
-    is_stream: bool,
-    cache_status: str,
-) -> (http.Response, bool) {
-    let ct: str = move content_type
-    let hdrs: str = move headers
-    let b: Vec<u8> = move body
-    if enc == Encoding.Zstd && !is_stream && b.len() >= COMPRESS_MIN_BYTES {
-        return std.sync.Shared.with<RuntimeShared, (http.Response, bool)>(
-            shared,
-            |st: RuntimeShared| -> (http.Response, bool) {
-                let slot: u64 = req_id & 3u64
-                if slot == 0u64 {
-                    build_http_response(status, ct.clone(), hdrs.clone(), b.clone(), enc, is_stream, cache_status, st.zstd_sc0)
-                } else if slot == 1u64 {
-                    build_http_response(status, ct.clone(), hdrs.clone(), b.clone(), enc, is_stream, cache_status, st.zstd_sc1)
-                } else if slot == 2u64 {
-                    build_http_response(status, ct.clone(), hdrs.clone(), b.clone(), enc, is_stream, cache_status, st.zstd_sc2)
-                } else {
-                    build_http_response(status, ct.clone(), hdrs.clone(), b.clone(), enc, is_stream, cache_status, st.zstd_sc3)
-                }
+): http.WorkerLane needs { PhpHost } {
+    fn is_active() -> bool { true }
+
+    fn is_closed() -> bool {
+        std.sync.Shared.with_mutex<WakeSlot, bool>(wake_slot, |mut ws: WakeSlot| -> bool {
+            ws.closed
+        })
+    }
+
+    fn max_response_bytes() -> u64 { http.DEFAULT_WORKER_MAX_RESPONSE_BYTES }
+
+    fn claim_reactor(_reactor_id: u64, move wake: http.OffloadWake) -> bool {
+        let prev: Option<http.OffloadWake> = std.sync.Shared.with_mutex<WakeSlot, Option<http.OffloadWake>>(
+            wake_slot,
+            |mut ws: WakeSlot| -> Option<http.OffloadWake> {
+                ws.closed = false
+                std.mem.replace<Option<http.OffloadWake>>(mut ws.wake, Option.Some(move wake))
             },
         )
+        if move prev is .Some(old) { old.release() }
+        true
     }
-    // Non-zstd path: zero mutex touches
-    let extra_headers: str = if cache_status.len() > 0u64 {
-        "${hdrs}X-Oxide-Cache: $cache_status\r\n"
-    } else {
-        move hdrs
+
+    fn release_reactor(_reactor_id: u64) {
+        PhpHost.close_shard(pool_handle, shard_idx)
+        let prev: Option<http.OffloadWake> = std.sync.Shared.with_mutex<WakeSlot, Option<http.OffloadWake>>(
+            wake_slot,
+            |mut ws: WakeSlot| -> Option<http.OffloadWake> {
+                ws.closed = true
+                std.mem.replace<Option<http.OffloadWake>>(mut ws.wake, Option.None)
+            },
+        )
+        if move prev is .Some(old) { old.release() }
     }
-    let can_gzip: bool = !is_stream
-        && enc == Encoding.Gzip
-        && b.len() >= COMPRESS_MIN_BYTES
-        && is_compressible_content_type(ct)
-        && !headers_contain_name(extra_headers, "content-encoding")
-    if can_gzip {
-        let comp: Vec<u8> = std.Vec.with_capacity_u8(b.len() / 2u64 + 64u64)
-        let _ = std.compress.gzip.compress_level_into(b.view_of(), 1u8, mut comp)
-        if comp.len() < b.len() {
-            return (
+
+    fn try_submit(
+        _reactor_id: u64,
+        conn: http.ConnId,
+        meta: http.RequestMeta,
+        move req: http.Request,
+        move _body: http.CompletedBody,
+    ) -> std.Result<(), (http.Overloaded, http.Request)> {
+        std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| {
+            let _ = st.total_requests.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        })
+
+        let enc: Encoding = negotiate_encoding(req.header("accept-encoding"))
+        let rx_view: [u8] = req.rx.view_of()
+        let uri_slice: [u8] = span_slice(rx_view, req.head.target)
+        let path_slice: [u8] = req.path()
+        let query_slice: [u8] = req.query()
+        let raw_hdrs_slice: [u8] = span_slice(rx_view, req.head.headers)
+        let body_slice: [u8] = req.body_bytes()
+
+        let m_bytes: [u8] = match req.head.method {
+            http.Method.Get => METHOD_GET_BYTES[0u64..3u64],
+            http.Method.Head => METHOD_HEAD_BYTES[0u64..4u64],
+            http.Method.Post => METHOD_POST_BYTES[0u64..4u64],
+            http.Method.Put => METHOD_PUT_BYTES[0u64..3u64],
+            http.Method.Delete => METHOD_DELETE_BYTES[0u64..6u64],
+            http.Method.Patch => METHOD_PATCH_BYTES[0u64..5u64],
+            http.Method.Options => METHOD_OPTIONS_BYTES[0u64..7u64],
+            _ => METHOD_GET_BYTES[0u64..3u64],
+        }
+
+        let rc: i32 = PhpHost.submit_async(
+            pool_handle,
+            shard_idx,
+            conn.slot,
+            conn.gen,
+            meta.request_id,
+            m_bytes,
+            uri_slice,
+            path_slice,
+            query_slice,
+            REMOTE_LOOPBACK_BYTES[0u64..9u64],
+            raw_hdrs_slice,
+            body_slice,
+            enc_to_c_flag(enc),
+        )
+        if rc == 0i32 {
+            return std.Result.Ok(())
+        }
+
+        let cur_in_flight: u64 = PhpHost.in_flight(pool_handle)
+        std.Result.Err((
+            http.Overloaded {
+                in_flight: cur_in_flight,
+                max_in_flight: 2048u64,
+                retry_after_secs: Option.Some(1u64),
+            },
+            move req,
+        ))
+    }
+
+    fn drain_into(_reactor_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        let meta: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        let ct_buf: Vec<u8> = std.Vec.with_capacity_u8(96u64)
+        std.Vec.resize_u8(mut ct_buf, 96u64, 0u8)
+        let hdr_buf: Vec<u8> = std.Vec.with_capacity_u8(512u64)
+        std.Vec.resize_u8(mut hdr_buf, 512u64, 0u8)
+        let body_buf: Vec<u8> = std.Vec.with_capacity_u8(2048u64)
+        std.Vec.resize_u8(mut body_buf, 2048u64, 0u8)
+
+        let drained: u64 = 0u64
+        while drained < 128u64 {
+            let rc: i32 = PhpHost.poll_done(
+                pool_handle,
+                shard_idx,
+                mut meta.view_of_mut(),
+                mut ct_buf.view_of_mut(),
+                mut hdr_buf.view_of_mut(),
+                mut body_buf.view_of_mut(),
+            )
+            if rc == 0i32 { break }
+
+            let conn: http.ConnId = http.ConnId {
+                slot: meta[0u64].to_u32(),
+                gen: meta[1u64].to_u32(),
+            }
+            let status: u16 = meta[2u64].to_u16()
+            let ct_len: u64 = meta[3u64]
+            let hdr_len: u64 = meta[4u64]
+            let body_len: u64 = meta[5u64]
+            let overflow_job: u64 = meta[7u64]
+
+            let resp: http.Response = if rc == 2i32 && overflow_job != 0u64 {
+                let big_ct: Vec<u8> = std.Vec.with_capacity_u8(std.num.max<u64>(ct_len, 1u64))
+                std.Vec.resize_u8(mut big_ct, std.num.max<u64>(ct_len, 1u64), 0u8)
+                let big_hdr: Vec<u8> = std.Vec.with_capacity_u8(std.num.max<u64>(hdr_len, 1u64))
+                std.Vec.resize_u8(mut big_hdr, std.num.max<u64>(hdr_len, 1u64), 0u8)
+                let big_body: Vec<u8> = std.Vec.with_capacity_u8(std.num.max<u64>(body_len, 1u64))
+                std.Vec.resize_u8(mut big_body, std.num.max<u64>(body_len, 1u64), 0u8)
+                let _ = PhpHost.take_async_job(
+                    pool_handle,
+                    overflow_job,
+                    mut big_ct.view_of_mut(),
+                    mut big_hdr.view_of_mut(),
+                    mut big_body.view_of_mut(),
+                )
+                let ct_s: str = ct_from_bytes(big_ct.view_of()[0u64..ct_len])
+                let hdr_s: str = if hdr_len > 0u64 {
+                    std.text.from_utf8_lossy(big_hdr.view_of()[0u64..hdr_len])
+                } else {
+                    ""
+                }
+                big_body.truncate(body_len)
                 http.Response {
                     status,
-                    content_type: move ct,
-                    headers: "${extra_headers}Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n",
-                    body: http.Body.Bytes(move comp),
-                },
-                true,
-            )
+                    content_type: ct_s,
+                    headers: hdr_s,
+                    body: http.Body.Bytes(move big_body),
+                }
+            } else {
+                let ct_s: str = ct_from_bytes(ct_buf.view_of()[0u64..ct_len])
+                let hdr_s: str = if hdr_len > 0u64 {
+                    std.text.from_utf8_lossy(hdr_buf.view_of()[0u64..hdr_len])
+                } else {
+                    ""
+                }
+                let out_body: Vec<u8> = body_buf.view_of()[0u64..body_len].to_vec()
+                http.Response {
+                    status,
+                    content_type: ct_s,
+                    headers: hdr_s,
+                    body: http.Body.Bytes(move out_body),
+                }
+            }
+
+            out.push(http.OffloadResult {
+                conn,
+                value: http.Outcome.Reply(move resp),
+            })
+            drained += 1u64
         }
+        drained
     }
-    (
-        http.Response {
-            status,
-            content_type: move ct,
-            headers: move extra_headers,
-            body: http.Body.Bytes(move b),
-        },
-        false,
-    )
+
+    fn in_flight() -> u64 { PhpHost.in_flight(pool_handle) }
 }
 
 priv layer OxideExchange(shared: std.sync.Shared<RuntimeShared>): http.Exchange needs { PhpHost, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        // Lock-free edge probes answered synchronously on the reactor thread (keep-alive preserved)
         b.add_with_plan(http.Method.Get, "/healthz", ROUTE_HEALTHZ, http.BodyPlan.Discard)?
         b.add_with_plan(http.Method.Get, "/up", ROUTE_UP, http.BodyPlan.Discard)?
 
-        // Register configured edge-cache prefixes as inline keep-alive GET routes so cache HITs
-        // answer directly on the reactor thread with HTTP/1.1 keep-alive preserved (zero WorkerPool hop!)
         let prefixes: Vec<str> = std.sync.Shared.with<RuntimeShared, Vec<str>>(shared, |st: RuntimeShared| -> Vec<str> {
             st.cache_prefixes.clone()
         })
@@ -497,7 +617,6 @@ priv layer OxideExchange(shared: std.sync.Shared<RuntimeShared>): http.Exchange 
             pi += 1u64
         }
 
-        // Catch-all PHP routes offloaded to the bounded WorkerPool
         let worker_plan: http.BodyPlan = http.BodyPlan.Worker {}
         b.add_with_plan(http.Method.Get, "/", ROUTE_PHP_ROOT_GET, worker_plan)?
         b.add_with_plan(http.Method.Get, "/*rest", ROUTE_PHP_ANY_GET, worker_plan)?
@@ -539,46 +658,36 @@ priv layer OxideExchange(shared: std.sync.Shared<RuntimeShared>): http.Exchange 
 
         // Inline edge-cached prefix routes (keep-alive preserved!)
         if meta.route_id >= ROUTE_CACHED_BASE {
-            if request_is_cache_eligible(req) {
+            let enc: Encoding = negotiate_encoding(req.header("accept-encoding"))
+            let cache_eligible: bool = request_is_cache_eligible(req)
+            if cache_eligible && is_cache_populated(shared) {
                 let key: str = make_cache_key(req)
-                let enc: Encoding = negotiate_encoding(req.header("accept-encoding"))
                 let now_ns: u64 = if meta.start_ns > 0u64 { meta.start_ns } else { std.sys.Clock.now() }
-                if is_cache_populated(shared) {
-                    if lookup_edge_cache(shared, key, enc, now_ns) is .Some(resp) {
-                        return http.Outcome.Reply(move resp)
-                    }
+                if lookup_edge_cache(shared, key, enc, now_ns) is .Some(resp) {
+                    return http.Outcome.Reply(move resp)
                 }
             }
-            return execute_php_outcome(shared, meta, mut req)
+            return execute_sync_cache_fill(shared, meta, mut req, enc, cache_eligible)
         }
 
         http.Outcome.Reply(http.Response.status(meta.match_status))
     }
 }
 
-priv fn execute_php_outcome(
+priv fn execute_sync_cache_fill(
     shared: std.sync.Shared<RuntimeShared>,
     meta: http.RequestMeta,
     mut req: http.Request,
+    enc: Encoding,
+    cache_eligible: bool,
 ) -> http.Outcome needs { PhpHost, std.sys.Clock } {
-    let pool_handle: u64 = std.sync.Shared.with<RuntimeShared, u64>(
+    let (pool_handle, default_ttl) = std.sync.Shared.with<RuntimeShared, (u64, u64)>(
         shared,
-        |st: RuntimeShared| -> u64 {
+        |st: RuntimeShared| -> (u64, u64) {
             let _ = st.total_requests.fetch_add(1u64, std.sync.Ordering.Relaxed)
-            st.pool_handle
+            (st.pool_handle, st.cache_ttl_secs)
         },
     )
-
-    let enc: Encoding = negotiate_encoding(req.header("accept-encoding"))
-
-    // For non-prefix Cache-Control routes (e.g. /api/stampede), check edge cache inside worker
-    if meta.route_id < ROUTE_CACHED_BASE && is_cache_populated(shared) && request_is_cache_eligible(req) {
-        let key: str = make_cache_key(req)
-        let now_ns: u64 = if meta.start_ns > 0u64 { meta.start_ns } else { std.sys.Clock.now() }
-        if lookup_edge_cache(shared, key, enc, now_ns) is .Some(resp) {
-            return http.Outcome.Reply(move resp)
-        }
-    }
 
     let rx_view: [u8] = req.rx.view_of()
     let uri_slice: [u8] = span_slice(rx_view, req.head.target)
@@ -587,20 +696,9 @@ priv fn execute_php_outcome(
     let raw_hdrs_slice: [u8] = span_slice(rx_view, req.head.headers)
     let body_slice: [u8] = req.body_bytes()
 
-    let m_bytes: [u8] = match req.head.method {
-        http.Method.Get => METHOD_GET_BYTES[0u64..3u64],
-        http.Method.Head => METHOD_HEAD_BYTES[0u64..4u64],
-        http.Method.Post => METHOD_POST_BYTES[0u64..4u64],
-        http.Method.Put => METHOD_PUT_BYTES[0u64..3u64],
-        http.Method.Delete => METHOD_DELETE_BYTES[0u64..6u64],
-        http.Method.Patch => METHOD_PATCH_BYTES[0u64..5u64],
-        http.Method.Options => METHOD_OPTIONS_BYTES[0u64..7u64],
-        _ => METHOD_GET_BYTES[0u64..3u64],
-    }
-
     let php_resp: PhpResponse = php_execute_request(
         pool_handle,
-        m_bytes,
+        METHOD_GET_BYTES[0u64..3u64],
         uri_slice,
         path_slice,
         query_slice,
@@ -622,44 +720,27 @@ priv fn execute_php_outcome(
     }
 
     let cache_status: str = ""
-    if php_resp.status == 200u16 && !php_resp.is_stream && request_is_cache_eligible(req) {
-        let cc_ttl: Option<u64> = parse_cache_control_ttl(php_resp.headers)
-        let store_ttl: Option<u64> = match cc_ttl {
-            .Some(secs) => Option.Some(secs),
-            .None => {
-                if !headers_contain_name(php_resp.headers, "set-cookie") {
-                    std.sync.Shared.with<RuntimeShared, Option<u64>>(shared, |st: RuntimeShared| -> Option<u64> {
-                        if st.cache_ttl_secs > 0u64 && path_bytes_match_prefixes(path_slice, st.cache_prefixes) {
-                            Option.Some(st.cache_ttl_secs)
-                        } else {
-                            Option.None
-                        }
-                    })
-                } else {
-                    Option.None
-                }
-            },
-        }
-        if store_ttl is .Some(ttl_s) {
-            let cache_key: str = make_cache_key(req)
-            let now_ns: u64 = if meta.start_ns > 0u64 { meta.start_ns } else { std.sys.Clock.now() }
-            let entry: CachedEntry = make_cached_entry(
-                php_resp.status,
-                move php_resp.content_type.clone(),
-                move php_resp.headers.clone(),
-                move php_resp.body.clone(),
-            )
-            store_edge_cache(shared, cache_key, entry, ttl_s, now_ns)
-            std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| {
-                let _ = st.cache_misses.fetch_add(1u64, std.sync.Ordering.Relaxed)
-            })
-            cache_status = "MISS"
-        }
+    if cache_eligible && php_resp.status == 200u16 && !php_resp.is_stream && default_ttl > 0u64
+        && !headers_contain_name(php_resp.headers, "set-cookie")
+    {
+        let ttl_s: u64 = parse_cache_control_ttl(php_resp.headers) ?? default_ttl
+        let cache_key: str = make_cache_key(req)
+        let now_ns: u64 = if meta.start_ns > 0u64 { meta.start_ns } else { std.sys.Clock.now() }
+        let entry: CachedEntry = make_cached_entry(
+            php_resp.status,
+            move php_resp.content_type.clone(),
+            move php_resp.headers.clone(),
+            move php_resp.body.clone(),
+        )
+        store_edge_cache(shared, cache_key, entry, ttl_s, now_ns)
+        std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| {
+            let _ = st.cache_misses.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        })
+        cache_status = "MISS"
     }
 
-    let (resp, did_compress) = build_response_with_shared_zstd(
-        shared,
-        meta.request_id,
+    let sc: std.sync.Mutex<std.compress.zstd.CompressScratch> = std.sync.Mutex.new(std.compress.zstd.CompressScratch.new())
+    let (resp, did_compress) = build_http_response(
         php_resp.status,
         move php_resp.content_type,
         move php_resp.headers,
@@ -667,19 +748,15 @@ priv fn execute_php_outcome(
         enc,
         php_resp.is_stream,
         cache_status,
+        sc,
     )
+    let _ = std.sync.Mutex.into_inner(move sc)
     if did_compress {
         std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| {
             let _ = st.compressed_responses.fetch_add(1u64, std.sync.Ordering.Relaxed)
         })
     }
     http.Outcome.Reply(move resp)
-}
-
-priv layer OxidePhpWorker(shared: std.sync.Shared<RuntimeShared>): http.WorkerHandler needs { PhpHost, std.sys.Clock } {
-    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        execute_php_outcome(shared, meta, mut req)
-    }
 }
 
 priv layer AdminExchange(shared: std.sync.Shared<RuntimeShared>): http.Exchange needs { PhpHost } {
@@ -698,7 +775,7 @@ priv layer AdminExchange(shared: std.sync.Shared<RuntimeShared>): http.Exchange 
                 body: http.Body.Text(HEALTHZ_OK_JSON),
             })
         }
-        let (pool_h, ver, tot, hits, misses, comp, errs, cache_len) = std.sync.Shared.with<RuntimeShared, (u64, str, u64, u64, u64, u64, u64, u64)>(
+        let (pool_h, ver, tot, hits, misses, comp_b, errs, cache_len) = std.sync.Shared.with<RuntimeShared, (u64, str, u64, u64, u64, u64, u64, u64)>(
             shared,
             |st: RuntimeShared| -> (u64, str, u64, u64, u64, u64, u64, u64) {
                 (
@@ -714,6 +791,7 @@ priv layer AdminExchange(shared: std.sync.Shared<RuntimeShared>): http.Exchange 
             },
         )
         let ps: PhpPoolStats = php_read_stats(pool_h)
+        let comp: u64 = comp_b + ps.compressed_responses
         let rss: u64 = PhpHost.process_rss_bytes()
 
         if meta.route_id == ADMIN_ROUTE_STATS {
@@ -741,47 +819,47 @@ priv layer AdminExchange(shared: std.sync.Shared<RuntimeShared>): http.Exchange 
 }
 
 priv fn run_http_shard(
-    shard_idx: u64,
+    shard_idx: u32,
+    pool_handle: u64,
     move srv: http.BoundServer,
-    pool_workers: u64,
-    max_in_flight: u64,
     shared: std.sync.Shared<RuntimeShared>,
 ) needs { PhpHost, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
-    let wcfg: http.WorkerConfig = http.WorkerConfig {
-        offload: http.OffloadOptions { max_in_flight },
-        workers: pool_workers,
-    }
-    let wpool: http.WorkerPool = http.WorkerPool.new(wcfg) catch {
-        http.WorkerLimitExceeded { requested, limit } => {
-            std.sys.Stdio.eprintln("shard $shard_idx: WorkerPool requested=$requested > limit=$limit")
-            srv.close()
-            return
-        },
-    }
-    defer wpool.release()
+    let wake_slot: std.sync.Shared<std.sync.Mutex<WakeSlot>> = std.sync.Shared.new_mutex(WakeSlot {
+        wake: Option.None,
+        closed: false,
+    })
+    defer release_wake_slot(move wake_slot)
 
-    let shared_worker: std.sync.Shared<RuntimeShared> = shared.share()
-    defer release_shared(move shared_worker)
+    scope {
+        let wake_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let ws_ref: std.sync.Shared<std.sync.Mutex<WakeSlot>> = wake_slot.share()
+            defer release_wake_slot(move ws_ref)
+            loop {
+                if PhpHost.wait_shard(pool_handle, shard_idx) == 0i32 { break }
+                signal_wake_slot(ws_ref)
+            }
+        }
 
-    provide { http.SseHub.None, OxidePhpWorker(shared_worker) } {
-        scope {
-            let wt: std.tasks.Task<(), std.tasks.NoError> = fork { wpool.run() }
-            let run_err: str = provide { http.WorkerLane.FromPool(wpool) } {
-                provide { OxideExchange(shared), http.Ticker.None, http.PipeLane.None } {
-                    try {
-                        srv.run()?
-                        ""
-                    } catch {
-                        std.sys.IoError { .. } => "io error on HTTP shard",
-                        _ => "route conflict",
-                    }
+        let ws_lane: std.sync.Shared<std.sync.Mutex<WakeSlot>> = wake_slot.share()
+        defer release_wake_slot(move ws_lane)
+        let s_lane: std.sync.Shared<RuntimeShared> = shared.share()
+        defer release_shared(move s_lane)
+
+        let run_err: str = provide { DirectPhpWorkerLane(shard_idx, pool_handle, ws_lane, s_lane) } {
+            provide { OxideExchange(shared), http.Ticker.None, http.SseHub.None, http.PipeLane.None } {
+                try {
+                    srv.run()?
+                    ""
+                } catch {
+                    std.sys.IoError { .. } => "io error on HTTP shard",
+                    _ => "route conflict",
                 }
             }
-            wpool.close()
-            let _ = std.tasks.Task.join_ok(move wt)
-            if run_err.len() > 0u64 {
-                std.sys.Stdio.eprintln("shard $shard_idx stopped: $run_err")
-            }
+        }
+        PhpHost.close_shard(pool_handle, shard_idx)
+        let _ = std.tasks.Task.join_ok(move wake_task)
+        if run_err.len() > 0u64 {
+            std.sys.Stdio.eprintln("shard $shard_idx stopped: $run_err")
         }
     }
 }
@@ -805,7 +883,6 @@ pub fn main() -> u8 needs { std.sys.Host } {
         let cfg: RuntimeConfig = load_config()
         let php_ver: str = php_version_str()
 
-        // Open signal watcher BEFORE spawning worker threads so Linux signalfd mask is inherited
         let sig_watcher_opt: Option<std.sys.SignalWatcher> = try {
             Option.Some(std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?)
         } catch {
@@ -814,7 +891,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
 
         let script_b: Vec<u8> = std.bytes.of_str(cfg.script_path)
         let ini_b: Vec<u8> = std.bytes.of_str("")
-        let queue_cap: u32 = (cfg.php_workers.to_u64() * 64u64).to_u32()
+        let queue_cap: u32 = 2048u32
 
         let pool_handle: u64 = PhpHost.start(
             script_b.view_of(),
@@ -854,10 +931,6 @@ pub fn main() -> u8 needs { std.sys.Host } {
             cache_ttl_secs: cfg.cache_ttl_secs,
             edge_cache: move edge_cache,
             cache_populated: std.sync.Atomic.new<bool>(false),
-            zstd_sc0: std.sync.Mutex.new(std.compress.zstd.CompressScratch.new()),
-            zstd_sc1: std.sync.Mutex.new(std.compress.zstd.CompressScratch.new()),
-            zstd_sc2: std.sync.Mutex.new(std.compress.zstd.CompressScratch.new()),
-            zstd_sc3: std.sync.Mutex.new(std.compress.zstd.CompressScratch.new()),
             total_requests: std.sync.Atomic.new<u64>(0u64),
             cache_hits: std.sync.Atomic.new<u64>(0u64),
             cache_misses: std.sync.Atomic.new<u64>(0u64),
@@ -867,20 +940,11 @@ pub fn main() -> u8 needs { std.sys.Host } {
         })
         defer release_shared(move shared)
 
-        let max_pool_w: u64 = http.WorkerPool.max_workers()
-        let shards: u64 = std.num.max<u64>(cfg.http_threads, 1u64)
-        // Size offload workers per shard to 2x PHP workers so each reactor shard can overlap
-        // OffloadQueue completion wakes with PHP execution without starving the ZTS pool.
-        let wanted_per_shard: u64 = cfg.php_workers.to_u64() * 2u64
-        let per_shard_workers: u64 = std.num.max<u64>(
-            1u64,
-            std.num.min<u64>(wanted_per_shard, max_pool_w / shards),
-        )
-        let per_shard_in_flight: u64 = std.num.max<u64>(cfg.php_workers.to_u64() * 64u64, 256u64)
+        let shards: u64 = std.num.min<u64>(std.num.max<u64>(cfg.http_threads, 1u64), 16u64)
         let per_shard_conns: u64 = std.num.max<u64>(cfg.max_connections / shards, 256u64)
 
         let _ = std.sys.Stdio.write_out(
-            "OxidePHP-Blood ready | php=${php_ver} | php_workers=${cfg.php_workers} | http_shards=$shards | shard_workers=$per_shard_workers (max_pool=$max_pool_w) | listen_port=${cfg.listen_port}\n"
+            "OxidePHP-Blood ready (1-hop DirectPhpWorkerLane) | php=${php_ver} | php_workers=${cfg.php_workers} | http_shards=$shards | listen_port=${cfg.listen_port}\n"
         ) ?? ()
 
         let http_cfg: http.Config = http.Config {
@@ -932,7 +996,6 @@ pub fn main() -> u8 needs { std.sys.Host } {
             i += 1u64
         }
 
-        // Optional admin server on 127.0.0.1:9090
         let has_admin: bool = false
         if cfg.admin_enabled {
             let abind: Option<(http.BoundServer, http.ServerHandle)> = try {
@@ -1023,13 +1086,13 @@ pub fn main() -> u8 needs { std.sys.Host } {
 
             let shard_idx: u64 = 0u64
             while shard_idx < shards {
-                let idx: u64 = shard_idx
+                let idx: u32 = shard_idx.to_u32()
                 shard_idx += 1u64
                 tasks.push_linear(fork {
                     let s_ref: std.sync.Shared<RuntimeShared> = shared.share()
                     defer release_shared(move s_ref)
                     if srv_ch.try_recv() is .Ok(srv) {
-                        run_http_shard(idx, move srv, per_shard_workers, per_shard_in_flight, s_ref)
+                        run_http_shard(idx, pool_handle, move srv, s_ref)
                     }
                 })
             }

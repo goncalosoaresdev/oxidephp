@@ -13,6 +13,39 @@ pub shareable extern service PhpHost {
         request_timeout_secs: u64,
         expose_errors: i32,
     ) -> u64 = "oxide_blood_php_start";
+    fn submit_async(
+        pool_handle: u64,
+        shard_idx: u32,
+        conn_slot: u32,
+        conn_gen: u32,
+        req_id: u64,
+        method: [u8],
+        uri: [u8],
+        path: [u8],
+        query: [u8],
+        remote_addr: [u8],
+        raw_headers: [u8],
+        body: [u8],
+        enc_flag: i32,
+    ) -> i32 = "oxide_blood_php_submit_async";
+    fn wait_shard(pool_handle: u64, shard_idx: u32) -> i32 = "oxide_blood_php_wait_shard";
+    fn close_shard(pool_handle: u64, shard_idx: u32) = "oxide_blood_php_close_shard";
+    fn poll_done(
+        pool_handle: u64,
+        shard_idx: u32,
+        mut out_meta: [u64],
+        mut out_ct: [u8],
+        mut out_headers: [u8],
+        mut out_body: [u8],
+    ) -> i32 = "oxide_blood_php_poll_done";
+    fn take_async_job(
+        pool_handle: u64,
+        job_handle: u64,
+        mut out_ct: [u8],
+        mut out_headers: [u8],
+        mut out_body: [u8],
+    ) -> i32 = "oxide_blood_php_take_async_job";
+    fn in_flight(pool_handle: u64) -> u64 = "oxide_blood_php_in_flight";
     fn execute(
         pool_handle: u64,
         method: [u8],
@@ -54,6 +87,7 @@ pub struct PhpPoolStats {
     pub gc_runs: u64,
     pub current_php_memory_bytes: u64,
     pub peak_php_memory_bytes: u64,
+    pub compressed_responses: u64,
 }
 
 pub struct PhpError {
@@ -71,7 +105,7 @@ pub fn php_version_str() -> str needs { PhpHost } {
 }
 
 pub fn php_read_stats(pool_handle: u64) -> PhpPoolStats needs { PhpHost } {
-    let raw: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let raw: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
     PhpHost.stats(pool_handle, mut raw.view_of_mut())
     PhpPoolStats {
         php_requests: raw[0u64],
@@ -80,7 +114,21 @@ pub fn php_read_stats(pool_handle: u64) -> PhpPoolStats needs { PhpHost } {
         gc_runs: raw[3u64],
         current_php_memory_bytes: raw[4u64],
         peak_php_memory_bytes: raw[5u64],
+        compressed_responses: raw[6u64],
     }
+}
+
+pub fn ct_from_bytes(bytes: [u8]) -> str {
+    let n: u64 = bytes.len()
+    if n == 0u64 { return "text/plain; charset=utf-8" }
+    // Fast static-literal match for "application/json" (16 bytes) -> zero heap allocation
+    if n == 16u64 && bytes[0u64] == 97u8 && bytes[12u64] == 106u8 && bytes[15u64] == 110u8 {
+        return "application/json"
+    }
+    if n == 17u64 && bytes[0u64] == 116u8 && bytes[5u64] == 101u8 && bytes[16u64] == 109u8 {
+        return "text/event-stream"
+    }
+    std.text.from_utf8_lossy(bytes)
 }
 
 pub fn php_execute_request(
@@ -95,8 +143,6 @@ pub fn php_execute_request(
 ) -> PhpResponse needs { PhpHost } fails { PhpError } {
     let meta: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
 
-    // Right-sized fast-path buffers (~1.3 KB instead of 17.5 KB zero-fill per request);
-    // larger responses (e.g. /api/large 8 KB) seamlessly allocate exact size via take_result.
     let ct_buf: Vec<u8> = std.Vec.with_capacity_u8(64u64)
     std.Vec.resize_u8(mut ct_buf, 64u64, 0u8)
     let hdr_buf: Vec<u8> = std.Vec.with_capacity_u8(256u64)
@@ -144,11 +190,7 @@ pub fn php_execute_request(
             mut big_hdr.view_of_mut(),
             mut big_body.view_of_mut(),
         )
-        let ct: str = if ct_len > 0u64 {
-            std.text.from_utf8_lossy(big_ct.view_of()[0u64..ct_len])
-        } else {
-            "text/plain; charset=utf-8"
-        }
+        let ct: str = ct_from_bytes(big_ct.view_of()[0u64..ct_len])
         let hdrs: str = if hdr_len > 0u64 {
             std.text.from_utf8_lossy(big_hdr.view_of()[0u64..hdr_len])
         } else {
@@ -164,11 +206,7 @@ pub fn php_execute_request(
         }
     }
 
-    let ct: str = if ct_len > 0u64 {
-        std.text.from_utf8_lossy(ct_buf.view_of()[0u64..ct_len])
-    } else {
-        "text/plain; charset=utf-8"
-    }
+    let ct: str = ct_from_bytes(ct_buf.view_of()[0u64..ct_len])
     let hdrs: str = if hdr_len > 0u64 {
         std.text.from_utf8_lossy(hdr_buf.view_of()[0u64..hdr_len])
     } else {
