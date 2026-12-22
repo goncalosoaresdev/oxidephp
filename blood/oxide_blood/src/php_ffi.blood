@@ -1,0 +1,185 @@
+namespace oxide_blood
+
+pub shareable extern service PhpHost {
+    fn version(mut out_buf: [u8]) -> u64 = "oxide_blood_php_version";
+    fn start(
+        script_path: [u8],
+        ini_entries: [u8],
+        workers: u32,
+        queue_cap: u32,
+        max_requests: u64,
+        max_memory_mb: u64,
+        gc_interval: u64,
+        request_timeout_secs: u64,
+        expose_errors: i32,
+    ) -> u64 = "oxide_blood_php_start";
+    fn execute(
+        pool_handle: u64,
+        method: [u8],
+        uri: [u8],
+        path: [u8],
+        query: [u8],
+        remote_addr: [u8],
+        raw_headers: [u8],
+        body: [u8],
+        mut out_meta: [u64],
+        mut out_ct: [u8],
+        mut out_headers: [u8],
+        mut out_body: [u8],
+    ) -> i32 = "oxide_blood_php_execute";
+    fn take_result(
+        result_handle: u64,
+        mut out_ct: [u8],
+        mut out_headers: [u8],
+        mut out_body: [u8],
+    ) -> i32 = "oxide_blood_php_take_result";
+    fn stats(pool_handle: u64, mut out_stats: [u64]) = "oxide_blood_php_stats";
+    fn process_rss_bytes() -> u64 = "oxide_blood_process_rss_bytes";
+    fn shutdown(pool_handle: u64) = "oxide_blood_php_shutdown";
+}
+
+pub struct PhpResponse {
+    pub status: u16,
+    pub content_type: str,
+    pub headers: str,
+    pub body: Vec<u8>,
+    pub is_stream: bool,
+}
+
+@derive(Copy)
+pub struct PhpPoolStats {
+    pub php_requests: u64,
+    pub active_workers: u64,
+    pub worker_recycles: u64,
+    pub gc_runs: u64,
+    pub current_php_memory_bytes: u64,
+    pub peak_php_memory_bytes: u64,
+}
+
+pub struct PhpError {
+    pub code: i32,
+    pub message: str,
+}
+
+pub fn php_version_str() -> str needs { PhpHost } {
+    let buf: Vec<u8> = std.Vec.with_capacity_u8(64u64)
+    std.Vec.resize_u8(mut buf, 64u64, 0u8)
+    let n: u64 = PhpHost.version(mut buf.view_of_mut())
+    if n == 0u64 { return "unknown" }
+    let capped: u64 = std.num.min<u64>(n, 64u64)
+    std.text.from_utf8_lossy(buf.view_of()[0u64..capped])
+}
+
+pub fn php_read_stats(pool_handle: u64) -> PhpPoolStats needs { PhpHost } {
+    let raw: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    PhpHost.stats(pool_handle, mut raw.view_of_mut())
+    PhpPoolStats {
+        php_requests: raw[0u64],
+        active_workers: raw[1u64],
+        worker_recycles: raw[2u64],
+        gc_runs: raw[3u64],
+        current_php_memory_bytes: raw[4u64],
+        peak_php_memory_bytes: raw[5u64],
+    }
+}
+
+pub fn php_execute_request(
+    pool_handle: u64,
+    method: [u8],
+    uri: [u8],
+    path: [u8],
+    query: [u8],
+    remote_addr: [u8],
+    raw_headers: [u8],
+    body: [u8],
+) -> PhpResponse needs { PhpHost } fails { PhpError } {
+    let meta: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+
+    // Right-sized fast-path buffers (~1.3 KB instead of 17.5 KB zero-fill per request);
+    // larger responses (e.g. /api/large 8 KB) seamlessly allocate exact size via take_result.
+    let ct_buf: Vec<u8> = std.Vec.with_capacity_u8(64u64)
+    std.Vec.resize_u8(mut ct_buf, 64u64, 0u8)
+    let hdr_buf: Vec<u8> = std.Vec.with_capacity_u8(256u64)
+    std.Vec.resize_u8(mut hdr_buf, 256u64, 0u8)
+    let body_buf: Vec<u8> = std.Vec.with_capacity_u8(1024u64)
+    std.Vec.resize_u8(mut body_buf, 1024u64, 0u8)
+
+    let rc: i32 = PhpHost.execute(
+        pool_handle,
+        method,
+        uri,
+        path,
+        query,
+        remote_addr,
+        raw_headers,
+        body,
+        mut meta.view_of_mut(),
+        mut ct_buf.view_of_mut(),
+        mut hdr_buf.view_of_mut(),
+        mut body_buf.view_of_mut(),
+    )
+
+    if rc < 0i32 {
+        fail PhpError { code: rc, message: "PHP worker execution failed" }
+    }
+
+    let status: u16 = meta[0u64].to_u16()
+    let ct_len: u64 = meta[1u64]
+    let hdr_len: u64 = meta[2u64]
+    let body_len: u64 = meta[3u64]
+    let is_stream: bool = (meta[4u64] & 1u64) != 0u64
+    let overflow_handle: u64 = meta[5u64]
+
+    if rc == 1i32 && overflow_handle != 0u64 {
+        let big_ct: Vec<u8> = std.Vec.with_capacity_u8(std.num.max<u64>(ct_len, 1u64))
+        std.Vec.resize_u8(mut big_ct, std.num.max<u64>(ct_len, 1u64), 0u8)
+        let big_hdr: Vec<u8> = std.Vec.with_capacity_u8(std.num.max<u64>(hdr_len, 1u64))
+        std.Vec.resize_u8(mut big_hdr, std.num.max<u64>(hdr_len, 1u64), 0u8)
+        let big_body: Vec<u8> = std.Vec.with_capacity_u8(std.num.max<u64>(body_len, 1u64))
+        std.Vec.resize_u8(mut big_body, std.num.max<u64>(body_len, 1u64), 0u8)
+
+        let _ = PhpHost.take_result(
+            overflow_handle,
+            mut big_ct.view_of_mut(),
+            mut big_hdr.view_of_mut(),
+            mut big_body.view_of_mut(),
+        )
+        let ct: str = if ct_len > 0u64 {
+            std.text.from_utf8_lossy(big_ct.view_of()[0u64..ct_len])
+        } else {
+            "text/plain; charset=utf-8"
+        }
+        let hdrs: str = if hdr_len > 0u64 {
+            std.text.from_utf8_lossy(big_hdr.view_of()[0u64..hdr_len])
+        } else {
+            ""
+        }
+        big_body.truncate(body_len)
+        return PhpResponse {
+            status,
+            content_type: ct,
+            headers: hdrs,
+            body: move big_body,
+            is_stream,
+        }
+    }
+
+    let ct: str = if ct_len > 0u64 {
+        std.text.from_utf8_lossy(ct_buf.view_of()[0u64..ct_len])
+    } else {
+        "text/plain; charset=utf-8"
+    }
+    let hdrs: str = if hdr_len > 0u64 {
+        std.text.from_utf8_lossy(hdr_buf.view_of()[0u64..hdr_len])
+    } else {
+        ""
+    }
+    body_buf.truncate(body_len)
+    PhpResponse {
+        status,
+        content_type: ct,
+        headers: hdrs,
+        body: move body_buf,
+        is_stream,
+    }
+}

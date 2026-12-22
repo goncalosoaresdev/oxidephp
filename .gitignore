@@ -2,6 +2,9 @@
 /target/
 **/*.rs.bk
 
+# Blood build cache
+.blood/
+
 # Environment & secrets
 .env
 .env.*

@@ -1,0 +1,52 @@
+# syntax=docker/dockerfile:1.7
+
+ARG BASE_IMAGE=oxidephp:php8.3
+ARG BLOOD_VERSION=0.0.19
+
+# Stage 1: Build OxidePHP Blood binary against the exact same ZTS libphp from BASE_IMAGE
+FROM ${BASE_IMAGE} AS blood-builder
+ARG BLOOD_VERSION
+
+USER root
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    clang-19 \
+    curl \
+    git \
+    lld-19 \
+    pkg-config \
+    xz-utils \
+    && ln -sf /usr/bin/clang-19 /usr/local/bin/clang \
+    && ln -sf /usr/bin/lld-19 /usr/local/bin/lld \
+    && ln -sf /usr/bin/ld.lld-19 /usr/local/bin/ld.lld \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV BLOOD_HOME=/opt/blood
+ENV PATH="/opt/blood/bin:${PATH}"
+
+RUN curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh \
+    && sh install.sh --version "${BLOOD_VERSION}" --root /opt/blood \
+    && rm -f install.sh \
+    && blood --version
+
+WORKDIR /build/oxide_blood
+COPY blood/oxide_blood/package.blood blood/oxide_blood/package.lock ./
+RUN blood pkg fetch
+
+COPY blood/oxide_blood/csrc ./csrc
+COPY blood/oxide_blood/src ./src
+
+RUN blood check \
+    && blood test \
+    && blood build oxide_blood.main -o /usr/local/bin/oxidephp-blood \
+    && (strip /usr/local/bin/oxidephp-blood 2>/dev/null || true)
+
+# Stage 2: Identical runtime environment to oxidephp:php8.3, swapping only the entrypoint binary
+FROM ${BASE_IMAGE} AS runtime
+
+COPY --from=blood-builder /usr/local/bin/oxidephp-blood /usr/local/bin/oxidephp-blood
+
+USER oxide
+
+ENTRYPOINT ["/usr/local/bin/oxidephp-blood"]

@@ -1,0 +1,41 @@
+namespace oxide_blood
+
+test "negotiate_encoding prefers zstd over gzip and respects q=0" {
+    assert negotiate_encoding(Option.None) == Encoding.None
+    assert negotiate_encoding(Option.Some("gzip, deflate, br")) == Encoding.Gzip
+    assert negotiate_encoding(Option.Some("gzip, zstd, br")) == Encoding.Zstd
+    assert negotiate_encoding(Option.Some("zstd;q=0, gzip;q=1")) == Encoding.Gzip
+    assert negotiate_encoding(Option.Some("gzip;q=0")) == Encoding.None
+}
+
+test "parse_cache_control_ttl handles public max-age and rejects private/no-store/set-cookie" {
+    assert parse_cache_control_ttl("Cache-Control: public, max-age=1\r\n") == Option.Some(1u64)
+    assert parse_cache_control_ttl("Cache-Control: public, max-age=10, s-maxage=30\r\n") == Option.Some(30u64)
+    assert parse_cache_control_ttl("Cache-Control: private, max-age=60\r\n") == Option.None
+    assert parse_cache_control_ttl("Cache-Control: no-store, max-age=60\r\n") == Option.None
+    assert parse_cache_control_ttl("Cache-Control: public, max-age=60\r\nSet-Cookie: sid=1\r\n") == Option.None
+}
+
+test "parse_cgroup_v2_cpus computes ceiling" {
+    assert parse_cgroup_v2_cpus("max 100000\n") == Option.None
+    assert parse_cgroup_v2_cpus("200000 100000\n") == Option.Some(2u64)
+    assert parse_cgroup_v2_cpus("150000 100000\n") == Option.Some(2u64)
+}
+
+test "build_http_response compresses large JSON with zstd and gzip" {
+    let sc: std.sync.Mutex<std.compress.zstd.CompressScratch> = std.sync.Mutex.new(std.compress.zstd.CompressScratch.new())
+    let payload: Vec<u8> = std.bytes.of_str("{\"items\":[1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10]}")
+    let (resp_z, comp_z) = build_http_response(200u16, move "application/json", move "", payload.clone(), Encoding.Zstd, false, "", sc)
+    assert comp_z
+    assert headers_contain_name(resp_z.headers, "content-encoding")
+
+    let (resp_g, comp_g) = build_http_response(200u16, move "application/json", move "", payload.clone(), Encoding.Gzip, false, "", sc)
+    assert comp_g
+    assert headers_contain_name(resp_g.headers, "content-encoding")
+
+    // SSE streams are never compressed
+    let (resp_sse, comp_sse) = build_http_response(200u16, move "text/event-stream", move "", move payload, Encoding.Zstd, true, "", sc)
+    assert !comp_sse
+    assert !headers_contain_name(resp_sse.headers, "content-encoding")
+    let _ = std.sync.Mutex.into_inner(move sc)
+}
