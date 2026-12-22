@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 420" width="1280" height="420">
+  <defs>
+    <linearGradient id="bn_oxOuter" x1="12%" y1="4%" x2="88%" y2="96%">
+      <stop offset="0%" stop-color="#FF9A4A"/>
+      <stop offset="48%" stop-color="#FF551A"/>
+      <stop offset="100%" stop-color="#D43008"/>
+    </linearGradient>
+    <linearGradient id="bn_oxInner" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#9A2004"/>
+      <stop offset="55%" stop-color="#E6410E"/>
+      <stop offset="100%" stop-color="#FF7B32"/>
+    </linearGradient>
+    <linearGradient id="bn_phpOuter" x1="4%" y1="4%" x2="96%" y2="96%">
+      <stop offset="0%" stop-color="#B0B4FF"/>
+      <stop offset="50%" stop-color="#7077FF"/>
+      <stop offset="100%" stop-color="#484DD6"/>
+    </linearGradient>
+    <linearGradient id="bn_phpInner" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#3437A6"/>
+      <stop offset="55%" stop-color="#5D63EB"/>
+      <stop offset="100%" stop-color="#9B9FFF"/>
+    </linearGradient>
+    <mask id="bn_maskPhp" maskUnits="userSpaceOnUse" x="-300" y="-240" width="600" height="480">
+      <rect x="-300" y="-240" width="600" height="480" fill="#FFFFFF"/>
+      <path d="M -134.05,-173.38 A 187,187 0 0 1 115.76,-51.54 L 25.40,-25.63 A 93,93 0 0 0 -98.84,-86.23 Z" fill="#000000"/>
+    </mask>
+    <mask id="bn_maskOx" maskUnits="userSpaceOnUse" x="-300" y="-240" width="600" height="480">
+      <rect x="-300" y="-240" width="600" height="480" fill="#FFFFFF"/>
+      <path d="M 134.05,173.38 A 187,187 0 0 1 -115.76,51.54 L -25.40,25.63 A 93,93 0 0 0 98.84,86.23 Z" fill="#000000"/>
+    </mask>
+    <clipPath id="bn_clipPhp">
+      <path d="M -108.00,0.00 A 172,172 0 1 0 236.00,0.00 A 172,172 0 1 0 -108.00,0.00 Z M -44.00,0.00 A 108,108 0 1 1 172.00,0.00 A 108,108 0 1 1 -44.00,0.00 Z" clip-rule="evenodd"/>
+    </clipPath>
+    <clipPath id="bn_clipOx">
+      <path d="M -236.00,0.00 A 172,172 0 1 0 108.00,0.00 A 172,172 0 1 0 -236.00,0.00 Z M -172.00,0.00 A 108,108 0 1 1 44.00,0.00 A 108,108 0 1 1 -172.00,0.00 Z" clip-rule="evenodd"/>
+    </clipPath>
+    <filter id="bn_aoBlur" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="8"/>
+    </filter>
+    
+    <radialGradient id="bn_bg" cx="24%" cy="50%" r="72%">
+      <stop offset="0%" stop-color="#151826"/>
+      <stop offset="55%" stop-color="#0C0E16"/>
+      <stop offset="100%" stop-color="#07080D"/>
+    </radialGradient>
+    <radialGradient id="bn_glowOx" cx="18%" cy="50%" r="28%">
+      <stop offset="0%" stop-color="#FF551A" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#FF551A" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="bn_glowPhp" cx="28%" cy="50%" r="30%">
+      <stop offset="0%" stop-color="#6F76FF" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#6F76FF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="bn_phpTxt" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#A6AAFF"/>
+      <stop offset="100%" stop-color="#6F76F6"/>
+    </linearGradient>
+    <pattern id="bn_grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#FFFFFF" stroke-opacity="0.035" stroke-width="1"/>
+    </pattern>
+  </defs>
+  <rect width="1280" height="420" rx="20" fill="url(#bn_bg)"/>
+  <rect width="1280" height="420" rx="20" fill="url(#bn_grid)"/>
+  <rect width="1280" height="420" rx="20" fill="url(#bn_glowOx)"/>
+  <rect width="1280" height="420" rx="20" fill="url(#bn_glowPhp)"/>
+  <rect x="0.75" y="0.75" width="1278.5" height="418.5" rx="19.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="1.5"/>
+
+
+  <g transform="translate(232, 210) scale(0.68)">
+    <g mask="url(#bn_maskPhp)">
+      <path d="M -108.00,0.00 A 172,172 0 1 0 236.00,0.00 A 172,172 0 1 0 -108.00,0.00 Z M -76.00,0.00 A 140,140 0 1 1 204.00,0.00 A 140,140 0 1 1 -76.00,0.00 Z" fill="url(#bn_phpOuter)" fill-rule="evenodd"/>
+      <path d="M -76.00,0.00 A 140,140 0 1 0 204.00,0.00 A 140,140 0 1 0 -76.00,0.00 Z M -44.00,0.00 A 108,108 0 1 1 172.00,0.00 A 108,108 0 1 1 -44.00,0.00 Z" fill="url(#bn_phpInner)" fill-rule="evenodd"/>
+      <circle cx="64" cy="0" r="140" fill="none" stroke="#D8DBFF" stroke-width="2.4" stroke-opacity="0.72"/>
+      <g clip-path="url(#bn_clipPhp)">
+        <path d="M -155.62,-187.85 A 209,209 0 0 1 140.43,-43.45 L 5.45,-14.76 A 71,71 0 0 0 -95.12,-63.81 Z" fill="#090A14" fill-opacity="0.42" filter="url(#bn_aoBlur)"/>
+      </g>
+    </g>
+    <g mask="url(#bn_maskOx)">
+      <path d="M -236.00,0.00 A 172,172 0 1 0 108.00,0.00 A 172,172 0 1 0 -236.00,0.00 Z M -204.00,0.00 A 140,140 0 1 1 76.00,0.00 A 140,140 0 1 1 -204.00,0.00 Z" fill="url(#bn_oxOuter)" fill-rule="evenodd"/>
+      <path d="M -204.00,0.00 A 140,140 0 1 0 76.00,0.00 A 140,140 0 1 0 -204.00,0.00 Z M -172.00,0.00 A 108,108 0 1 1 44.00,0.00 A 108,108 0 1 1 -172.00,0.00 Z" fill="url(#bn_oxInner)" fill-rule="evenodd"/>
+      <circle cx="-64" cy="0" r="140" fill="none" stroke="#FFC38A" stroke-width="2.4" stroke-opacity="0.72"/>
+      <g clip-path="url(#bn_clipOx)">
+        <path d="M 155.62,187.85 A 209,209 0 0 1 -140.43,43.45 L -5.45,14.76 A 71,71 0 0 0 95.12,63.81 Z" fill="#1A0802" fill-opacity="0.42" filter="url(#bn_aoBlur)"/>
+      </g>
+    </g>
+  </g>
+    
+
+  <g transform="translate(454, -24)">
+    <text x="0" y="216" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="118" letter-spacing="-3">
+      <tspan font-weight="800" fill="#F8FAFC">Oxide</tspan><tspan font-weight="600" fill="url(#bn_phpTxt)">PHP</tspan>
+    </text>
+    <text x="4" y="274" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="28" font-weight="400" letter-spacing="0.2" fill="#94A3B8">
+      High-performance Rust runtime for PHP &amp; Laravel
+    </text>
+    <g transform="translate(4, 304)" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, monospace" font-size="15" font-weight="600">
+      <rect x="0" y="0" width="126" height="32" rx="16" fill="#FF551A" fill-opacity="0.14" stroke="#FF6B35" stroke-opacity="0.35"/>
+      <text x="63" y="21" text-anchor="middle" fill="#FF9259">Rust · Tokio</text>
+
+      <rect x="138" y="0" width="154" height="32" rx="16" fill="#6F76FF" fill-opacity="0.14" stroke="#858BFF" stroke-opacity="0.35"/>
+      <text x="215" y="21" text-anchor="middle" fill="#A6AAFF">Embedded ZTS</text>
+
+      <rect x="304" y="0" width="152" height="32" rx="16" fill="#FFFFFF" fill-opacity="0.06" stroke="#FFFFFF" stroke-opacity="0.16"/>
+      <text x="380" y="21" text-anchor="middle" fill="#CBD5E1">HTTP/2 · AMQP</text>
+    </g>
+  </g>
+</svg>

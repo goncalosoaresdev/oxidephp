@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 220" width="820" height="220">
+  <defs>
+    <linearGradient id="lt_oxOuter" x1="12%" y1="4%" x2="88%" y2="96%">
+      <stop offset="0%" stop-color="#FF9A4A"/>
+      <stop offset="48%" stop-color="#FF551A"/>
+      <stop offset="100%" stop-color="#D43008"/>
+    </linearGradient>
+    <linearGradient id="lt_oxInner" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#9A2004"/>
+      <stop offset="55%" stop-color="#E6410E"/>
+      <stop offset="100%" stop-color="#FF7B32"/>
+    </linearGradient>
+    <linearGradient id="lt_phpOuter" x1="4%" y1="4%" x2="96%" y2="96%">
+      <stop offset="0%" stop-color="#B0B4FF"/>
+      <stop offset="50%" stop-color="#7077FF"/>
+      <stop offset="100%" stop-color="#484DD6"/>
+    </linearGradient>
+    <linearGradient id="lt_phpInner" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#3437A6"/>
+      <stop offset="55%" stop-color="#5D63EB"/>
+      <stop offset="100%" stop-color="#9B9FFF"/>
+    </linearGradient>
+    <mask id="lt_maskPhp" maskUnits="userSpaceOnUse" x="-300" y="-240" width="600" height="480">
+      <rect x="-300" y="-240" width="600" height="480" fill="#FFFFFF"/>
+      <path d="M -134.05,-173.38 A 187,187 0 0 1 115.76,-51.54 L 25.40,-25.63 A 93,93 0 0 0 -98.84,-86.23 Z" fill="#000000"/>
+    </mask>
+    <mask id="lt_maskOx" maskUnits="userSpaceOnUse" x="-300" y="-240" width="600" height="480">
+      <rect x="-300" y="-240" width="600" height="480" fill="#FFFFFF"/>
+      <path d="M 134.05,173.38 A 187,187 0 0 1 -115.76,51.54 L -25.40,25.63 A 93,93 0 0 0 98.84,86.23 Z" fill="#000000"/>
+    </mask>
+    <clipPath id="lt_clipPhp">
+      <path d="M -108.00,0.00 A 172,172 0 1 0 236.00,0.00 A 172,172 0 1 0 -108.00,0.00 Z M -44.00,0.00 A 108,108 0 1 1 172.00,0.00 A 108,108 0 1 1 -44.00,0.00 Z" clip-rule="evenodd"/>
+    </clipPath>
+    <clipPath id="lt_clipOx">
+      <path d="M -236.00,0.00 A 172,172 0 1 0 108.00,0.00 A 172,172 0 1 0 -236.00,0.00 Z M -172.00,0.00 A 108,108 0 1 1 44.00,0.00 A 108,108 0 1 1 -172.00,0.00 Z" clip-rule="evenodd"/>
+    </clipPath>
+    <filter id="lt_aoBlur" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="8"/>
+    </filter>
+    
+    <linearGradient id="lt_phpTxt" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#5B61EB"/>
+      <stop offset="100%" stop-color="#4338CA"/>
+    </linearGradient>
+  </defs>
+
+  <g transform="translate(142, 110) scale(0.48)">
+    <g mask="url(#lt_maskPhp)">
+      <path d="M -108.00,0.00 A 172,172 0 1 0 236.00,0.00 A 172,172 0 1 0 -108.00,0.00 Z M -76.00,0.00 A 140,140 0 1 1 204.00,0.00 A 140,140 0 1 1 -76.00,0.00 Z" fill="url(#lt_phpOuter)" fill-rule="evenodd"/>
+      <path d="M -76.00,0.00 A 140,140 0 1 0 204.00,0.00 A 140,140 0 1 0 -76.00,0.00 Z M -44.00,0.00 A 108,108 0 1 1 172.00,0.00 A 108,108 0 1 1 -44.00,0.00 Z" fill="url(#lt_phpInner)" fill-rule="evenodd"/>
+      <circle cx="64" cy="0" r="140" fill="none" stroke="#D8DBFF" stroke-width="2.4" stroke-opacity="0.72"/>
+      <g clip-path="url(#lt_clipPhp)">
+        <path d="M -155.62,-187.85 A 209,209 0 0 1 140.43,-43.45 L 5.45,-14.76 A 71,71 0 0 0 -95.12,-63.81 Z" fill="#090A14" fill-opacity="0.42" filter="url(#lt_aoBlur)"/>
+      </g>
+    </g>
+    <g mask="url(#lt_maskOx)">
+      <path d="M -236.00,0.00 A 172,172 0 1 0 108.00,0.00 A 172,172 0 1 0 -236.00,0.00 Z M -204.00,0.00 A 140,140 0 1 1 76.00,0.00 A 140,140 0 1 1 -204.00,0.00 Z" fill="url(#lt_oxOuter)" fill-rule="evenodd"/>
+      <path d="M -204.00,0.00 A 140,140 0 1 0 76.00,0.00 A 140,140 0 1 0 -204.00,0.00 Z M -172.00,0.00 A 108,108 0 1 1 44.00,0.00 A 108,108 0 1 1 -172.00,0.00 Z" fill="url(#lt_oxInner)" fill-rule="evenodd"/>
+      <circle cx="-64" cy="0" r="140" fill="none" stroke="#FFC38A" stroke-width="2.4" stroke-opacity="0.72"/>
+      <g clip-path="url(#lt_clipOx)">
+        <path d="M 155.62,187.85 A 209,209 0 0 1 -140.43,43.45 L -5.45,14.76 A 71,71 0 0 0 95.12,63.81 Z" fill="#1A0802" fill-opacity="0.42" filter="url(#lt_aoBlur)"/>
+      </g>
+    </g>
+  </g>
+    
+  <text x="292" y="146" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="108" letter-spacing="-2.5">
+    <tspan font-weight="800" fill="#0F172A">Oxide</tspan><tspan font-weight="600" fill="url(#lt_phpTxt)">PHP</tspan>
+  </text>
+</svg>

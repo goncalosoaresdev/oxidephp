@@ -1,8 +1,16 @@
-# OxidePHP
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/oxidephp-logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/oxidephp-logo-light.svg" />
+    <img alt="OxidePHP" src="assets/oxidephp-logo-light.svg" width="380" />
+  </picture>
+</p>
 
-[![CI](https://github.com/goncalosoaresdev/oxidephp/actions/workflows/ci.yml/badge.svg)](https://github.com/goncalosoaresdev/oxidephp/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![PHP Versions](https://img.shields.io/badge/PHP-8.2%20--%208.6-777BB4.svg)](#supported-versions--bundled-extensions)
+<p align="center">
+  <a href="https://github.com/goncalosoaresdev/oxidephp/actions/workflows/ci.yml"><img src="https://github.com/goncalosoaresdev/oxidephp/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
+  <a href="#supported-versions--bundled-extensions"><img src="https://img.shields.io/badge/PHP-8.2%20--%208.6-777BB4.svg" alt="PHP Versions" /></a>
+</p>
 
 High-performance HTTP application server for **PHP** and **Laravel**, built in **Rust** (Tokio + Hyper HTTP/1.1 & HTTP/2) with an embedded, PGO-optimized **ZTS `libphp`** engine.
 
