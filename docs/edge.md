@@ -1,0 +1,57 @@
+# Static Files, Caching & Proxies
+
+OxidePHP handles static assets, response compression, and L1 edge caching inside the Blood HTTP layer before requests ever touch a PHP worker.
+
+## Static File Serving
+
+Set `OXIDE_PUBLIC_DIR` to serve static files directly (for example `/var/www/app/public`):
+
+- **Path safety**: Resolves paths with `realpath` containment, blocks directory traversal, dotfiles (except `/.well-known/`), symlinks escaping the root, and `.php` files.
+- **Conditional requests**: Generates `ETag` headers and handles `If-None-Match` with `304 Not Modified`.
+- **Byte ranges**: Supports single HTTP `Range` requests (`206 Partial Content` and `416 Range Not Satisfiable`).
+- **Compression**: Compresses text, JS, JSON, SVG, and XML on the fly using `zstd` (preferred) or `gzip` based on `Accept-Encoding`.
+
+Files that do not exist in `OXIDE_PUBLIC_DIR` fall through to the PHP worker.
+
+## L1 Edge Response Cache
+
+OxidePHP includes an in-memory, shard-local HTTP response cache that serves pre-serialized wire buffers (including pre-compressed `zstd` and `gzip` variants) with zero PHP execution.
+
+### Enabling the Cache
+
+There are two ways responses enter the cache:
+
+1. **Prefix caching**: Set `OXIDE_CACHE_PREFIXES` to a comma-separated list of `GET` path prefixes (for example `/api/public,/catalog`). Cached entries expire after `OXIDE_CACHE_TTL` seconds.
+   - Note: The Docker image sets `OXIDE_CACHE_PREFIXES=/api/cached` and `OXIDE_CACHE_TTL=30` by default. Set `OXIDE_CACHE_PREFIXES=""` to disable prefix caching.
+2. **Standard `Cache-Control` headers**: Responses returning `Cache-Control: public, max-age=N` are cached for `N` seconds.
+
+Cached responses include `X-Oxide-Cache: HIT` or `X-Oxide-Cache: MISS`.
+
+### Cache Safety Rules
+
+The cache follows RFC HTTP semantics to avoid leaking private data:
+
+- Entries are partitioned by `Host` header.
+- Requests carrying `Authorization` or `Cookie` headers bypass the cache.
+- Responses with `Set-Cookie`, `Cache-Control: private`, `no-store`, or `no-cache` are never cached.
+- `Vary` headers are respected.
+
+## Trusted Proxies & Request Tracing
+
+When running behind a load balancer or CDN, configure `OXIDE_TRUSTED_PROXIES` so OxidePHP resolves the real client IP from `X-Forwarded-For` without allowing spoofing:
+
+```bash
+# Specific CIDRs or IPs
+OXIDE_TRUSTED_PROXIES="10.0.0.0/8,172.16.0.0/12"
+
+# Built-in shorthands
+OXIDE_TRUSTED_PROXIES="private"  # RFC1918 + loopback ranges
+OXIDE_TRUSTED_PROXIES="*"        # Trust all upstream hops
+```
+
+OxidePHP also generates or propagates `X-Request-Id` and forwards W3C `traceparent` headers automatically.
+
+## Unix Domain Sockets & Gateway Mode
+
+- **Unix socket**: Set `OXIDE_UNIX_SOCKET=/run/oxide/http.sock` to serve HTTP/1.1 over a Unix domain socket alongside the TCP listener.
+- **Gateway mode**: Enable `OXIDE_GATEWAY_MODE=true` (or `--gateway-mode`) when running behind an upstream Oxide gateway. In gateway mode, OxidePHP emits `X-Oxide-Load` and `X-Oxide-Draining` headers, preserves `X-Oxide-Cache-Tags` and `X-Oxide-Purge-Tags`, and honors incoming `X-Oxide-Deadline-Ms` request deadlines.
