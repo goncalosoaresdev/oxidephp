@@ -38,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Request header limits raised from 8 KB / 64 headers to 32 KB / 100 headers.
 - AMQP publishing uses up to 8 connections per container instead of 1.
 - On-the-fly compression of static files is limited to 1 MiB (was 4 MiB), because it runs on the event loop.
+- The `php` CLI in the image uses the shared `libphp.so` instead of containing a second copy of the engine. This removes about 20 MB from the image.
 - **Primary runtime migrated from Rust to Blood (`v0.0.20`)**:
   - Replaced Tokio/Hyper runtime with a direct zero-copy RFC-9112 HTTP/1.1 epoll shard engine (`src/fast_http.blood`), lock-free Vyukov ring buffers, sleep-boundary Dekker wakeups, shard-local pre-serialized L1 wire cache, full LTO, and 2-pass LLVM PGO (`tools/pgo_train.c`).
   - Ported full OxidePHP feature parity to Blood + C: lazy zero-copy Laravel & `multipart/form-data` hydration (`csrc/php_hydration.c`), epoll Fiber async I/O with `libcurl` HTTP/2 & pooled RESP2 Redis (`csrc/async_io.c`), hardened static files (`src/static_files.blood`), `TrustedProxies` / `X-Request-Id` / `--gateway-mode` / `--unix-socket` / structured access logs / 12-bucket Prometheus latency histograms, and full `librabbitmq` AMQP 0-9-1 consumer & confirmed publisher (`csrc/amqp_host.c`).
