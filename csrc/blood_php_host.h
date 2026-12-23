@@ -193,7 +193,8 @@ int32_t oxide_blood_php_init_amqp_publisher(
     size_t url_len,
     uint16_t heartbeat_secs,
     uint64_t conn_timeout_secs,
-    uint64_t pub_timeout_secs
+    uint64_t pub_timeout_secs,
+    int32_t queue_type
 );
 
 int32_t oxide_blood_php_init_amqp_consumer(

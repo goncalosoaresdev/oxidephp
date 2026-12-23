@@ -84,6 +84,7 @@ pub shareable extern service PhpHost {
         heartbeat_secs: u16,
         conn_timeout_secs: u64,
         pub_timeout_secs: u64,
+        queue_type: i32,
     ) -> i32 = "oxide_blood_php_init_amqp_publisher";
     fn init_amqp_consumer(
         pool_handle: u64,

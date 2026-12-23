@@ -104,6 +104,14 @@ cat > "${TMP_DIR}/http-publisher.php" <<'PHP'
 declare(strict_types=1);
 
 $handler = static function (array $req): array {
+    if ($req['path'] === '/burst') {
+        for ($i = 0; $i < 200; $i++) {
+            if (!oxide_amqp_publish('domain.events', 'order.burst', '{"cmd":"quick"}', ['confirm' => $i === 199])) {
+                return ['status' => 502, 'headers' => [], 'body' => oxide_amqp_last_error()];
+            }
+        }
+        return ['status' => 200, 'headers' => [], 'body' => 'burst-ok'];
+    }
     if ($req['path'] === '/publish') {
         $exchange = (string) ($req['headers']['x-amqp-exchange'] ?? 'domain.events');
         $rk = (string) ($req['headers']['x-amqp-routing-key'] ?? 'order.created');
@@ -113,7 +121,10 @@ $handler = static function (array $req): array {
             $options = [];
         }
 
-        $ok = oxide_amqp_publish($exchange, $rk, $req['body'], $options);
+        $delayMs = (int) ($req['headers']['x-amqp-delay-ms'] ?? 0);
+        $ok = $delayMs > 0
+            ? oxide_amqp_publish_delayed($exchange, $rk, $req['body'], $delayMs, $options)
+            : oxide_amqp_publish($exchange, $rk, $req['body'], $options);
         if (!$ok) {
             return [
                 'status' => 502,
@@ -160,6 +171,11 @@ $handler = static function (array $delivery): string {
         ])) {
             throw new \RuntimeException('Downstream publish failed: ' . oxide_amqp_last_error());
         }
+        return 'ack';
+    }
+
+    if ($cmd === 'quick') {
+        usleep(1_000);
         return 'ack';
     }
 
@@ -277,6 +293,7 @@ publish_http() {
     local rk="$1"
     local body="$2"
     local opts="${3:-}"
+    local delay_ms="${4:-0}"
     if [[ -z "${opts}" ]]; then
         opts='{}'
     fi
@@ -285,6 +302,7 @@ publish_http() {
         -H "x-amqp-exchange: domain.events" \
         -H "x-amqp-routing-key: ${rk}" \
         -H "x-amqp-options: ${opts}" \
+        -H "x-amqp-delay-ms: ${delay_ms}" \
         -d "${body}" "http://amqp-http:8080/publish"
 }
 
@@ -296,6 +314,22 @@ pub_unr="$(publish_http 'nobody.listens' '{"id":2}')"
 assert_contains "${pub_unr}" '"ok":true' "unroutable publish without mandatory"
 pub_man="$(publish_http 'processed.mandatory' '{"id":3}' '{"mandatory":true}')"
 assert_contains "${pub_man}" '"ok":true' "routable mandatory publish on the same connection"
+rmq_api DELETE "/queues/%2f/events.out/contents" >/dev/null
+
+echo "==> Test 0b: Delayed messages arrive on time and a long delay does not hold back a short one..."
+peek_out() {
+    rmq_api POST "/queues/%2f/events.out/get" -d '{"count":10,"ackmode":"ack_requeue_true","encoding":"auto"}'
+}
+assert_contains "$(publish_http 'processed.delayed' '{"id":"long"}' '{}' 5000)" '"ok":true' "publish long delay"
+assert_contains "$(publish_http 'processed.delayed' '{"id":"short"}' '{}' 1500)" '"ok":true' "publish short delay"
+assert_not_contains "$(peek_out)" 'short' "short delay must not arrive early"
+sleep 2.5
+delayed_out="$(peek_out)"
+assert_contains "${delayed_out}" 'short' "short delay arrived"
+assert_not_contains "${delayed_out}" 'long' "long delay must not arrive early"
+sleep 3
+assert_contains "$(peek_out)" 'long' "long delay arrived"
+assert_contains "$(publish_http 'processed.delayed' '{}' '{}' 4294967295)" 'too long' "delay above the broker limit must fail"
 rmq_api DELETE "/queues/%2f/events.out/contents" >/dev/null
 
 echo "==> Test 1: HTTP oxide_amqp_publish() + Consumer ACK + metadata/headers + downstream publish..."
@@ -356,6 +390,12 @@ assert_contains "${out_msgs}" 'OrderCreated' "outbox preserved AMQP property typ
 assert_contains "${out_msgs}" '\"id\":103' "outbox has redelivered 103"
 assert_contains "${out_msgs}" '\"id\":105' "outbox has slow_heartbeat 105"
 assert_contains "${out_msgs}" 'corr-107' "outbox has post-timeout recovered 107"
+
+echo "==> Test 4b: Acks are sent as soon as jobs finish, also with a full prefetch window..."
+assert_contains "$(curl_net "http://amqp-http:8080/burst")" 'burst-ok' "publish burst"
+# 200 jobs of 1 ms on 2 workers. Acks held back until a 100 ms poll ends would take 5 s (prefetch 4).
+sleep 2
+assert_contains "$(curl_net "http://amqp-consumer:9090/_oxide/stats")" '"acked":204' "burst acked within 2 s"
 
 echo "==> Test 5: Graceful SIGTERM drain finishes in-flight slow message and ACKs cleanly..."
 pub8="$(publish_http 'order.drain' '{"cmd":"drain_slow","id":108}')"

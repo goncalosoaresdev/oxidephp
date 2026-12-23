@@ -90,4 +90,20 @@ Supported `$options` keys: `headers`, `content_type`, `content_encoding`, `corre
 
 With `'mandatory' => true` and confirms on, publishing a message that no queue would receive returns `false` with an `unroutable` error. Without `mandatory`, the broker drops such messages silently.
 
+### Delayed Messages
+
+`oxide_amqp_publish_delayed()` routes a message to its exchange and routing key after a delay. It takes the same `$options`, except that `expiration` is ignored:
+
+```php
+oxide_amqp_publish_delayed('', 'emails', json_encode($job), 30_000); // milliseconds
+```
+
+It works with stock RabbitMQ. The runtime declares one durable queue per target and delay length (for example `emails.delayed.30000`), whose messages are dead-lettered to the target when they expire. Unused delay queues are deleted one hour after their last message was due.
+
+- The AMQP user needs `configure`, `write` and `read` permission on these queues, and `write` on the target exchange.
+- The target queue must exist when the delay ends.
+- With `OXIDE_AMQP_QUEUE_TYPE=quorum` the delay queues are replicated quorum queues. Set it on every container that publishes.
+- The maximum delay is about 49 days.
+- Round delays where you can. Each distinct length creates its own queue.
+
 Configure the confirm timeout with `OXIDE_AMQP_PUBLISH_TIMEOUT` (default `10` seconds).

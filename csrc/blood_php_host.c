@@ -2828,7 +2828,8 @@ int32_t oxide_blood_php_init_amqp_publisher(
     size_t url_len,
     uint16_t heartbeat_secs,
     uint64_t conn_timeout_secs,
-    uint64_t pub_timeout_secs
+    uint64_t pub_timeout_secs,
+    int32_t queue_type
 ) {
     if (!pool_handle || !url || url_len == 0) return -1;
     BloodPhpPool *p = (BloodPhpPool *)(uintptr_t)pool_handle;
@@ -2839,7 +2840,7 @@ int32_t oxide_blood_php_init_amqp_publisher(
      * several. Each one connects lazily on its first publish. */
     uint32_t want = p->num_workers < MAX_AMQP_PUBLISHERS ? p->num_workers : MAX_AMQP_PUBLISHERS;
     while (p->amqp_pub_count < want) {
-        OxideAmqpPublisher *pub = oxide_amqp_publisher_create(u, heartbeat_secs, conn_timeout_secs, pub_timeout_secs);
+        OxideAmqpPublisher *pub = oxide_amqp_publisher_create(u, heartbeat_secs, conn_timeout_secs, pub_timeout_secs, queue_type);
         if (!pub) break;
         p->amqp_pubs[p->amqp_pub_count++] = pub;
     }

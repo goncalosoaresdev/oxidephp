@@ -69,7 +69,8 @@ OxideAmqpPublisher *oxide_amqp_publisher_create(
     const char *url,
     uint16_t heartbeat_secs,
     uint64_t conn_timeout_secs,
-    uint64_t pub_timeout_secs
+    uint64_t pub_timeout_secs,
+    int queue_type                 /* OXIDE_AMQP_QUEUE_*, used for delay queues */
 );
 void oxide_amqp_publisher_destroy(OxideAmqpPublisher *pub);
 int oxide_amqp_publisher_publish(

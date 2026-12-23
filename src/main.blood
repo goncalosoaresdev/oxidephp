@@ -691,6 +691,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 cfg.amqp.heartbeat_secs,
                 cfg.amqp.connection_timeout_secs,
                 cfg.amqp.publish_timeout_secs,
+                cfg.amqp.queue_type.to_i32(),
             ) == 0i32 {
                 amqp_pub_ok = true
             }
