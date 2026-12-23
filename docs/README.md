@@ -1,5 +1,8 @@
 # OxidePHP Documentation
 
+> [!WARNING]
+> **Alpha Software:** OxidePHP is in an alpha release stage and is **not advised for use in production systems**.
+
 OxidePHP is a single-binary HTTP and RabbitMQ/AMQP runtime for PHP and Laravel, built in Blood with an embedded ZTS `libphp` engine.
 
 ## Start Here

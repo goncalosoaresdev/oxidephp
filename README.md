@@ -16,6 +16,9 @@ High-performance HTTP and RabbitMQ/AMQP application server for **PHP** and **Lar
 
 A single ~1.3 MB container binary replaces PHP-FPM, Nginx/Caddy, and Laravel Octane. It handles HTTP/1.1, static files, edge caching, compression, streaming, non-blocking PHP Fibers, and RabbitMQ consumers/publishers in-process.
 
+> [!WARNING]
+> **Alpha Software:** OxidePHP is currently in an alpha release stage. APIs, configuration options, and runtime behavior may change, and it is **not advised for use in production systems**.
+
 > **Note:** The previous Rust implementation (`Tokio` + `Hyper`) is archived on the [`legacy/rust-runtime`](../../tree/legacy/rust-runtime) branch.
 
 ## Highlights
