@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
-- **Primary runtime migrated from Rust to Blood (`v0.0.19`)**:
+- **Primary runtime migrated from Rust to Blood (`v0.0.20`)**:
   - Replaced Tokio/Hyper runtime with a direct zero-copy RFC-9112 HTTP/1.1 epoll shard engine (`src/fast_http.blood`), lock-free Vyukov ring buffers, sleep-boundary Dekker wakeups, shard-local pre-serialized L1 wire cache, full LTO, and 2-pass LLVM PGO (`tools/pgo_train.c`).
   - Ported full OxidePHP feature parity to Blood + C: lazy zero-copy Laravel & `multipart/form-data` hydration (`csrc/php_hydration.c`), epoll Fiber async I/O with `libcurl` HTTP/2 & pooled RESP2 Redis (`csrc/async_io.c`), hardened static files (`src/static_files.blood`), `TrustedProxies` / `X-Request-Id` / `--gateway-mode` / `--unix-socket` / structured access logs / 12-bucket Prometheus latency histograms, and full `librabbitmq` AMQP 0-9-1 consumer & confirmed publisher (`csrc/amqp_host.c`).
   - Reduced stripped binary size by ~7.5x (~1.3 MB vs ~9.7 MB) and container RSS by ~33%, with 60–292% throughput gains across HTTP, PHP, edge cache, compression, and SSE benchmarks.

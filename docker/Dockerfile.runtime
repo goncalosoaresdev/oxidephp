@@ -5,7 +5,7 @@ ARG DEBIAN_SUITE=bookworm
 ARG ENABLE_PGO=1
 ARG TARGET_CPU=
 ARG PHPREDIS_VERSION=
-ARG BLOOD_VERSION=0.0.19
+ARG BLOOD_VERSION=0.0.20
 
 # Stage 0: Grab official PHP ZTS source tarball (supports PHP 8.2, 8.3, 8.4, 8.5, 8.6)
 FROM php:${PHP_VERSION}-zts-${DEBIAN_SUITE} AS php-src
@@ -16,7 +16,6 @@ ARG PHP_VERSION
 ARG ENABLE_PGO
 ARG TARGET_CPU
 ARG PHPREDIS_VERSION
-ARG BLOOD_VERSION
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     autoconf \
@@ -137,7 +136,8 @@ RUN REDIS_VER="${PHPREDIS_VERSION}" \
     && ldconfig \
     && rm -rf /usr/src/phpredis /tmp/redis.tgz
 
-# Layer 3: Install pinned Blood toolchain & fetch package dependencies (cached independently of source edits)
+# Layer 3: Install pinned Blood toolchain & fetch package dependencies (cached independently of PHP & source edits)
+ARG BLOOD_VERSION
 ENV BLOOD_HOME=/opt/blood
 ENV PATH="/opt/blood/bin:${PATH}"
 
