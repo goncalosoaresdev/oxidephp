@@ -1,13 +1,15 @@
 # syntax=docker/dockerfile:1.7
-# Drop-in Dockerfile for running an existing Laravel app on OxidePHP (PHP 8.3).
+# Drop-in Dockerfile for running an existing Laravel app on OxidePHP.
+# Supports PHP 8.2, 8.3, 8.4, 8.5, and 8.6.
 #
-# 1. Pull or build the base OxidePHP image:
-#      docker build -f docker/Dockerfile.runtime --build-arg PHP_VERSION=8.3 -t oxidephp:php8.3 .
-#    (or: docker pull ghcr.io/goncalosoaresdev/oxidephp:php8.3)
+# 1. Pull or build the base OxidePHP image for your target PHP version:
+#      docker build -f docker/Dockerfile.runtime --build-arg PHP_VERSION=<version> -t oxidephp:php<version> .
+#    (or: docker pull ghcr.io/goncalosoaresdev/oxidephp:php<version>)
 # 2. Copy this file into your Laravel project root (as Dockerfile.oxidephp) and build:
-#      docker build -f Dockerfile.oxidephp -t my-laravel-app:latest .
+#      docker build -f Dockerfile.oxidephp --build-arg PHP_VERSION=<version> -t my-laravel-app:latest .
 
-ARG OXIDE_IMAGE=oxidephp:php8.3
+ARG PHP_VERSION=8.4
+ARG OXIDE_IMAGE=oxidephp:php${PHP_VERSION}
 FROM ${OXIDE_IMAGE}
 
 WORKDIR /var/www/app

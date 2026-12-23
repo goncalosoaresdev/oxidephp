@@ -1,14 +1,14 @@
-# Quick local test harness for mounting an existing Laravel project into OxidePHP (PHP 8.3)
+# Quick local test harness for mounting an existing Laravel project into OxidePHP
 #
 # Usage:
-#   APP_DIR=/path/to/your-laravel-app docker compose -f docker/docker-compose.laravel.example.yml up
+#   PHP_VERSION=<version> APP_DIR=/path/to/your-laravel-app docker compose -f docker/docker-compose.laravel.example.yml up
 #
 # Public app:  http://127.0.0.1:8080
 # Admin stats: http://127.0.0.1:9090/_oxide/stats
 
 services:
   app:
-    image: oxidephp:php8.3
+    image: oxidephp:php${PHP_VERSION:-8.4}
     working_dir: /var/www/app
     ports:
       - "8080:8080"

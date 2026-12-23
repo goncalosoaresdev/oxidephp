@@ -18,7 +18,7 @@ docker run --rm \
   -e OXIDE_AMQP_QUEUE="orders.events" \
   -e OXIDE_AMQP_HANDLER="App\Amqp\OrderEventHandler" \
   -e OXIDE_ADMIN_LISTEN="0.0.0.0:9090" \
-  oxidephp:php8.3
+  oxidephp:php<version>
 ```
 
 `/app/laravel-amqp-worker.php` boots Laravel once per worker thread, auto-decodes JSON payloads, and flushes scoped container instances, auth guards, uncommitted DB transactions, log context, and locale after every message.

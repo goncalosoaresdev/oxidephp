@@ -31,19 +31,19 @@ A single ~1.3 MB container binary replaces PHP-FPM, Nginx/Caddy, and Laravel Oct
 
 ## Quick Start
 
-Build the image for PHP 8.3 (supports `8.2`, `8.3`, `8.4`, `8.5`, and `8.6`):
+Build the image for any supported PHP version (`8.2`, `8.3`, `8.4`, `8.5`, or `8.6`):
 
 ```bash
 docker build \
   -f docker/Dockerfile.runtime \
-  --build-arg PHP_VERSION=8.3 \
-  -t oxidephp:php8.3 .
+  --build-arg PHP_VERSION=<version> \
+  -t oxidephp:php<version> .
 ```
 
 Run an existing Laravel app locally on `:8080` (with admin stats on `127.0.0.1:9090/_oxide/stats`):
 
 ```bash
-APP_DIR=/path/to/your-laravel-app \
+PHP_VERSION=<version> APP_DIR=/path/to/your-laravel-app \
   docker compose -f docker/docker-compose.laravel.example.yml up
 ```
 
