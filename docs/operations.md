@@ -1,0 +1,69 @@
+# Operations & Testing
+
+## Health Probes
+
+OxidePHP serves built-in health endpoints with zero PHP execution:
+
+- **Main listener**: `GET` and `HEAD` on `/healthz` and `/up` return `200 OK` (`{"status":"ok"}`) when ready, or `503 Service Unavailable` while starting or draining.
+- **Admin listener** (`127.0.0.1:9090` by default): `GET /healthz` checks runtime readiness. In AMQP mode, it also verifies an active broker connection.
+
+## Admin Stats & Prometheus Metrics
+
+The isolated admin server (`OXIDE_ADMIN_LISTEN`) exposes:
+
+- `GET /_oxide/stats`: JSON snapshot of request counts, status classes, cache hits/misses, active connections, worker health, PHP memory, process RSS, and AMQP stats.
+- `GET /metrics`: Prometheus exposition format.
+
+Key Prometheus metrics include:
+
+- `oxide_up`, `oxide_info{php_version}`
+- `oxide_requests_total`, `oxide_http_responses_total{status_class}`
+- `oxide_request_duration_seconds` (12-bucket histogram from 1 ms to 10 s)
+- `oxide_active_connections`, `oxide_in_flight_requests`
+- `oxide_edge_hits_total`, `oxide_cache_hits_total`, `oxide_cache_misses_total`
+- `oxide_compressed_responses_total`, `oxide_streamed_responses_total`
+- `oxide_timed_out_requests_total`, `oxide_rejected_body_too_large_total`
+- `oxide_php_workers_active`, `oxide_php_worker_recycles_total`, `oxide_php_worker_restarts_total`, `oxide_php_gc_runs_total`
+- `oxide_php_memory_bytes`, `oxide_php_peak_memory_bytes`, `oxide_process_resident_memory_bytes`
+- AMQP metrics (when enabled): `oxide_amqp_connected`, `oxide_amqp_messages_received_total`, `oxide_amqp_messages_handled_total{outcome}`, `oxide_amqp_in_flight`, `oxide_amqp_reconnects_total`, `oxide_amqp_published_total`, `oxide_amqp_publish_errors_total`
+
+## Worker Lifecycle & Hardening
+
+- **Container CPU detection**: Automatically reads cgroup v1 and v2 quotas so `OXIDE_WORKERS` and `OXIDE_HTTP_THREADS` do not oversubscribe container CPU limits.
+- **Auto-respawn**: Crashed PHP workers are restarted automatically with exponential backoff (`oxide_php_worker_restarts_total`).
+- **Memory & request recycling**: Workers recycle cleanly when exceeding `OXIDE_MAX_MEMORY_MB` or `OXIDE_MAX_REQUESTS`, and run cycle GC every `OXIDE_GC_INTERVAL` requests.
+- **Watchdog timeout**: `OXIDE_REQUEST_TIMEOUT` aborts runaway PHP requests and returns `504 Gateway Timeout` without per-request syscalls.
+- **Graceful shutdown**: On `SIGTERM` or `SIGINT`, `/healthz` switches to `503` (`draining`) and OxidePHP waits up to `OXIDE_DRAIN_TIMEOUT` seconds for in-flight HTTP requests or AMQP deliveries to finish.
+- **Structured logging**: Use `OXIDE_LOG_FORMAT=json` and `OXIDE_ACCESS_LOG=all` (or `errors` for 5xx only) in production.
+
+## Repository Layout
+
+```text
+src/       Blood HTTP engine, edge cache, static files, CLI parser, proxy/logging, FFI, tests
+csrc/      Embedded ZTS libphp SAPI bridge, Vyukov worker pool, Laravel hydration, Fiber async I/O, AMQP host
+php/       Persistent HTTP, Fiber async, and RabbitMQ/AMQP worker scripts (plain PHP and Laravel)
+docker/    Multi-stage runtime Dockerfile, Laravel examples, Docker Compose harness
+scripts/   Extension installer, verification matrix, AMQP tests, soak tests, benchmark comparison
+tools/     PGO training workload
+```
+
+## Verification & Test Suite
+
+All builds and tests run inside Docker with no local Blood or PHP toolchain required:
+
+```bash
+# Blood type/effect check and unit tests
+docker build -f docker/Dockerfile.runtime --build-arg PHP_VERSION=8.3 --build-arg ENABLE_PGO=0 --target test .
+
+# Fast check: PHP 8.3 (sync, SSE, Fiber, hardening) and Laravel 13
+PHP_VERSIONS="8.3" LARAVEL_MATRIX="13:8.3" ./scripts/verify-matrix.sh
+
+# Full compatibility matrix: PHP 8.2 to 8.6 and Laravel 12 to 13
+./scripts/verify-matrix.sh
+
+# Live RabbitMQ consumer, publisher confirms, heartbeats, timeouts, DLX, and drain tests
+./scripts/verify-amqp.sh
+
+# Mixed-workload stability and memory-leak soak test
+./scripts/soak-test.sh
+```
