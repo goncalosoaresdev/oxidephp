@@ -288,6 +288,16 @@ publish_http() {
         -d "${body}" "http://amqp-http:8080/publish"
 }
 
+echo "==> Test 0: Unroutable message: error with mandatory=true, accepted silently without it..."
+pub_ret="$(publish_http 'nobody.listens' '{"id":1}' '{"mandatory":true}')"
+assert_contains "${pub_ret}" '"ok":false' "unroutable mandatory publish must fail"
+assert_contains "${pub_ret}" 'unroutable' "unroutable error text"
+pub_unr="$(publish_http 'nobody.listens' '{"id":2}')"
+assert_contains "${pub_unr}" '"ok":true' "unroutable publish without mandatory"
+pub_man="$(publish_http 'processed.mandatory' '{"id":3}' '{"mandatory":true}')"
+assert_contains "${pub_man}" '"ok":true' "routable mandatory publish on the same connection"
+rmq_api DELETE "/queues/%2f/events.out/contents" >/dev/null
+
 echo "==> Test 1: HTTP oxide_amqp_publish() + Consumer ACK + metadata/headers + downstream publish..."
 pub1="$(publish_http 'order.created' '{"cmd":"echo","id":101}' '{"content_type":"application/json","correlation_id":"corr-101","message_id":"msg-101","type":"OrderCreated","headers":{"x-trace":"trace-abc","x-tenant":"acme"}}')"
 assert_contains "${pub1}" '"ok":true' "publish echo message"

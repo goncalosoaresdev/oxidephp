@@ -486,7 +486,7 @@ static inline void ht_set_interned_str(HashTable *ht, zend_string *key, const ch
 
 /* ---------------- Zero-Syscall Per-Request Timeout Watchdog ---------------- */
 
-#define MAX_WATCHDOG_SLOTS 256
+#define MAX_WATCHDOG_SLOTS 1024
 
 typedef struct {
     int occupied;
@@ -494,7 +494,7 @@ typedef struct {
     pthread_t tid;
     zend_atomic_bool *eg_timed_out;
     zend_atomic_bool *eg_vm_interrupt;
-    volatile int *tls_timed_out;
+    atomic_int *tls_timed_out;
 } WatchdogSlot;
 
 static pthread_mutex_t g_watchdog_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -544,7 +544,7 @@ static void *watchdog_thread_main(void *arg) {
                 if (atomic_compare_exchange_strong_explicit(
                         &s->deadline_ms, &dl, 0, memory_order_acq_rel, memory_order_relaxed)) {
                     if (s->tls_timed_out) {
-                        *s->tls_timed_out = 1;
+                        atomic_store_explicit(s->tls_timed_out, 1, memory_order_release);
                     }
                     if (s->eg_timed_out) {
                         zend_atomic_bool_store(s->eg_timed_out, true);
@@ -566,7 +566,7 @@ static void *watchdog_thread_main(void *arg) {
     return NULL;
 }
 
-static WatchdogSlot *watchdog_register_worker(volatile int *tls_timed_out) {
+static WatchdogSlot *watchdog_register_worker(atomic_int *tls_timed_out) {
     WatchdogSlot *assigned = NULL;
     pthread_mutex_lock(&g_watchdog_mu);
     for (int i = 0; i < MAX_WATCHDOG_SLOTS; i++) {
@@ -611,11 +611,15 @@ typedef struct {
     int should_recycle;
     int shutting_down;
     int stream_active;
+    int stream_failed_writes; /* output attempts since the client disconnected */
     int response_sent;
     int in_request;
-    volatile int timed_out;
+    atomic_int timed_out;
+    uint64_t armed_ms;          /* When the current timeout window started (0 = not armed) */
     uint64_t request_timeout_secs;
     int expose_errors;
+    zend_ini_entry *ini_max_exec;  /* max_execution_time of this thread */
+    int php_timer_checked;         /* reset_php_timer() ran since the script started */
 
     /* Cached Illuminate\Http\Request class entry for this worker */
     zend_class_entry *laravel_req_ce;
@@ -724,8 +728,18 @@ static void send_error_response(WorkerTls *w, uint16_t status, const char *msg, 
     );
 }
 
+static void dispatch_retval_response(WorkerTls *w, zval *retval);
+
 static void handle_php_exception(WorkerTls *w, const char *context) {
     zend_object *ex = EG(exception);
+    if (ex && zend_is_unwind_exit(ex)) {
+        /* exit() / die() / dd(): not an error. End the request with whatever was echoed so far. */
+        zend_clear_exception();
+        zval none;
+        ZVAL_NULL(&none);
+        dispatch_retval_response(w, &none);
+        return;
+    }
     if (!ex) {
         send_error_response(w, 500, "Internal Server Error", 21);
         return;
@@ -783,7 +797,37 @@ static void handle_php_exception(WorkerTls *w, const char *context) {
     zend_clear_exception();
 }
 
-static inline bool worker_timed_out(const WorkerTls *w, uint64_t start_ms) {
+/* After an out-of-memory error, recent PHP versions unwind with an exception instead of a bailout and
+ * then refuse every further call until php_request_shutdown(). Such a worker must be recycled. */
+static inline bool executor_is_dead(void) {
+#ifdef ZEND_HAS_OOM
+    if (ZEND_HAS_OOM()) return true;
+#endif
+    return !EG(active);
+}
+
+/* Call inside zend_try, right after running a handler: takes the same path as a classic fatal error. */
+static inline void bailout_if_executor_is_dead(void) {
+    if (UNEXPECTED(executor_is_dead())) {
+        if (EG(exception)) zend_clear_exception();
+        zend_bailout();
+    }
+}
+
+/* PHP's own execution timer must not outlive a request on a persistent worker: set_time_limit() (or a
+ * max_execution_time ini value) would otherwise kill whatever runs when it expires. Request timeouts
+ * are the watchdog's job. */
+static void reset_php_timer(WorkerTls *w, bool force) {
+    if (EXPECTED(!force && !(w->ini_max_exec && w->ini_max_exec->modified))) return;
+    if (w->ini_max_exec && w->ini_max_exec->modified) {
+        zend_restore_ini_entry(w->ini_max_exec->name, ZEND_INI_STAGE_RUNTIME);
+    }
+    zend_unset_timeout();
+    zend_atomic_bool_store(&EG(timed_out), false);
+    EG(timeout_seconds) = (zend_long)w->request_timeout_secs; /* only used in the error message */
+}
+
+static inline bool worker_timed_out(const WorkerTls *w) {
     if (w && w->timed_out) {
         return true;
     }
@@ -796,18 +840,18 @@ static inline bool worker_timed_out(const WorkerTls *w, uint64_t start_ms) {
         return true;
     }
 #endif
-    if (w && w->request_timeout_secs > 0 && start_ms > 0) {
+    if (w && w->request_timeout_secs > 0 && w->armed_ms > 0) {
         uint64_t now = atomic_load_explicit(&g_watchdog_now_ms, memory_order_relaxed);
-        if (now >= start_ms && (now - start_ms) + 150 >= w->request_timeout_secs * 1000ULL) {
+        if (now >= w->armed_ms && (now - w->armed_ms) + 150 >= w->request_timeout_secs * 1000ULL) {
             return true;
         }
     }
     return false;
 }
 
-static inline uint64_t arm_request_timeout(const WorkerTls *w) {
+static inline void arm_request_timeout(WorkerTls *w) {
     if (!w || w->request_timeout_secs == 0) {
-        return 0;
+        return;
     }
     uint64_t now = atomic_load_explicit(&g_watchdog_now_ms, memory_order_relaxed);
     if (w->watchdog_slot) {
@@ -817,13 +861,22 @@ static inline uint64_t arm_request_timeout(const WorkerTls *w) {
             memory_order_release
         );
     }
-    return now;
+    w->armed_ms = now;
 }
 
-static inline void disarm_request_timeout(const WorkerTls *w) {
-    if (w && w->watchdog_slot) {
-        atomic_store_explicit(&w->watchdog_slot->deadline_ms, 0, memory_order_release);
+static inline void disarm_request_timeout(WorkerTls *w) {
+    if (!w) return;
+    if (w->watchdog_slot) {
+        uint64_t prev = atomic_exchange_explicit(&w->watchdog_slot->deadline_ms, 0, memory_order_acq_rel);
+        if (UNEXPECTED(prev == 0 && w->armed_ms > 0)) {
+            /* The watchdog fired just as the work finished. Wait until it is done raising flags, then
+             * drop them so that they cannot abort the next request instead. */
+            pthread_mutex_lock(&g_watchdog_mu);
+            pthread_mutex_unlock(&g_watchdog_mu);
+            zend_atomic_bool_store(&EG(timed_out), false);
+        }
     }
+    w->armed_ms = 0;
 }
 
 typedef struct {
@@ -904,7 +957,7 @@ static void free_extracted_headers(ExtractedHeaders *out) {
 static void dispatch_retval_response(WorkerTls *w, zval *retval) {
     if (w->stream_active) {
         if (w->callbacks->finish_stream) {
-            w->callbacks->finish_stream(w->rust_ctx);
+            w->callbacks->finish_stream(w->rust_ctx, 1);
         }
         w->stream_active = 0;
         return;
@@ -997,19 +1050,27 @@ static void dispatch_retval_response(WorkerTls *w, zval *retval) {
     );
 }
 
-static int run_post_request_housekeeping(WorkerTls *w, int bailed_out) {
-    if (w->stream_active) {
-        if (w->callbacks->finish_stream) {
-            w->callbacks->finish_stream(w->rust_ctx);
-        }
-        w->stream_active = 0;
-    }
-
+/* Our entries carry no value (the C host owns and unlinks the temp files), so PHP must never get to
+ * walk this table itself during request shutdown. */
+static void release_uploaded_files_hash(void) {
     if (SG(rfc1867_uploaded_files)) {
         zend_hash_destroy(SG(rfc1867_uploaded_files));
         FREE_HASHTABLE(SG(rfc1867_uploaded_files));
         SG(rfc1867_uploaded_files) = NULL;
     }
+}
+
+static int run_post_request_housekeeping(WorkerTls *w, int bailed_out) {
+    if (w->stream_active) {
+        if (w->callbacks->finish_stream) {
+            w->callbacks->finish_stream(w->rust_ctx, 0);
+        }
+        w->stream_active = 0;
+    }
+    /* The next request on this worker starts with a connected client again */
+    PG(connection_status) = PHP_CONNECTION_NORMAL;
+
+    release_uploaded_files_hash();
 
     size_t mem_bytes = zend_memory_usage(false);
     int flags = w->callbacks->after_request(w->rust_ctx, mem_bytes);
@@ -1050,6 +1111,8 @@ static PHP_FUNCTION(runtime_handle_request) {
     }
 
     RuntimeCRequest creq;
+    reset_php_timer(w, !w->php_timer_checked);
+    w->php_timer_checked = 1;
     int has_req = w->callbacks->next_request(w->rust_ctx, 0, &creq);
     if (!has_req) {
         w->shutting_down = 1;
@@ -1075,9 +1138,11 @@ static PHP_FUNCTION(runtime_handle_request) {
     int bailed_out = 0;
     w->timed_out = 0;
     w->in_request = 1;
-    uint64_t req_start_ms = arm_request_timeout(w);
+    arm_request_timeout(w);
     zend_try {
-        if (zend_call_function(&fci, &fcc) == FAILURE) {
+        int call_rc = zend_call_function(&fci, &fcc);
+        bailout_if_executor_is_dead();
+        if (call_rc == FAILURE) {
             send_error_response(w, 500, "Internal Server Error", 21);
         } else if (EG(exception)) {
             handle_php_exception(w, "PHP request handler");
@@ -1086,7 +1151,7 @@ static PHP_FUNCTION(runtime_handle_request) {
         }
     } zend_catch {
         bailed_out = 1;
-        if (worker_timed_out(w, req_start_ms)) {
+        if (worker_timed_out(w)) {
             if (w->callbacks && w->callbacks->log_message) {
                 w->callbacks->log_message(w->rust_ctx, "PHP request execution timed out", 31);
             }
@@ -1134,6 +1199,8 @@ static PHP_FUNCTION(runtime_handle_laravel_request) {
     }
 
     RuntimeCRequest creq;
+    reset_php_timer(w, !w->php_timer_checked);
+    w->php_timer_checked = 1;
     int has_req = w->callbacks->next_request(w->rust_ctx, 1, &creq);
     if (!has_req) {
         w->shutting_down = 1;
@@ -1155,7 +1222,7 @@ static PHP_FUNCTION(runtime_handle_laravel_request) {
     int bailed_out = 0;
     w->timed_out = 0;
     w->in_request = 1;
-    uint64_t req_start_ms = arm_request_timeout(w);
+    arm_request_timeout(w);
     zend_try {
         if (!hydrate_laravel_request_obj(w, &creq, &req_obj)) {
             handle_php_exception(w, "Laravel request hydration");
@@ -1164,7 +1231,9 @@ static PHP_FUNCTION(runtime_handle_laravel_request) {
             fci.param_count = 1;
             fci.params = &req_obj;
 
-            if (zend_call_function(&fci, &fcc) == FAILURE) {
+            int call_rc = zend_call_function(&fci, &fcc);
+            bailout_if_executor_is_dead();
+            if (call_rc == FAILURE) {
                 send_error_response(w, 500, "Internal Server Error", 21);
             } else if (EG(exception)) {
                 handle_php_exception(w, "Laravel request handler");
@@ -1174,7 +1243,7 @@ static PHP_FUNCTION(runtime_handle_laravel_request) {
         }
     } zend_catch {
         bailed_out = 1;
-        if (worker_timed_out(w, req_start_ms)) {
+        if (worker_timed_out(w)) {
             if (w->callbacks && w->callbacks->log_message) {
                 w->callbacks->log_message(w->rust_ctx, "Laravel request execution timed out", 35);
             }
@@ -1247,6 +1316,28 @@ static PHP_FUNCTION(runtime_send_response) {
     RETURN_TRUE;
 }
 
+/* Scripts that echo in an endless loop and never look at connection_aborted() are stopped after this
+ * many writes to a client that is gone (unless ignore_user_abort is on, as with other SAPIs). */
+#define STREAM_ABORT_GRACE_WRITES 16
+
+/* Send stream output. Each chunk restarts the request timeout: a stream may run for as long as it
+ * keeps producing, but not hang. Returns false once the client has disconnected. */
+static bool stream_send(WorkerTls *w, const char *data, size_t len) {
+    if (PG(connection_status) & PHP_CONNECTION_ABORTED) {
+        w->stream_failed_writes++;
+        return false;
+    }
+    if (!w->callbacks->send_chunk(w->rust_ctx, (const uint8_t *)data, len)) {
+        PG(connection_status) = PHP_CONNECTION_ABORTED; /* connection_aborted() now returns 1 */
+        w->stream_failed_writes++;
+        return false;
+    }
+    if (w->in_request && !w->timed_out) {
+        arm_request_timeout(w);
+    }
+    return true;
+}
+
 /* -------- PHP Extension: runtime_stream_start / runtime_stream_chunk -------- */
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_runtime_stream_start, 0, 0, _IS_BOOL, 0)
@@ -1281,6 +1372,7 @@ static PHP_FUNCTION(runtime_stream_start) {
 
     if (ok) {
         w->stream_active = 1;
+        w->stream_failed_writes = 0;
         RETURN_TRUE;
     }
     RETURN_FALSE;
@@ -1306,8 +1398,7 @@ static PHP_FUNCTION(runtime_stream_chunk) {
         RETURN_TRUE;
     }
 
-    int ok = w->callbacks->send_chunk(w->rust_ctx, (const uint8_t *)chunk, chunk_len);
-    RETURN_BOOL(ok != 0);
+    RETURN_BOOL(stream_send(w, chunk, chunk_len));
 }
 
 /* -------- PHP Extension: Fiber Event Loop & Tokio Async I/O -------- */
@@ -1373,7 +1464,7 @@ static void insert_nested_zval(HashTable *root, const char *name, size_t name_le
 
         if (is_last) {
             if (seg_len == 0) {
-                zend_hash_next_index_insert(cur, leaf_val);
+                if (!zend_hash_next_index_insert(cur, leaf_val)) zval_ptr_dtor(leaf_val);
             } else {
                 zend_symtable_str_update(cur, seg_start, seg_len, leaf_val);
             }
@@ -1384,6 +1475,7 @@ static void insert_nested_zval(HashTable *root, const char *name, size_t name_le
             zval sub;
             array_init(&sub);
             cur_zv = zend_hash_next_index_insert(cur, &sub);
+            if (!cur_zv) zval_ptr_dtor(&sub);
         } else {
             cur_zv = zend_symtable_str_find(cur, seg_start, seg_len);
             if (!cur_zv || Z_TYPE_P(cur_zv) != IS_ARRAY) {
@@ -1663,6 +1755,22 @@ static void poll_event_impl(INTERNAL_FUNCTION_PARAMETERS, int hydrate_laravel) {
     if (active_fibers < 0) active_fibers = 0;
     if (max_fibers < 1) max_fibers = 1;
 
+    /* The slice of PHP that ran since the last poll is over */
+    disarm_request_timeout(w);
+    w->in_request = 0;
+    reset_php_timer(w, !w->php_timer_checked);
+    w->php_timer_checked = 1;
+
+    if (active_fibers == 0) {
+        release_uploaded_files_hash();
+    }
+    if (w->should_recycle) {
+        if (active_fibers == 0) {
+            RETURN_NULL(); /* drained: runtime_php_run_worker() re-runs the script */
+        }
+        max_fibers = active_fibers; /* finish what is running, accept nothing new */
+    }
+
     for (;;) {
         RuntimeEvent ev;
         RuntimeCRequest creq;
@@ -1681,6 +1789,13 @@ static void poll_event_impl(INTERNAL_FUNCTION_PARAMETERS, int hydrate_laravel) {
         if (kind == RUNTIME_EVENT_SHUTDOWN) {
             w->shutting_down = 1;
             RETURN_NULL();
+        }
+
+        if (kind == RUNTIME_EVENT_REQUEST || kind == RUNTIME_EVENT_IO_DONE) {
+            /* Time each uninterrupted run of a Fiber: a CPU loop here blocks every other Fiber */
+            w->timed_out = 0;
+            w->in_request = 1;
+            arm_request_timeout(w);
         }
 
         if (kind == RUNTIME_EVENT_REQUEST) {
@@ -2209,6 +2324,8 @@ static PHP_FUNCTION(runtime_handle_amqp_delivery) {
 
     RuntimeCAmqpDelivery cdel;
     memset(&cdel, 0, sizeof(cdel));
+    reset_php_timer(w, !w->php_timer_checked);
+    w->php_timer_checked = 1;
     int has_delivery = w->callbacks->next_amqp_delivery(w->rust_ctx, &cdel);
     if (!has_delivery) {
         w->shutting_down = 1;
@@ -2232,9 +2349,11 @@ static PHP_FUNCTION(runtime_handle_amqp_delivery) {
     int bailed_out = 0;
     w->timed_out = 0;
     w->in_request = 1;
-    uint64_t start_ms = arm_request_timeout(w);
+    arm_request_timeout(w);
     zend_try {
-        if (zend_call_function(&fci, &fcc) == FAILURE) {
+        int call_rc = zend_call_function(&fci, &fcc);
+        bailout_if_executor_is_dead();
+        if (call_rc == FAILURE) {
             const char *msg = "Failed to invoke AMQP delivery handler";
             w->callbacks->finish_amqp_delivery(w->rust_ctx, RUNTIME_AMQP_ERROR, msg, strlen(msg));
         } else if (EG(exception)) {
@@ -2244,7 +2363,7 @@ static PHP_FUNCTION(runtime_handle_amqp_delivery) {
         }
     } zend_catch {
         bailed_out = 1;
-        if (worker_timed_out(w, start_ms)) {
+        if (worker_timed_out(w)) {
             const char *msg = "AMQP delivery execution timed out";
             if (w->callbacks && w->callbacks->log_message) {
                 w->callbacks->log_message(w->rust_ctx, msg, strlen(msg));
@@ -2489,10 +2608,11 @@ static int runtime_sapi_deactivate(void) {
 static size_t runtime_sapi_ub_write(const char *str, size_t str_length) {
     WorkerTls *w = t_worker;
     if (w && w->stream_active && w->callbacks && w->callbacks->send_chunk) {
-        if (str_length > 0) {
-            if (!w->callbacks->send_chunk(w->rust_ctx, (const uint8_t *)str, str_length)) {
-                return 0;
+        if (str_length > 0 && !stream_send(w, str, str_length)) {
+            if (w->stream_failed_writes > STREAM_ABORT_GRACE_WRITES) {
+                php_handle_aborted_connection();
             }
+            return 0;
         }
         return str_length;
     }
@@ -2563,6 +2683,11 @@ static sapi_module_struct runtime_sapi_module = {
 /* ---------------- Public C API ---------------- */
 
 static char *g_ini_entries = NULL;
+
+size_t runtime_php_max_input_vars(void) {
+    zend_long v = PG(max_input_vars);
+    return v > 0 ? (size_t)v : 0;
+}
 
 const char *runtime_php_version(void) {
     return PHP_VERSION;
@@ -2696,10 +2821,14 @@ int runtime_php_run_worker(
     tls.watchdog_slot = watchdog_register_worker(&tls.timed_out);
     t_worker = &tls;
 
-    int exit_code = 0;
+    int exit_code;
 
-    while (!tls.shutting_down) {
+    /* The script is always restarted in place. Calling ts_free_thread() and ts_resource() again on a
+     * live thread breaks code that the PHP 8.2 JIT has already compiled. */
+    for (;;) {
+        exit_code = RUNTIME_WORKER_EXITED;
         tls.should_recycle = 0;
+        tls.timed_out = 0;
         tls.laravel_req_ce = NULL;
 
         SG(request_info).request_method = "GET";
@@ -2711,12 +2840,13 @@ int runtime_php_run_worker(
         if (php_request_startup() == FAILURE) {
             SG(request_info).path_translated = NULL;
             exit_code = -1;
+            if (callbacks->worker_stopped && callbacks->worker_stopped(rust_ctx, exit_code)) continue;
             break;
         }
 
-        if (tls.request_timeout_secs > 0) {
-            EG(timeout_seconds) = (zend_long)tls.request_timeout_secs;
-        }
+        tls.ini_max_exec = zend_hash_str_find_ptr(EG(ini_directives), "max_execution_time", sizeof("max_execution_time") - 1);
+        tls.php_timer_checked = 0;
+        reset_php_timer(&tls, true);
 
         zend_file_handle file_handle;
         zend_stream_init_filename(&file_handle, script_path);
@@ -2724,17 +2854,23 @@ int runtime_php_run_worker(
 
         zend_first_try {
             php_execute_script(&file_handle);
-        } zend_catch {
-            /* Worker script bailed out; recycle cleanly if not shutting down */
         } zend_end_try();
+        /* The script died outside a request handler (typically a fatal error inside a Fiber).
+         * php_execute_script() swallows the bailout itself, so look at the state, not at a zend_catch. */
+        if (!tls.should_recycle && !tls.shutting_down && tls.in_request && worker_timed_out(&tls)) {
+            exit_code = RUNTIME_WORKER_TIMED_OUT;
+        }
+        disarm_request_timeout(&tls);
+        tls.in_request = 0;
+        release_uploaded_files_hash();
 
         zend_destroy_file_handle(&file_handle);
         SG(request_info).path_translated = NULL;
         php_request_shutdown(NULL);
 
-        if (!tls.should_recycle) {
-            break;
-        }
+        if (tls.should_recycle && !tls.shutting_down) continue;
+        if (tls.shutting_down) exit_code = RUNTIME_WORKER_SHUTDOWN;
+        if (!callbacks->worker_stopped || !callbacks->worker_stopped(rust_ctx, exit_code)) break;
     }
 
     watchdog_unregister_worker(tls.watchdog_slot);

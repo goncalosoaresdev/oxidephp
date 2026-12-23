@@ -15,6 +15,12 @@ extern "C" {
 #define RUNTIME_EVENT_SHUTDOWN 0
 #define RUNTIME_EVENT_REQUEST  1
 #define RUNTIME_EVENT_IO_DONE  2
+#define RUNTIME_EVENT_NONE     3 /* nothing can make progress: end this worker incarnation */
+
+/* runtime_php_run_worker() results */
+#define RUNTIME_WORKER_SHUTDOWN   0 /* the pool is shutting down */
+#define RUNTIME_WORKER_EXITED     1 /* script ended or died: restart it */
+#define RUNTIME_WORKER_TIMED_OUT  2 /* killed by the request timeout: restart it */
 
 #define RUNTIME_IO_KIND_SLEEP  1
 #define RUNTIME_IO_KIND_HTTP   2
@@ -190,10 +196,13 @@ typedef struct {
         const uint8_t *chunk,
         size_t chunk_len
     );
-    /* Close the active streaming response */
-    void (*finish_stream)(void *rust_ctx);
+    /* Close the active streaming response (ok = 0: it was cut short, let the client notice) */
+    void (*finish_stream)(void *rust_ctx, int ok);
     /* Returns bitmask of RUNTIME_AFTER_* flags */
     int (*after_request)(void *rust_ctx, size_t memory_bytes);
+    /* The worker script ended without asking for a recycle (RUNTIME_WORKER_*, or -1 if PHP could not
+     * start a request). Return 1 to run it again on this thread, 0 to stop the worker. */
+    int (*worker_stopped)(void *rust_ctx, int reason);
     void (*log_message)(void *rust_ctx, const char *message, size_t len);
 
     /* Fiber Event Loop & Tokio Async I/O callbacks */
@@ -266,9 +275,13 @@ int runtime_php_init(int expected_threads, const char *ini_entries);
 /* Shutdown PHP engine. Call once after all worker threads have exited. */
 void runtime_php_shutdown(void);
 
+/* PHP's max_input_vars limit (call on a PHP worker thread). */
+size_t runtime_php_max_input_vars(void);
+
 /* Run a dedicated ZTS PHP worker loop on the current OS thread.
  * Loops until `next_request` signals shutdown; automatically recycles
  * PHP request/app state whenever `after_request` returns RUNTIME_AFTER_RECYCLE.
+ * Returns RUNTIME_WORKER_*, or a negative value if PHP could not start a request.
  */
 int runtime_php_run_worker(
     const char *script_path,

@@ -4,8 +4,8 @@
 
 OxidePHP serves built-in health endpoints with zero PHP execution:
 
-- **Main listener**: `GET` and `HEAD` on `/healthz` and `/up` return `200 OK` (`{"status":"ok"}`) when ready, or `503 Service Unavailable` while starting or draining.
-- **Admin listener** (`127.0.0.1:9090` by default): `GET /healthz` checks runtime readiness. In AMQP mode, it also verifies an active broker connection.
+- **Main listener**: `GET` and `HEAD` on `/healthz` and `/up` return `200 OK` (`{"status":"ok"}`) when ready, or `503 Service Unavailable` while starting, draining, or when no PHP worker has been running for 3 seconds (`{"status":"unhealthy"}`).
+- **Admin listener** (`127.0.0.1:9090` by default): `GET /healthz` checks runtime readiness and that PHP workers are running. In AMQP mode, it also verifies an active broker connection.
 
 ## Admin Stats & Prometheus Metrics
 
@@ -30,9 +30,9 @@ Key Prometheus metrics include:
 ## Worker Lifecycle & Hardening
 
 - **Container CPU detection**: Automatically reads cgroup v1 and v2 quotas so `OXIDE_WORKERS` and `OXIDE_HTTP_THREADS` do not oversubscribe container CPU limits.
-- **Auto-respawn**: Crashed PHP workers are restarted automatically with exponential backoff (`oxide_php_worker_restarts_total`).
+- **Auto-respawn**: A PHP worker that dies while serving is restarted at once. One that fails while booting is retried forever, with a delay growing from 100 ms to 10 s (`oxide_php_worker_restarts_total`).
 - **Memory & request recycling**: Workers recycle cleanly when exceeding `OXIDE_MAX_MEMORY_MB` or `OXIDE_MAX_REQUESTS`, and run cycle GC every `OXIDE_GC_INTERVAL` requests.
-- **Watchdog timeout**: `OXIDE_REQUEST_TIMEOUT` aborts runaway PHP requests and returns `504 Gateway Timeout` without per-request syscalls.
+- **Watchdog timeout**: `OXIDE_REQUEST_TIMEOUT` aborts runaway PHP requests and returns `504 Gateway Timeout` without per-request syscalls. For streamed responses the timeout restarts with every chunk.
 - **Graceful shutdown**: On `SIGTERM` or `SIGINT`, `/healthz` switches to `503` (`draining`) and OxidePHP waits up to `OXIDE_DRAIN_TIMEOUT` seconds for in-flight HTTP requests or AMQP deliveries to finish.
 - **Structured logging**: Use `OXIDE_LOG_FORMAT=json` and `OXIDE_ACCESS_LOG=all` (or `errors` for 5xx only) in production.
 
@@ -44,7 +44,7 @@ csrc/      Embedded ZTS libphp SAPI bridge, Vyukov worker pool, Laravel hydratio
 php/       Persistent HTTP, Fiber async, and RabbitMQ/AMQP worker scripts (plain PHP and Laravel)
 docker/    Multi-stage runtime Dockerfile, Laravel examples, Docker Compose harness
 scripts/   Extension installer, verification matrix, AMQP tests, soak tests, benchmark comparison
-tools/     PGO training workload
+tools/     PGO training workload, request parser fuzz target
 ```
 
 ## Verification & Test Suite
@@ -63,6 +63,9 @@ PHP_VERSIONS="<version>" LARAVEL_MATRIX="13:<version>" ./scripts/verify-matrix.s
 
 # Live RabbitMQ consumer, publisher confirms, heartbeats, timeouts, DLX, and drain tests
 ./scripts/verify-amqp.sh
+
+# Regression checks: streaming, disconnects, worker recovery, cache safety, limits (needs Python 3.9+)
+./scripts/verify-regressions.py oxidephp:php<version>
 
 # Mixed-workload stability and memory-leak soak test
 ./scripts/soak-test.sh

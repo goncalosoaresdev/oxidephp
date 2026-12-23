@@ -170,6 +170,7 @@ struct OxideAmqpPublisher {
     int connected;
     int confirm_enabled;
     int unconfirmed_chan_open;
+    uint64_t last_used_ms;
 
     _Atomic uint64_t published;
     _Atomic uint64_t publish_errors;
@@ -188,7 +189,12 @@ static void pub_disconnect_locked(OxideAmqpPublisher *pub) {
 }
 
 static int pub_ensure_connected_locked(OxideAmqpPublisher *pub, int force_reconnect, char *err, size_t err_cap) {
-    if (!force_reconnect && pub->connected && pub->conn) return 0;
+    if (!force_reconnect && pub->connected && pub->conn) {
+        /* Nothing services heartbeats between publishes, so the broker drops a connection that sat
+         * idle. A write to it can still "succeed" locally and lose an unconfirmed message. */
+        uint64_t idle_ms = amqp_monotonic_ms() - pub->last_used_ms;
+        if (pub->heartbeat_secs == 0 || idle_ms < (uint64_t)pub->heartbeat_secs * 1000ULL) return 0;
+    }
     if (pub->conn) {
         pub_disconnect_locked(pub);
         atomic_fetch_add_explicit(&pub->reconnects, 1, memory_order_relaxed);
@@ -213,6 +219,7 @@ static int pub_ensure_connected_locked(OxideAmqpPublisher *pub, int force_reconn
         return -1;
     }
     pub->conn = c;
+    pub->last_used_ms = amqp_monotonic_ms();
     pub->connected = 1;
     pub->confirm_enabled = 1;
     return 0;
@@ -400,6 +407,7 @@ int oxide_amqp_publisher_publish(
             uint64_t deadline_ms = amqp_monotonic_ms() + pub->pub_timeout_secs * 1000ULL;
             amqp_frame_t frame;
             int confirmed = 0;
+            int returned = 0;
             for (;;) {
                 uint64_t now_ms = amqp_monotonic_ms();
                 if (now_ms >= deadline_ms) {
@@ -418,8 +426,16 @@ int oxide_amqp_publisher_publish(
                     break;
                 }
                 if (frame.frame_type == AMQP_FRAME_METHOD) {
-                    if (frame.payload.method.id == AMQP_BASIC_ACK_METHOD) {
-                        confirmed = 1;
+                    if (frame.payload.method.id == AMQP_BASIC_RETURN_METHOD && frame.channel == 1) {
+                        /* Mandatory message matched no queue. The broker still acks it right after. */
+                        const amqp_basic_return_t *ret = (const amqp_basic_return_t *)frame.payload.method.decoded;
+                        returned = 1;
+                        snprintf(err, sizeof(err), "AMQP message returned as unroutable (%u %.*s)",
+                                 ret ? (unsigned)ret->reply_code : 0u,
+                                 ret ? (int)(ret->reply_text.len > 128 ? 128 : ret->reply_text.len) : 0,
+                                 ret ? (const char *)ret->reply_text.bytes : "");
+                    } else if (frame.payload.method.id == AMQP_BASIC_ACK_METHOD) {
+                        confirmed = !returned;
                         break;
                     } else if (frame.payload.method.id == AMQP_BASIC_NACK_METHOD) {
                         snprintf(err, sizeof(err), "AMQP broker NACKed published message");
@@ -442,6 +458,7 @@ int oxide_amqp_publisher_publish(
         }
 
         amqp_maybe_release_buffers(pub->conn);
+        pub->last_used_ms = amqp_monotonic_ms();
         pthread_mutex_unlock(&pub->mu);
         atomic_fetch_add_explicit(&pub->published, 1, memory_order_relaxed);
         if (out_err_len) *out_err_len = 0;

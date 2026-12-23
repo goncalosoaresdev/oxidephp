@@ -7,7 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Streaming is now real streaming.** Chunks reach the client as PHP produces them, with backpressure at 256 KB. Before, the whole response was buffered in memory and sent when the handler returned.
+- Client disconnects are visible to PHP (`oxide_stream_chunk()` returns `false`, `connection_aborted()` works), and failed streams no longer look complete. HTTP/1.0 clients no longer receive chunked encoding.
+- A fatal error (for example out of memory) no longer leaves a synchronous worker answering `500` to every later request.
+- Fiber workers that die are always restarted. Before, a few fatal errors could permanently stop all workers while `/healthz` still returned `200`.
+- An endless loop in a Fiber now hits `OXIDE_REQUEST_TIMEOUT` instead of blocking its worker forever. A timeout that fires just as a request ends can no longer abort the next one.
+- Requests no longer fail at random some seconds after a worker recycle (`OXIDE_MAX_REQUESTS`, `OXIDE_MAX_MEMORY_MB`): PHP's own execution timer stayed armed. It is now reset between requests, also after `set_time_limit()`.
+- `exit()`, `die()` and `dd()` end the request with the output so far instead of a `500`.
+- `HEAD` requests can no longer store an empty response in the edge cache.
+- Uploaded files in Fiber workers are kept until their own request finishes, not until the next request arrives.
+- Requests could wait behind a busy worker while others were idle (lost wakeups with several HTTP threads).
+- Large static files are sent with `sendfile()` instead of being read into memory on the event loop.
+- `TRACE` and unknown methods return `501` instead of reaching PHP as `GET`. Generated request IDs are unique across HTTP threads. A `Date` header set by PHP is no longer duplicated.
+- AMQP: `mandatory` messages that cannot be routed are reported as errors, and publisher connections idle for longer than the heartbeat are reopened before use.
+
+### Security
+- **`X-Forwarded-Proto` is ignored unless the peer is in `OXIDE_TRUSTED_PROXIES`.** Deployments that end TLS at a proxy must set it, or Laravel will generate `http://` URLs.
+- Laravel hydration enforces `max_input_vars`. Crafted keys could make a small `POST` body use seconds of CPU.
+
 ### Changed
+- `/healthz` and `/up` return `503` when no PHP worker has been running for 3 seconds.
+- Very small streamed responses have a lower peak throughput (about 210k instead of 340k req/s in `/api/stream`), because chunks are really sent one by one. Other responses are unaffected.
+- `OXIDE_REQUEST_TIMEOUT` measures the time between chunks for streamed responses.
+- Request header limits raised from 8 KB / 64 headers to 32 KB / 100 headers.
+- AMQP publishing uses up to 8 connections per container instead of 1.
+- On-the-fly compression of static files is limited to 1 MiB (was 4 MiB), because it runs on the event loop.
 - **Primary runtime migrated from Rust to Blood (`v0.0.20`)**:
   - Replaced Tokio/Hyper runtime with a direct zero-copy RFC-9112 HTTP/1.1 epoll shard engine (`src/fast_http.blood`), lock-free Vyukov ring buffers, sleep-boundary Dekker wakeups, shard-local pre-serialized L1 wire cache, full LTO, and 2-pass LLVM PGO (`tools/pgo_train.c`).
   - Ported full OxidePHP feature parity to Blood + C: lazy zero-copy Laravel & `multipart/form-data` hydration (`csrc/php_hydration.c`), epoll Fiber async I/O with `libcurl` HTTP/2 & pooled RESP2 Redis (`csrc/async_io.c`), hardened static files (`src/static_files.blood`), `TrustedProxies` / `X-Request-Id` / `--gateway-mode` / `--unix-socket` / structured access logs / 12-bucket Prometheus latency histograms, and full `librabbitmq` AMQP 0-9-1 consumer & confirmed publisher (`csrc/amqp_host.c`).
@@ -15,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Archived the previous Rust workspace on the `legacy/rust-runtime` branch.
 
 ### Added
+- `scripts/verify-regressions.py`, an end-to-end regression suite run in CI, and `tools/fuzz_hydration.c`, a libFuzzer target for the request parser.
 - Embedded PGO-optimized ZTS `libphp` HTTP & RabbitMQ/AMQP runtime.
 - Multi-version support for PHP `8.2`, `8.3`, `8.4`, `8.5`, and `8.6`, and Laravel `12.x` / `13.x`.
 - Bundled production PHP extensions: `pdo_mysql`, `mysqli`, `pdo_sqlite`, `redis` (`phpredis`), `sodium` (+ Argon2id), `zip`, `soap`, `intl`, `exif`, `sockets`, and `Zend OPcache`.

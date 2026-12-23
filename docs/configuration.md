@@ -28,12 +28,14 @@ Every option can be set via an environment variable or a CLI flag (`oxidephp --h
 | `OXIDE_MAX_QUEUE` | `--max-queue` | `workers * max(max_fibers, 8)` | Max bounded in-flight PHP requests |
 | `OXIDE_HEADER_READ_TIMEOUT` | `--header-read-timeout` | `10` | HTTP header read timeout in seconds |
 | `OXIDE_BODY_READ_TIMEOUT` | `--body-read-timeout` | `15` | Request body read timeout in seconds (`408`) |
-| `OXIDE_REQUEST_TIMEOUT` | `--request-timeout` | `30` | Per-request PHP execution timeout in seconds (`504`; `0` disables) |
+| `OXIDE_REQUEST_TIMEOUT` | `--request-timeout` | `30` | Per-request PHP execution timeout in seconds (`504`; `0` disables). Restarts with every chunk of a streamed response |
 | `OXIDE_STARTUP_TIMEOUT` | `--startup-timeout` | `30` | Worker boot barrier timeout in seconds |
 | `OXIDE_DRAIN_TIMEOUT` | `--drain-timeout` | `25` | Graceful `SIGTERM`/`SIGINT` drain timeout in seconds |
 | `OXIDE_MAX_MEMORY_MB` | `--max-memory-mb` | `128` | Recycle worker when Zend memory exceeds threshold (`0` disables) |
 | `OXIDE_MAX_REQUESTS` | `--max-requests` | `0` | Recycle worker after N requests (`0` disables) |
 | `OXIDE_GC_INTERVAL` | `--gc-interval` | `250` | Cycle GC and Zend heap trim cadence per worker |
+
+Fixed limits: request line plus headers up to 32 KB and 100 headers (`431` above that). PHP's `max_input_vars` ini setting (default `1000`) limits query, cookie, and body variables in Laravel hydration; extra variables are dropped.
 
 ## Static Files & Edge Cache
 
@@ -50,7 +52,7 @@ Every option can be set via an environment variable or a CLI flag (`oxidephp --h
 | `OXIDE_LOG_FORMAT` | `--log-format` | `pretty` | Structured log format (`pretty` or `json`) |
 | `OXIDE_ACCESS_LOG` | `--access-log` | `errors` | HTTP access logging (`off`, `errors` for 5xx only, or `all`) |
 | `OXIDE_EXPOSE_ERRORS` | `--expose-errors` | `false` | Include raw PHP exception text in `500` responses (keep `false` in prod) |
-| `OXIDE_TRUSTED_PROXIES` | `--trusted-proxies` | *(unset)* | Comma-separated proxy IPs/CIDRs, `private`, or `*` |
+| `OXIDE_TRUSTED_PROXIES` | `--trusted-proxies` | *(unset)* | Comma-separated proxy IPs/CIDRs, `private`, or `*`. Required for `X-Forwarded-For` and `X-Forwarded-Proto` to be honored |
 
 ## Laravel & Async I/O Workers
 

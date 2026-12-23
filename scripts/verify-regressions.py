@@ -1,0 +1,444 @@
+#!/usr/bin/env python3
+"""End-to-end regression checks for bugs that were found by reviewing the runtime.
+
+Usage: scripts/verify-regressions.py [image] [test-name-filter]     (default image: oxidephp:php8.4)
+
+Needs Docker and Python 3.9+ (standard library only). Groups run in parallel, one container each.
+"""
+import hashlib, os, re, shutil, socket, subprocess, sys, tempfile, threading, time, traceback
+from concurrent.futures import ThreadPoolExecutor
+
+# Optional second argument: only run tests whose name contains it
+ONLY = sys.argv[2] if len(sys.argv) > 2 else ""
+IMAGE = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("OXIDE_IMAGE", "oxidephp:php8.4")
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "regressions")
+TMP = tempfile.mkdtemp(prefix="oxide-reg-", dir=os.environ.get("OXIDE_REG_TMP"))
+RESULTS, LOCK = [], threading.Lock()
+
+
+def sh(*a, check=True):
+    return subprocess.run(a, check=check, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout.strip()
+
+
+class App:
+    def __init__(self, name, script, env=None, mounts=()):
+        self.name = f"oxide-reg-{os.getpid()}-{name}"
+        cmd = ["docker", "run", "-d", "--name", self.name, "-p", "127.0.0.1::8080", "-p", "127.0.0.1::9090",
+               "-v", f"{HERE}/{script}:/app/reg.php:ro"]
+        for m in mounts:
+            cmd += ["-v", m]
+        e = {"OXIDE_SCRIPT": "/app/reg.php", "OXIDE_ADMIN_LISTEN": "0.0.0.0:9090", "OXIDE_HTTP_THREADS": "2", **(env or {})}
+        for k, v in e.items():
+            cmd += ["-e", f"{k}={v}"]
+        sh(*cmd, IMAGE)
+        self.port = int(sh("docker", "port", self.name, "8080").rsplit(":", 1)[1])
+        self.admin = int(sh("docker", "port", self.name, "9090").rsplit(":", 1)[1])
+        for _ in range(100):
+            try:
+                if self.get("/healthz")[0] == 200:
+                    return
+            except OSError:
+                pass
+            time.sleep(0.1)
+        raise RuntimeError(f"{self.name} not ready:\n{self.logs()}")
+
+    def logs(self):
+        return sh("docker", "logs", self.name, check=False)
+
+    def stop(self):
+        sh("docker", "rm", "-f", self.name, check=False)
+
+    def connect(self, timeout=15, port=None):
+        s = socket.create_connection(("127.0.0.1", port or self.port), timeout=timeout)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        return s
+
+    def raw(self, data, timeout=15, port=None):
+        """Send bytes, read until the server closes."""
+        with self.connect(timeout, port) as s:
+            s.sendall(data)
+            out = b""
+            while True:
+                b = s.recv(1 << 16)
+                if not b:
+                    return out
+                out += b
+
+    def get(self, path, method="GET", headers=None, body=b"", timeout=15, port=None):
+        h = {"Host": "t", "Connection": "close", **(headers or {})}
+        if body:
+            h["Content-Length"] = str(len(body))
+        req = f"{method} {path} HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in h.items()) + "\r\n"
+        r = self.raw(req.encode() + body, timeout, port)
+        if b"\r\n\r\n" not in r:
+            raise OSError(f"incomplete response: {r[:80]!r}")
+        head, b = r.split(b"\r\n\r\n", 1)
+        return int(head.split()[1]), head.decode("latin1").lower(), b
+
+    def metric(self, name):
+        m = re.search(rf"^{name}(?:{{[^}}]*}})? ([0-9.e+]+)$", self.get("/metrics", port=self.admin)[2].decode(), re.M)
+        return float(m.group(1)) if m else None
+
+
+def eq(got, want, what):
+    if got != want:
+        raise AssertionError(f"{what}: got {got!r}, want {want!r}")
+
+
+def ok(cond, what):
+    if not cond:
+        raise AssertionError(what)
+
+
+def run_group(make_app, tests):
+    app = None
+    try:
+        app = make_app()
+    except Exception as e:
+        with LOCK:
+            RESULTS.append((tests[0].__name__, f"group did not start: {e}"))
+        return
+    try:
+        for t in tests:
+            err = None
+            try:
+                t(app)
+            except Exception as e:
+                err = f"{type(e).__name__}: {e}" if not isinstance(e, AssertionError) else str(e)
+                if os.environ.get("OXIDE_REG_TRACE"):
+                    traceback.print_exc()
+            with LOCK:
+                RESULTS.append((t.__name__, err))
+                print(f"{'FAIL' if err else 'ok  '} {t.__name__}" + (f"  -- {err}" if err else ""), flush=True)
+    finally:
+        if os.environ.get("OXIDE_REG_LOGS"):
+            with open(os.path.join(os.environ["OXIDE_REG_LOGS"], f"{app.name.split('-', 3)[3]}.log"), "w") as f:
+                f.write(app.logs())
+        app.stop()
+
+
+# --- streaming ----------------------------------------------------------------------------------
+def stream_is_delivered_incrementally(a):
+    with a.connect() as s:
+        t0 = time.time()
+        s.sendall(b"GET /stream HTTP/1.1\r\nHost: t\r\n\r\n")
+        buf, first = b"", None
+        while not buf.endswith(b"0\r\n\r\n"):
+            b = s.recv(4096)
+            ok(b, "connection closed early")
+            buf += b
+            if first is None and b"data: 0" in buf:
+                first = time.time() - t0
+        ok(first is not None and first < 0.9, f"first chunk took {first:.2f}s (stream lasts 2s)")
+        eq(buf.count(b"data: "), 5, "chunks")
+        # The connection must be reusable afterwards
+        s.sendall(b"GET /m HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+        ok(b"method=GET" in s.recv(4096), "keep-alive after stream")
+
+
+def stream_then_pipelined_request(a):
+    r = a.raw(b"GET /stream HTTP/1.1\r\nHost: t\r\n\r\nGET /m HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    ok(r.count(b"HTTP/1.1 200") == 2 and r.index(b"0\r\n\r\n") < r.index(b"method=GET"), "pipelined request lost or reordered")
+
+
+def stream_outlives_request_timeout_while_active(a):
+    st, _, b = a.get("/longstream")
+    eq((st, b.count(b"data: "), b.endswith(b"0\r\n\r\n")), (200, 6, True), "long active stream")
+
+
+def stream_has_bounded_memory(a):
+    peak, stop = [0.0], threading.Event()
+
+    def sample():
+        while not stop.wait(0.05):
+            peak[0] = max(peak[0], a.metric("oxide_process_resident_memory_bytes") or 0)
+    base = a.metric("oxide_process_resident_memory_bytes")
+    th = threading.Thread(target=sample)
+    th.start()
+    n = 0
+    with a.connect() as s:
+        s.sendall(b"GET /bigstream HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+        time.sleep(1.0)  # slow reader: a runtime without backpressure buffers everything here
+        while True:
+            b = s.recv(1 << 20)
+            if not b:
+                break
+            n += len(b)
+    stop.set()
+    th.join()
+    ok(n >= 300 << 20, f"received only {n} bytes")
+    ok(peak[0] - base < 100e6, f"RSS grew by {(peak[0] - base) / 1e6:.0f} MB for a 300 MB stream")
+
+
+def stream_notices_client_disconnect(a):
+    with a.connect() as s:
+        s.sendall(b"GET /gone HTTP/1.1\r\nHost: t\r\n\r\n")
+        s.recv(4096)
+    for _ in range(60):
+        m = re.search(r"GONE accepted=(\d+)", a.logs())
+        if m:
+            ok(int(m.group(1)) < 20, f"PHP kept streaming to a dead client ({m.group(1)}/40 chunks)")
+            return
+        time.sleep(0.1)
+    raise AssertionError("stream loop never ended")
+
+
+def broken_stream_is_not_terminated_cleanly(a):
+    _, _, b = a.get("/brokenstream")
+    ok(b"partial" in b and not b.endswith(b"0\r\n\r\n"), f"failed stream looks complete: {b!r}")
+
+
+def http10_stream_is_not_chunked(a):
+    r = a.raw(b"GET /stream HTTP/1.0\r\nHost: t\r\n\r\n")
+    head, b = r.split(b"\r\n\r\n", 1)
+    ok(b"chunked" not in head.lower() and b == b"".join(b"data: %d\n\n" % i for i in range(5)), f"bad HTTP/1.0 stream: {r!r}")
+
+
+# --- HTTP semantics -----------------------------------------------------------------------------
+def head_does_not_poison_cache(a):
+    a.get("/api/cached/h", "HEAD")
+    eq(a.get("/api/cached/h")[2], b"REAL BODY", "GET after HEAD")
+    ok("x-oxide-cache: hit" in a.get("/api/cached/h")[1], "GET should still be cached")
+
+
+def unknown_method_is_501(a):
+    eq(a.get("/m", "TRACE")[0], 501, "TRACE status")
+
+
+def single_date_header(a):
+    _, h, _ = a.get("/date")
+    eq(h.count("\r\ndate:"), 1, "date headers")
+
+
+def large_request_headers(a):
+    st, _, b = a.get("/hlen", headers={"Cookie": "a=" + "x" * 16000})
+    eq((st, b), (200, b"len=16002"), "16 KB cookie")
+
+
+def request_ids_are_unique(a):
+    with ThreadPoolExecutor(16) as ex:
+        heads = list(ex.map(lambda _: a.get("/m")[1], range(400)))
+    ids = [re.search(r"x-request-id: (\S+)", h).group(1) for h in heads]
+    eq(len(set(ids)), 400, "unique request ids")
+
+
+# --- workers ------------------------------------------------------------------------------------
+def idle_workers_are_all_woken(a):
+    slow = []
+    with ThreadPoolExecutor(4) as ex:
+        for _ in range(15):
+            t0 = time.time()
+            list(ex.map(lambda _: a.get("/slow"), range(4)))
+            slow.append(time.time() - t0)
+    late = [round(x, 2) for x in slow if x > 0.85]
+    # The lost-wakeup bug hit about half of the rounds. One or two can be noise on a busy CI machine.
+    ok(len(late) <= 2, f"4 x 500 ms on 4 workers took ~2 slots in {len(late)}/15 rounds: {late}")
+
+
+def exit_ends_only_the_request(a):
+    st, _, b = a.get("/exit")
+    eq((st, b), (200, b"bye"), "exit() response")
+
+
+def sync_oom_is_500_and_recovers(a):
+    eq(a.get("/oom")[0], 500, "out of memory")
+    for _ in range(12):
+        eq(a.get("/m")[0], 200, "after OOM")
+    ok(a.metric("oxide_php_workers_active") == 4, "all workers active after OOM")
+
+
+# --- static files -------------------------------------------------------------------------------
+def large_static_file_is_streamed(a):
+    want = open(f"{TMP}/public/big.bin", "rb").read()
+    base = a.metric("oxide_process_resident_memory_bytes")
+    socks = []
+    for _ in range(8):  # clients that do not read: must cost nothing
+        s = a.connect()
+        s.sendall(b"GET /big.bin HTTP/1.1\r\nHost: t\r\n\r\n")
+        socks.append(s)
+    time.sleep(0.5)
+    grew = a.metric("oxide_process_resident_memory_bytes") - base
+    for s in socks:
+        s.close()
+    ok(grew < 60e6, f"8 idle downloads of a 40 MB file cost {grew / 1e6:.0f} MB")
+    st, h, b = a.get("/big.bin")
+    ok(st == 200 and f"content-length: {len(want)}" in h, "headers")
+    eq(hashlib.sha1(b).digest(), hashlib.sha1(want).digest(), "file content")
+    st, h, b = a.get("/big.bin", headers={"Range": "bytes=1000001-31000000"})
+    ok(st == 206 and b == want[1000001:31000001], f"range: {st}, {len(b)} bytes")
+    st, h, b = a.get("/big.bin", "HEAD")
+    ok(st == 200 and b == b"" and f"content-length: {len(want)}" in h, "HEAD")
+    r = a.raw(b"GET /big.bin HTTP/1.1\r\nHost: t\r\n\r\nGET /m HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    ok(r.endswith(b"method=GET"), "keep-alive after sendfile")
+
+
+# --- fiber workers ------------------------------------------------------------------------------
+def fiber_oom_does_not_kill_the_pool(a):
+    for _ in range(6):
+        eq(a.get("/oom")[0], 500, "fiber OOM")
+    eq(a.get("/x")[2], b"ok", "after OOM")
+
+
+def fiber_infinite_loop_times_out(a):
+    t0 = time.time()
+    eq(a.get("/spin")[0], 504, "spinning fiber")
+    ok(time.time() - t0 < 5, "504 came too late")
+    time.sleep(1)
+    for _ in range(6):
+        eq(a.get("/x", timeout=3)[2], b"ok", "after spin")
+
+
+def health_reports_dead_workers_and_recovery(a):
+    a.get("/die")
+    a.get("/die")
+    st = None
+    for _ in range(100):
+        st = a.get("/healthz")[0]
+        if st == 503:
+            break
+        time.sleep(0.1)
+    eq(st, 503, "healthz with no live workers")
+    eq(a.get("/healthz", port=a.admin)[0], 503, "admin healthz with no live workers")
+    sh("docker", "exec", a.name, "rm", "/tmp/oxide-boot-broken")
+    for _ in range(150):
+        if a.get("/healthz")[0] == 200:
+            break
+        time.sleep(0.1)
+    eq((a.get("/healthz")[0], a.get("/x")[2]), (200, b"ok"), "recovery")
+
+
+# --- request hydration --------------------------------------------------------------------------
+def upload_survives_concurrent_fiber(a):
+    body = (b"--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n"
+            b"Content-Type: text/plain\r\n\r\nhello\r\n--B--\r\n")
+    out = []
+    th = threading.Thread(target=lambda: out.append(
+        a.get("/upload", "POST", {"Content-Type": "multipart/form-data; boundary=B"}, body)[2]))
+    th.start()
+    time.sleep(0.3)
+    for _ in range(4):
+        a.get("/https")
+    th.join()
+    ok(b"before=yes after_suspend=yes" in out[0], f"upload deleted early: {out[0]!r}")
+    a.get("/https")
+    tmp = out[0].decode().split("tmp=")[1]
+    ok("No such file" in sh("docker", "exec", a.name, "ls", tmp, check=False), "upload temp file leaked")
+
+
+def forwarded_proto_needs_trusted_proxy(a):
+    eq(a.get("/https", headers={"X-Forwarded-Proto": "https"})[2], b"HTTPS=off", "untrusted X-Forwarded-Proto")
+
+
+def forwarded_proto_from_trusted_proxy(a):
+    eq(a.get("/https", headers={"X-Forwarded-Proto": "https"})[2], b"HTTPS=on", "trusted X-Forwarded-Proto")
+
+
+def input_vars_are_limited(a):
+    body = "&".join(f"a[{i << 17}]=" for i in range(65536)).encode()
+    t0 = time.time()
+    st, _, b = a.get("/post", "POST", {"Content-Type": "application/x-www-form-urlencoded"}, body)
+    ok(time.time() - t0 < 1, f"colliding keys took {time.time() - t0:.2f}s")
+    eq((st, int(b[2:]) <= 1001), (200, True), "max_input_vars")
+
+
+def php_timer_does_not_outlive_request(a):
+    """One worker, OXIDE_MAX_REQUESTS=3: neither a recycle nor set_time_limit() may kill a later request."""
+    for path in ["/m", "/m", "/m", "/m", "/limit"]:
+        eq(a.get(path)[0], 200, path)
+    end = time.time() + 5
+    while time.time() < end:
+        eq(a.get("/slow")[2], b"slow", "request after a recycle / set_time_limit()")
+
+
+def zero_disables_request_timeout(a):
+    eq(a.get("/slower")[2:], (b"slower",), "OXIDE_REQUEST_TIMEOUT=0")
+
+
+def chaos_leaks_nothing(a):
+    """Clients that abort, stall, pipeline or half-close at random must not leak jobs, connections or fds."""
+    import random
+
+    def fds():
+        return int(sh("docker", "exec", a.name, "sh", "-c", "ls /proc/1/fd | wc -l"))
+    reqs = [b"GET /m HTTP/1.1\r\nHost: t\r\n\r\n", b"GET /stream HTTP/1.1\r\nHost: t\r\n\r\n",
+            b"GET /bigstream HTTP/1.1\r\nHost: t\r\n\r\n", b"GET /big.bin HTTP/1.1\r\nHost: t\r\n\r\n",
+            b"GET /brokenstream HTTP/1.1\r\nHost: t\r\n\r\n", b"GET /bigstream HTTP/1.0\r\n\r\n",
+            b"POST /m HTTP/1.1\r\nHost: t\r\nContent-Length: 9000\r\n\r\nshort", b"GET /exit HTTP/1.1\r\nHost: t\r\n\r\n",
+            b"GET /slow HTTP/1.1\r\nHost: t\r\n\r\n", b"garbage\r\n\r\n"]
+    a.get("/m")
+    before, end = fds(), time.time() + 12
+
+    def client(seed):
+        rnd = random.Random(seed)
+        while time.time() < end:
+            try:
+                with a.connect(timeout=0.5) as s:
+                    if rnd.random() < 0.5:  # close with RST instead of FIN
+                        s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\x01\0\0\0\0\0\0\0")
+                    for _ in range(rnd.randint(1, 4)):
+                        s.sendall(b"".join(rnd.choice(reqs) for _ in range(rnd.randint(1, 3))))
+                        for _ in range(rnd.randint(0, 20)):
+                            if not s.recv(1 << 16):
+                                break
+                        time.sleep(rnd.random() * 0.05)
+                    if rnd.random() < 0.2:
+                        s.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+    with ThreadPoolExecutor(24) as ex:
+        list(ex.map(client, range(24)))
+    for _ in range(100):
+        busy = (a.metric("oxide_in_flight_requests"), a.metric("oxide_active_connections"), fds() - before)
+        if busy[0] == 0 and busy[1] <= 1 and busy[2] <= 2:
+            break
+        time.sleep(0.2)
+    ok(busy[0] == 0 and busy[1] <= 1 and busy[2] <= 2, f"leaked (jobs, connections, fds) = {busy}")
+    eq(a.metric("oxide_php_workers_active"), 4.0, "active workers")
+    for _ in range(20):
+        eq(a.get("/m")[2], b"method=GET", "after chaos")
+
+
+def main():
+    os.makedirs(f"{TMP}/public")
+    with open(f"{TMP}/public/big.bin", "wb") as f:
+        f.write(os.urandom(1 << 20) * 40)
+    subprocess.run(["chmod", "-R", "a+rX", TMP], check=True)
+    pub = (f"{TMP}/public:/var/www/public:ro",)
+    sync = {"OXIDE_WORKERS": "4", "OXIDE_REQUEST_TIMEOUT": "3"}
+    fiber = {"OXIDE_WORKERS": "2", "OXIDE_REQUEST_TIMEOUT": "2"}
+    groups = [
+        (lambda: App("stream", "sync.php", sync),
+         [stream_is_delivered_incrementally, stream_then_pipelined_request, stream_outlives_request_timeout_while_active,
+          stream_notices_client_disconnect, broken_stream_is_not_terminated_cleanly, http10_stream_is_not_chunked]),
+        (lambda: App("http", "sync.php", sync),
+         [head_does_not_poison_cache, unknown_method_is_501, single_date_header, large_request_headers,
+          request_ids_are_unique, idle_workers_are_all_woken, exit_ends_only_the_request, sync_oom_is_500_and_recovers]),
+        (lambda: App("memory", "sync.php", {**sync, "OXIDE_PUBLIC_DIR": "/var/www/public"}, pub),
+         [large_static_file_is_streamed, stream_has_bounded_memory]),
+        (lambda: App("chaos", "sync.php", {**sync, "OXIDE_PUBLIC_DIR": "/var/www/public"}, pub), [chaos_leaks_nothing]),
+        (lambda: App("fiber", "fiber.php", fiber),
+         [fiber_oom_does_not_kill_the_pool, fiber_infinite_loop_times_out, health_reports_dead_workers_and_recovery]),
+        (lambda: App("hyd", "hydration.php", {"OXIDE_WORKERS": "1"}),
+         [upload_survives_concurrent_fiber, forwarded_proto_needs_trusted_proxy, input_vars_are_limited]),
+        (lambda: App("trusted", "hydration.php", {"OXIDE_WORKERS": "1", "OXIDE_TRUSTED_PROXIES": "*"}),
+         [forwarded_proto_from_trusted_proxy]),
+        (lambda: App("timer", "sync.php", {"OXIDE_WORKERS": "1", "OXIDE_REQUEST_TIMEOUT": "3", "OXIDE_MAX_REQUESTS": "3"}),
+         [php_timer_does_not_outlive_request]),
+        (lambda: App("timer2", "sync.php", {"OXIDE_WORKERS": "1", "OXIDE_REQUEST_TIMEOUT": "30"}),
+         [php_timer_does_not_outlive_request]),
+        (lambda: App("notimeout", "sync.php", {"OXIDE_WORKERS": "1", "OXIDE_REQUEST_TIMEOUT": "0"}),
+         [zero_disables_request_timeout]),
+    ]
+    groups = [(mk, sel) for mk, tests in groups if (sel := [t for t in tests if ONLY in t.__name__])]
+    try:
+        with ThreadPoolExecutor(4) as ex:
+            list(ex.map(lambda g: run_group(*g), groups))
+    finally:
+        shutil.rmtree(TMP, ignore_errors=True)
+    failed = [n for n, e in RESULTS if e]
+    print(f"\n{IMAGE}: {len(RESULTS) - len(failed)} passed, {len(failed)} failed" + (f": {', '.join(failed)}" if failed else ""))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

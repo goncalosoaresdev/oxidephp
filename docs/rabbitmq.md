@@ -69,7 +69,7 @@ OXIDE_AMQP_DLX=domain.dlx
 
 ## Publishing Messages
 
-Whenever `OXIDE_AMQP_URL` is set (in either HTTP or AMQP mode), PHP workers can publish messages through a dedicated pooled connection with broker publisher confirms:
+Whenever `OXIDE_AMQP_URL` is set (in either HTTP or AMQP mode), PHP workers can publish messages through a small connection pool (one connection per worker, at most 8 per container) with broker publisher confirms:
 
 ```php
 $ok = oxide_amqp_publish('domain.events', 'order.created', json_encode($event), [
@@ -87,5 +87,7 @@ if (!$ok) {
 ```
 
 Supported `$options` keys: `headers`, `content_type`, `content_encoding`, `correlation_id`, `reply_to`, `message_id`, `type`, `app_id`, `user_id`, `expiration`, `timestamp`, `priority`, `delivery_mode`, `mandatory`, `confirm`.
+
+With `'mandatory' => true` and confirms on, publishing a message that no queue would receive returns `false` with an `unroutable` error. Without `mandatory`, the broker drops such messages silently.
 
 Configure the confirm timeout with `OXIDE_AMQP_PUBLISH_TIMEOUT` (default `10` seconds).

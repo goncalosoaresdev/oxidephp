@@ -27,7 +27,24 @@ pub fn guess_mime_type(path: str) -> str {
     else { "application/octet-stream" }
 }
 
-priv const STATIC_COMPRESS_MAX_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+/// Compression runs on the reactor thread, so keep it to sizes that take a few milliseconds at most.
+priv const STATIC_COMPRESS_MAX_BYTES: u64 = 1024u64 * 1024u64
+/// Bodies above this size are sent with sendfile() instead of being read into memory.
+priv const STATIC_INLINE_MAX_BYTES: u64 = 128u64 * 1024u64
+
+/// A static response: `wire` is the complete response, or only its head when `file_fd >= 0`, in which
+/// case `file_len` bytes from `file_off` follow and the receiver owns (and must close) `file_fd`.
+pub struct StaticReply {
+    pub status: u16,
+    pub wire: Vec<u8>,
+    pub file_fd: i32,
+    pub file_off: u64,
+    pub file_len: u64,
+}
+
+priv fn static_reply(status: u16, move wire: Vec<u8>) -> Option<StaticReply> {
+    Option.Some(StaticReply { status, wire: move wire, file_fd: -1i32, file_off: 0u64, file_len: 0u64 })
+}
 
 priv fn format_hex_u64(v: u64) -> str {
     let hex: [u8; 16] = [
@@ -112,7 +129,7 @@ pub fn parse_byte_range(raw: str, total_len: u64) -> (u8, u64, u64) {
 }
 
 /// Try to serve a static file from `public_dir` directly into a formatted HTTP/1.1 wire Vec.
-/// Returns `Some((status, wire_bytes))` if served, or `None` to fall through to PHP.
+/// Returns `Some(StaticReply)` if served, or `None` to fall through to PHP.
 pub fn try_build_static_wire(
     public_dir: str,
     path_b: [u8],
@@ -122,7 +139,7 @@ pub fn try_build_static_wire(
     date_37: [u8],
     keep_alive: bool,
     is_head: bool,
-) -> Option<(u16, Vec<u8>)> needs { PhpHost, std.sys.Fs } {
+) -> Option<StaticReply> needs { PhpHost, std.sys.Fs } {
     if public_dir.len() == 0u64 || path_b.len() <= 1u64 {
         return Option.None
     }
@@ -155,7 +172,7 @@ pub fn try_build_static_wire(
             let extra: str = "etag: $etag\r\ncache-control: public, max-age=3600\r\naccept-ranges: bytes\r\n"
             let empty_v: Vec<u8> = Vec.new()
             let (w, _, _) = format_wire_response_vec(304u16, ct, extra, empty_v.view_of(), date_37, !keep_alive, true)
-            return Option.Some((304u16, move w))
+            return static_reply(304u16, move w)
         }
     }
 
@@ -167,7 +184,7 @@ pub fn try_build_static_wire(
             let extra416: str = "content-range: bytes */$fsize\r\naccept-ranges: bytes\r\n"
             let empty_v: Vec<u8> = Vec.new()
             let (w, _, _) = format_wire_response_vec(416u16, "text/plain", extra416, empty_v.view_of(), date_37, !keep_alive, true)
-            return Option.Some((416u16, move w))
+            return static_reply(416u16, move w)
         }
         if rkind == 1u8 {
             let rlen_req: u64 = rend - rstart + 1u64
@@ -175,14 +192,21 @@ pub fn try_build_static_wire(
             if is_head {
                 let empty_v: Vec<u8> = Vec.new()
                 let (w, _, _) = format_wire_response_vec_len(206u16, ct, extra206, empty_v.view_of(), rlen_req, date_37, !keep_alive, true)
-                return Option.Some((206u16, move w))
+                return static_reply(206u16, move w)
+            }
+            if rlen_req > STATIC_INLINE_MAX_BYTES {
+                let ffd: i32 = PhpHost.static_open(resolved_buf.view_of()[0u64..rlen])
+                if ffd < 0i32 { return Option.None }
+                let empty_v: Vec<u8> = Vec.new()
+                let (w, _, _) = format_wire_response_vec_len(206u16, ct, extra206, empty_v.view_of(), rlen_req, date_37, !keep_alive, true)
+                return Option.Some(StaticReply { status: 206u16, wire: move w, file_fd: ffd, file_off: rstart, file_len: rlen_req })
             }
             let rbuf: Vec<u8> = std.Vec.with_capacity_u8(rlen_req)
             std.Vec.resize_u8(mut rbuf, rlen_req, 0u8)
             let got: i64 = PhpHost.static_pread(resolved_buf.view_of()[0u64..rlen], rstart, mut rbuf.view_of_mut())
             if got < 0i64 || got.to_u64() != rlen_req { return Option.None }
             let (w, _, _) = format_wire_response_vec(206u16, ct, extra206, rbuf.view_of(), date_37, !keep_alive, false)
-            return Option.Some((206u16, move w))
+            return static_reply(206u16, move w)
         }
     }
 
@@ -192,10 +216,23 @@ pub fn try_build_static_wire(
     if is_head {
         let empty_v: Vec<u8> = Vec.new()
         let (w, _, _) = format_wire_response_vec_len(200u16, ct, base_extra, empty_v.view_of(), fsize, date_37, !keep_alive, true)
-        return Option.Some((200u16, move w))
+        return static_reply(200u16, move w)
     }
 
-    // 4. Full file read (+ optional on-the-fly zstd/gzip compression for compressible MIME in [256B, 4MiB])
+    // 4. Large files that will not be compressed: head now, body via sendfile() (constant memory)
+    let wants_enc: bool = fsize <= STATIC_COMPRESS_MAX_BYTES
+        && accept_enc_b.len() > 0u64
+        && is_compressible_content_type(ct.clone())
+        && negotiate_encoding(Option.Some(std.text.from_utf8_lossy(accept_enc_b))) != Encoding.None
+    if fsize > STATIC_INLINE_MAX_BYTES && !wants_enc {
+        let ffd: i32 = PhpHost.static_open(resolved_buf.view_of()[0u64..rlen])
+        if ffd < 0i32 { return Option.None }
+        let empty_v: Vec<u8> = Vec.new()
+        let (w, _, _) = format_wire_response_vec_len(200u16, ct, base_extra, empty_v.view_of(), fsize, date_37, !keep_alive, true)
+        return Option.Some(StaticReply { status: 200u16, wire: move w, file_fd: ffd, file_off: 0u64, file_len: fsize })
+    }
+
+    // 5. Small file: read fully (+ optional on-the-fly zstd/gzip for compressible MIME types)
     let data: Vec<u8> = try { std.sys.Fs.read(resolved_path)? } catch { std.sys.IoError { .. } => return Option.None }
 
     if data.len() >= COMPRESS_MIN_BYTES && data.len() <= STATIC_COMPRESS_MAX_BYTES && accept_enc_b.len() > 0u64 && is_compressible_content_type(ct.clone()) {
@@ -217,11 +254,11 @@ pub fn try_build_static_wire(
                     "${base_extra}content-encoding: gzip\r\nvary: Accept-Encoding\r\n"
                 }
                 let (w, _, _) = format_wire_response_vec(200u16, ct, ce_hdr, cbuf.view_of()[0u64..csz], date_37, !keep_alive, false)
-                return Option.Some((200u16, move w))
+                return static_reply(200u16, move w)
             }
         }
     }
 
     let (w, _, _) = format_wire_response_vec(200u16, ct, base_extra, data.view_of(), date_37, !keep_alive, false)
-    Option.Some((200u16, move w))
+    static_reply(200u16, move w)
 }

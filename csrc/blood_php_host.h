@@ -17,6 +17,16 @@ extern "C" {
 #define OXIDE_REQ_FLAG_HEAD       2
 #define OXIDE_REQ_FLAG_KEEP_ALIVE 4
 #define OXIDE_REQ_FLAG_CACHE_FILL 8
+#define OXIDE_REQ_FLAG_HTTP10     16 /* client cannot parse chunked framing */
+#define OXIDE_REQ_FLAG_TRUST_FORWARDED 32 /* peer is a configured trusted proxy */
+
+/* Return values of oxide_blood_php_stream_pump (OXIDE_STREAM_PROGRESS is OR-ed in) */
+#define OXIDE_STREAM_IDLE       0 /* everything sent; more events will follow */
+#define OXIDE_STREAM_BLOCKED    1 /* socket full: call again when writable */
+#define OXIDE_STREAM_DONE_KEEP  2 /* finished, job recycled, connection reusable */
+#define OXIDE_STREAM_DONE_CLOSE 3 /* finished, job recycled, close the connection */
+#define OXIDE_STREAM_FAILED     4 /* socket error: close the connection and call stream_close */
+#define OXIDE_STREAM_PROGRESS   8
 
 typedef void (*oxide_blood_wake_fn)(void *ctx, uint32_t shard_idx);
 
@@ -80,6 +90,22 @@ int32_t oxide_blood_php_submit_async(
     int32_t req_flags
 );
 
+/* 1 while at least one PHP worker is serving (or the pool lost its last one only moments ago). */
+int32_t oxide_blood_php_healthy(uint64_t pool_handle);
+
+/* Streaming responses. poll_wire_batch reports a stream job (bit 48, handle in word 3) every time it
+ * has something new; the reactor then pumps it to the socket. Both functions must be called from the
+ * thread that owns the job's shard. */
+int32_t oxide_blood_php_stream_pump(
+    uint64_t pool_handle,
+    uint64_t job_handle,
+    int32_t fd,
+    const uint8_t *date_hdr,
+    size_t date_hdr_len,
+    int32_t force_close
+);
+void oxide_blood_php_stream_close(uint64_t pool_handle, uint64_t job_handle);
+
 /* Fast lock-free check whether shard_idx has completed responses waiting. */
 int32_t oxide_blood_php_has_done(uint64_t pool_handle, uint32_t shard_idx);
 
@@ -103,7 +129,8 @@ void oxide_blood_php_close_shard(uint64_t pool_handle, uint32_t shard_idx);
  *       | ((uint64_t)(is_head ? 1 : 0) << 53)
  *       | ((uint64_t)(close_after ? 1 : 0) << 63)
  *   [2] = wire_len (actual wire bytes in out_wire, or exact needed bytes if overflow)
- *   [3] = deferred_job_handle (0 if formatted inline into out_wire and recycled!)
+ *   [3] = deferred_job_handle (0 if formatted inline into out_wire and recycled!);
+ *         for a stream: the handle to pass to oxide_blood_php_stream_pump / _stream_close
  */
 uint64_t oxide_blood_php_poll_wire_batch(
     uint64_t pool_handle,
@@ -233,6 +260,10 @@ int64_t oxide_blood_static_pread(
     uint8_t *dst,
     size_t dst_cap
 );
+/* Open a file previously approved by oxide_blood_static_resolve. Returns an fd or -1. */
+int32_t oxide_blood_static_open(const uint8_t *path, size_t path_len);
+/* sendfile() up to 1 MiB of [offset, offset + len). Returns bytes sent, 0 if the socket is full, -1 on error. */
+int64_t oxide_blood_send_file(int32_t sock_fd, int32_t file_fd, uint64_t offset, uint64_t len);
 uint64_t oxide_blood_compress_buf(
     int32_t enc_flag,
     const uint8_t *src,
