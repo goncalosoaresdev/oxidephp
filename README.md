@@ -12,7 +12,7 @@
   <a href="#supported-versions--bundled-extensions"><img src="https://img.shields.io/badge/PHP-8.2%20--%208.6-777BB4.svg" alt="PHP Versions" /></a>
 </p>
 
-High-performance HTTP & RabbitMQ/AMQP application server for **PHP** and **Laravel**, built in **[Blood](https://github.com/anomalyco/blood)** (`v0.0.19`, full LTO + 2-pass LLVM PGO) with an embedded, PGO-optimized **ZTS `libphp`** engine.
+High-performance HTTP & RabbitMQ/AMQP application server for **PHP** and **Laravel**, built in **[Blood](https://github.com/anomalyco/blood)** (`v0.0.20`, full LTO + 2-pass LLVM PGO) with an embedded, PGO-optimized **ZTS `libphp`** engine.
 
 No PHP-FPM, no Nginx/Caddy sidecar, and no Laravel Octane required — a single ~1.3 MB container binary handles RFC-9112 HTTP/1.1 parsing, static assets, zero-copy L1 edge caching, compression, streaming, non-blocking Fiber I/O, RabbitMQ consumers/publishers, and persistent PHP worker threads in-process.
 
