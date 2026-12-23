@@ -39,3 +39,18 @@ test "build_http_response compresses large JSON with zstd and gzip" {
     assert !headers_contain_name(resp_sse.headers, "content-encoding")
     let _ = std.sync.Mutex.into_inner(move sc)
 }
+
+test "format_wire_response_vec formats GET and HEAD with patchable 37-byte Date header" {
+    let d1: Vec<u8> = std.bytes.of_str("Date: Wed, 23 Dec 2026 08:00:00 GMT\r\n")
+    let d2: Vec<u8> = std.bytes.of_str("Date: Wed, 23 Dec 2026 08:00:01 GMT\r\n")
+    let body: Vec<u8> = std.bytes.of_str("{\"ok\":true}")
+    let (wire_get, date_off, head_len) = format_wire_response_vec(200u16, "application/json", "X-Oxide-Cache: HIT\r\n", body.view_of(), d1.view_of(), false, false)
+    assert date_off == 17u64
+    assert wire_get.len() == head_len + body.len()
+    patch_wire_date(mut wire_get, date_off, d2.view_of())
+    assert wire_get[date_off + 30u64] == 49u8 // '1' in 08:00:01
+
+    // HEAD response includes Content-Length matching body, but transmits 0 body bytes on wire
+    let (wire_head, _, head_len2) = format_wire_response_vec(200u16, "application/json", "", body.view_of(), d1.view_of(), false, true)
+    assert wire_head.len() == head_len2
+}

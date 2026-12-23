@@ -30,24 +30,28 @@ pub shareable extern service PhpHost {
         path_len: u64,
         raw_headers: [u8],
         body: [u8],
-        has_accept_enc: i32,
+        req_flags: i32,
     ) -> i32 = "oxide_blood_php_submit_async";
     fn has_done(pool_handle: u64, shard_idx: u32) -> i32 = "oxide_blood_php_has_done";
+    fn arm_if_empty(pool_handle: u64, shard_idx: u32) -> i32 = "oxide_blood_php_arm_if_empty";
+    fn disarm(pool_handle: u64, shard_idx: u32) = "oxide_blood_php_disarm";
     fn close_shard(pool_handle: u64, shard_idx: u32) = "oxide_blood_php_close_shard";
-    fn poll_batch(
+    fn poll_wire_batch(
         pool_handle: u64,
         shard_idx: u32,
         max_items: u64,
+        date_hdr: [u8],
+        force_close: i32,
         mut out_meta: [u64],
-        mut out_blob: [u8],
-    ) -> u64 = "oxide_blood_php_poll_batch";
-    fn take_async_job(
+        mut out_wire: [u8],
+    ) -> u64 = "oxide_blood_php_poll_wire_batch";
+    fn format_overflow_wire(
         pool_handle: u64,
         job_handle: u64,
-        mut out_ct: [u8],
-        mut out_headers: [u8],
-        mut out_body: [u8],
-    ) -> i32 = "oxide_blood_php_take_async_job";
+        date_hdr: [u8],
+        force_close: i32,
+        mut out_wire: [u8],
+    ) -> u64 = "oxide_blood_php_format_overflow_wire";
     fn in_flight(pool_handle: u64) -> u64 = "oxide_blood_php_in_flight";
     fn execute(
         pool_handle: u64,

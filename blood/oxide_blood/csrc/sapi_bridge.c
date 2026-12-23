@@ -2531,7 +2531,9 @@ static void runtime_sapi_log_message(const char *message, int syslog_type_int) {
 }
 
 static sapi_module_struct runtime_sapi_module = {
-    .name = "oxide",
+    /* Use "fpm-fcgi" SAPI name so PHP 8.3's Zend OPcache + Tracing JIT allowlist
+     * enables bytecode caching and JIT compilation (while keeping pretty_name "OxidePHP"). */
+    .name = "fpm-fcgi",
     .pretty_name = "OxidePHP",
     .startup = runtime_sapi_startup,
     .shutdown = php_module_shutdown_wrapper,

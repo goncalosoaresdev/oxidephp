@@ -18,6 +18,15 @@ pub struct CachedEntry {
     pub raw_body: Vec<u8>,
     pub gzip_body: Option<Vec<u8>>,
     pub zstd_body: Option<Vec<u8>>,
+    /// Pre-serialized complete HTTP/1.1 wire responses with a 37-byte Date slot at `date_off`!
+    /// Enables ZERO-COPY, ZERO-ALLOCATION `send_vectored2()` directly from the cache!
+    pub date_off: u64,
+    pub raw_head_len: u64,
+    pub raw_wire: Vec<u8>,
+    pub gzip_head_len: u64,
+    pub gzip_wire: Option<Vec<u8>>,
+    pub zstd_head_len: u64,
+    pub zstd_wire: Option<Vec<u8>>,
     pub expires_at_ns: u64,
 }
 
@@ -384,12 +393,82 @@ pub fn build_cached_hit_from_view(entry: view CachedEntry, enc: Encoding) -> htt
     }
 }
 
+/// Format a complete HTTP/1.1 wire response into a `Vec<u8>` with a 37-byte Date slot at `date_off`.
+/// Returns `(wire_bytes, date_off, head_len)`.
+@overflow(wrap)
+pub fn format_wire_response_vec(
+    status: u16,
+    content_type: str,
+    extra_headers: str,
+    body: [u8],
+    date_37: [u8],
+    close: bool,
+    is_head: bool,
+) -> (Vec<u8>, u64, u64) {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(192u64 + extra_headers.len() + body.len())
+    let status_line: str = if status == 200u16 {
+        "HTTP/1.1 200 OK\r\n"
+    } else if status == 204u16 {
+        "HTTP/1.1 204 No Content\r\n"
+    } else if status == 304u16 {
+        "HTTP/1.1 304 Not Modified\r\n"
+    } else if status == 404u16 {
+        "HTTP/1.1 404 Not Found\r\n"
+    } else if status == 503u16 {
+        "HTTP/1.1 503 Service Unavailable\r\n"
+    } else {
+        "HTTP/1.1 $status \r\n"
+    }
+    out.push_str(status_line)
+    let date_off: u64 = out.len()
+    out.push_bytes(date_37)
+    out.push_str("Content-Type: ")
+    if content_type.len() > 0u64 {
+        out.push_str(content_type)
+    } else {
+        out.push_str("text/plain; charset=utf-8")
+    }
+    out.push_str("\r\n")
+    let no_body_status: bool = status == 204u16 || status == 304u16 || (status >= 100u16 && status < 200u16)
+    if !no_body_status {
+        out.push_str("Content-Length: ")
+        out.push_u64(body.len())
+        out.push_str("\r\n")
+    }
+    if close {
+        out.push_str("Connection: close\r\n")
+    }
+    if extra_headers.len() > 0u64 {
+        out.push_str(extra_headers)
+    }
+    out.push_str("\r\n")
+    let head_len: u64 = out.len()
+    if !no_body_status && !is_head && body.len() > 0u64 {
+        out.push_bytes(body)
+    }
+    (out.view_of().to_vec(), date_off, head_len)
+}
+
+/// Patch the 37-byte `Date:` header in-place inside a pre-serialized wire buffer (called <= 1x/sec!).
+@overflow(wrap)
+@inline
+pub fn patch_wire_date(mut wire: Vec<u8>, date_off: u64, date_37: [u8]) {
+    if date_off + 37u64 <= wire.len() && date_37.len() == 37u64 {
+        let i: u64 = 0u64
+        while i < 37u64 {
+            wire[date_off + i] = date_37[i]
+            i += 1u64
+        }
+    }
+}
+
 pub fn make_cached_entry(
     status: u16,
     move content_type: str,
     move headers: str,
     move raw_body: Vec<u8>,
     expires_at_ns: u64,
+    date_37: [u8],
 ) -> CachedEntry {
     let compressible: bool = raw_body.len() >= COMPRESS_MIN_BYTES
         && is_compressible_content_type(content_type)
@@ -421,6 +500,33 @@ pub fn make_cached_entry(
     } else {
         "${headers}X-Oxide-Cache: HIT\r\nContent-Encoding: zstd\r\nVary: Accept-Encoding\r\n"
     }
+
+    let (raw_wire, date_off, raw_head_len) = format_wire_response_vec(
+        status,
+        content_type,
+        hit_headers,
+        raw_body.view_of(),
+        date_37,
+        false,
+        false,
+    )
+    let gzip_head_len: u64 = 0u64
+    let gzip_wire: Option<Vec<u8>> = if gzip_opt is .Some(gb) {
+        let (gw, _, ghl) = format_wire_response_vec(status, content_type, hit_gzip_headers, gb.view_of(), date_37, false, false)
+        gzip_head_len = ghl
+        Option.Some(move gw)
+    } else {
+        Option.None
+    }
+    let zstd_head_len: u64 = 0u64
+    let zstd_wire: Option<Vec<u8>> = if zstd_opt is .Some(zb) {
+        let (zw, _, zhl) = format_wire_response_vec(status, content_type, hit_zstd_headers, zb.view_of(), date_37, false, false)
+        zstd_head_len = zhl
+        Option.Some(move zw)
+    } else {
+        Option.None
+    }
+
     CachedEntry {
         status,
         content_type: move content_type,
@@ -430,6 +536,13 @@ pub fn make_cached_entry(
         raw_body: move raw_body,
         gzip_body: move gzip_opt,
         zstd_body: move zstd_opt,
+        date_off,
+        raw_head_len,
+        raw_wire: move raw_wire,
+        gzip_head_len,
+        gzip_wire: move gzip_wire,
+        zstd_head_len,
+        zstd_wire: move zstd_wire,
         expires_at_ns,
     }
 }
