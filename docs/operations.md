@@ -67,6 +67,13 @@ PHP_VERSIONS="<version>" LARAVEL_MATRIX="13:<version>" ./scripts/verify-matrix.s
 # Regression checks: streaming, disconnects, worker recovery, cache safety, limits (needs Python 3.9+)
 ./scripts/verify-regressions.py oxidephp:php<version>
 
+# Everything CI runs against an already built image, side by side
+./scripts/verify-all.sh <php-version> <laravel-version> amqp
+
 # Mixed-workload stability and memory-leak soak test
 ./scripts/soak-test.sh
 ```
+
+### CI Caching
+
+Compiling PHP is by far the slowest step, so the `toolchain` stage of `docker/Dockerfile.runtime` (PHP, phpredis, Blood) is cached in GHCR under a hash of its inputs (`scripts/ci-toolchain-key.sh`). The `Warm toolchain cache` workflow builds missing entries daily and after toolchain changes on `main`. Keep things that change often below the `END OF TOOLCHAIN` line.

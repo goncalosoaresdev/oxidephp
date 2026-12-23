@@ -11,7 +11,7 @@ ARG BLOOD_VERSION=0.0.20
 FROM php:${PHP_VERSION}-zts-${DEBIAN_SUITE} AS php-src
 
 # Stage 1: Compile PGO-optimized ZTS libphp (--enable-embed=shared) + phpredis + Blood binary
-FROM debian:${DEBIAN_SUITE}-slim AS builder
+FROM debian:${DEBIAN_SUITE}-slim AS toolchain
 ARG PHP_VERSION
 ARG ENABLE_PGO
 ARG TARGET_CPU
@@ -149,6 +149,11 @@ RUN curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/instal
 WORKDIR /build
 COPY package.blood package.lock ./
 RUN blood pkg fetch
+# END OF TOOLCHAIN: scripts/ci-toolchain-key.sh hashes this file up to here. CI caches this stage under
+# that hash, so edits below this line never recompile PHP.
+
+FROM toolchain AS builder
+ARG ENABLE_PGO
 
 # Layer 4: Build OxidePHP Blood + C runtime (with 2-pass LLVM PGO + full LTO when ENABLE_PGO=1)
 COPY php/bench-worker.php /tmp/pgo-worker.php
@@ -187,8 +192,10 @@ RUN set -eu; \
     strip /usr/local/bin/oxidephp 2>/dev/null || true; \
     strip --strip-unneeded /usr/local/bin/php /usr/local/lib/libphp.so* /usr/local/lib/php/extensions/*/*.so 2>/dev/null || true
 
-# Optional test stage: runs Blood type/effect checker + unit tests
-FROM builder AS test
+# Optional test stage: runs Blood type/effect checker + unit tests (in parallel with the release build)
+FROM toolchain AS test
+COPY csrc ./csrc
+COPY src ./src
 RUN set -eu; \
     blood check; \
     blood test
