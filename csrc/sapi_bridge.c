@@ -1090,12 +1090,16 @@ static PHP_FUNCTION(runtime_handle_request) {
             if (w->callbacks && w->callbacks->log_message) {
                 w->callbacks->log_message(w->rust_ctx, "PHP request execution timed out", 31);
             }
-            send_error_response(w, 504, "Gateway Timeout", 15);
+            if (!w->response_sent && !w->stream_active) {
+                send_error_response(w, 504, "Gateway Timeout", 15);
+            }
         } else {
             if (w->callbacks && w->callbacks->log_message) {
                 w->callbacks->log_message(w->rust_ctx, "PHP worker fatal bailout", 24);
             }
-            send_error_response(w, 500, "Internal Server Error", 21);
+            if (!w->response_sent && !w->stream_active) {
+                send_error_response(w, 500, "Internal Server Error", 21);
+            }
         }
     } zend_end_try();
     disarm_request_timeout(w);
@@ -1174,12 +1178,16 @@ static PHP_FUNCTION(runtime_handle_laravel_request) {
             if (w->callbacks && w->callbacks->log_message) {
                 w->callbacks->log_message(w->rust_ctx, "Laravel request execution timed out", 35);
             }
-            send_error_response(w, 504, "Gateway Timeout", 15);
+            if (!w->response_sent && !w->stream_active) {
+                send_error_response(w, 504, "Gateway Timeout", 15);
+            }
         } else {
             if (w->callbacks && w->callbacks->log_message) {
                 w->callbacks->log_message(w->rust_ctx, "PHP worker fatal bailout", 24);
             }
-            send_error_response(w, 500, "Internal Server Error", 21);
+            if (!w->response_sent && !w->stream_active) {
+                send_error_response(w, 500, "Internal Server Error", 21);
+            }
         }
     } zend_end_try();
     disarm_request_timeout(w);
@@ -2597,6 +2605,14 @@ int runtime_php_init(int expected_threads, const char *ini_entries) {
     }
 
     if (runtime_sapi_module.startup(&runtime_sapi_module) == FAILURE) {
+        sapi_shutdown();
+#ifdef ZTS
+        tsrm_shutdown();
+#endif
+        if (g_ini_entries) {
+            free(g_ini_entries);
+            g_ini_entries = NULL;
+        }
         return -1;
     }
 

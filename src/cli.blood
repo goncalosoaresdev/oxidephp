@@ -82,7 +82,7 @@ pub struct RuntimeConfig {
     pub amqp: AmqpConfig,
 }
 
-priv fn parse_bool_val(v: str, fallback: bool) -> bool {
+pub fn parse_bool_val(v: str, fallback: bool) -> bool {
     if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes") {
         true
     } else if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no") {
@@ -485,9 +485,10 @@ pub fn run_mock_upstream_server(
     let resp_bytes: Vec<u8> = std.bytes.of_str(resp_str)
     let empty_b: Vec<u8> = Vec.new()
 
-    // Track per-connection fd & pending response deadline (0 = waiting for request)
+    // Track per-connection fd & pending response deadline (0 = waiting for request), reusing closed slots
     let fds: Vec<i32> = Vec.new()
     let deadlines: Vec<u64> = Vec.new()
+    let free_idxs: Vec<u64> = Vec.new()
     let rx_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(256u64)
 
@@ -514,6 +515,7 @@ pub fn run_mock_upstream_server(
                         let df: std.os.Fd = std.os.from_raw(cfd)
                         std.sys.Net.close_quiet(move df)
                         fds[ci] = -1i32
+                        free_idxs.push(ci)
                     }
                 } else {
                     let rem: u64 = dl - now_ms
@@ -547,9 +549,26 @@ pub fn run_mock_upstream_server(
                     match move acc {
                         .Some(cf) => {
                             let cfd: i32 = std.os.into_raw(move cf)
-                            let idx: u64 = fds.len()
-                            fds.push(cfd)
-                            deadlines.push(0u64)
+                            let idx: u64 = if free_idxs.len() > 0u64 {
+                                try {
+                                    let r: u64 = free_idxs.pop()?
+                                    fds[r] = cfd
+                                    deadlines[r] = 0u64
+                                    r
+                                } catch {
+                                    _ => {
+                                        let r: u64 = fds.len()
+                                        fds.push(cfd)
+                                        deadlines.push(0u64)
+                                        r
+                                    }
+                                }
+                            } else {
+                                let r: u64 = fds.len()
+                                fds.push(cfd)
+                                deadlines.push(0u64)
+                                r
+                            }
                             let _ = try {
                                 std.sys.Poll.register(mut poller, cfd, std.sys.Token { raw: idx }, std.sys.Interest.of(.Readable))?
                                 ()
@@ -576,6 +595,7 @@ pub fn run_mock_upstream_server(
                     std.sys.Net.close_quiet(move df)
                     fds[idx] = -1i32
                     deadlines[idx] = 0u64
+                    free_idxs.push(idx)
                 } else if nread > 0i64 {
                     if delay_ms == 0u64 {
                         let wf: std.os.Fd = std.os.from_raw(cfd)

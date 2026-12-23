@@ -16,6 +16,7 @@ extern "C" {
 #define OXIDE_REQ_FLAG_ACCEPT_ENC 1
 #define OXIDE_REQ_FLAG_HEAD       2
 #define OXIDE_REQ_FLAG_KEEP_ALIVE 4
+#define OXIDE_REQ_FLAG_CACHE_FILL 8
 
 typedef void (*oxide_blood_wake_fn)(void *ctx, uint32_t shard_idx);
 
@@ -30,6 +31,7 @@ uint64_t oxide_blood_php_pool_create(
     size_t ini_entries_len,
     uint32_t workers,
     uint32_t num_shards,
+    uint64_t max_queue,
     uint64_t max_requests,
     uint64_t max_memory_mb,
     uint64_t gc_interval,
@@ -96,9 +98,12 @@ void oxide_blood_php_close_shard(uint64_t pool_handle, uint32_t shard_idx);
  *   [1] = (wire_off & 0xFFFFFFFF) | ((uint64_t)resp_status << 32)
  *       | ((uint64_t)(is_stream ? 1 : 0) << 48)
  *       | ((uint64_t)(did_compress ? 1 : 0) << 49)
+ *       | ((uint64_t)(is_cacheable ? 1 : 0) << 50)
+ *       | ((uint64_t)(enc_flag & 3) << 51)
+ *       | ((uint64_t)(is_head ? 1 : 0) << 53)
  *       | ((uint64_t)(close_after ? 1 : 0) << 63)
  *   [2] = wire_len (actual wire bytes in out_wire, or exact needed bytes if overflow)
- *   [3] = overflow_job_handle (0 if formatted inline into out_wire and recycled!)
+ *   [3] = deferred_job_handle (0 if formatted inline into out_wire and recycled!)
  */
 uint64_t oxide_blood_php_poll_wire_batch(
     uint64_t pool_handle,
@@ -124,45 +129,27 @@ uint64_t oxide_blood_php_format_overflow_wire(
     size_t out_wire_cap
 );
 
+/* Inspect exact sizes [ct_len, cache_hdr_len, raw_body_len] of a deferred cacheable job. */
+void oxide_blood_php_cache_job_sizes(
+    uint64_t job_handle,
+    uint64_t *out_sizes,
+    size_t out_sizes_len
+);
+
+/* Copy ct, headers, and raw body from a deferred cacheable job and recycle the job slot. */
+void oxide_blood_php_take_cache_job(
+    uint64_t pool_handle,
+    uint64_t job_handle,
+    uint8_t *out_ct,
+    size_t out_ct_cap,
+    uint8_t *out_headers,
+    size_t out_headers_cap,
+    uint8_t *out_body,
+    size_t out_body_cap
+);
+
 /* Current number of in-flight async PHP requests across all shards. */
 uint64_t oxide_blood_php_in_flight(uint64_t pool_handle);
-
-/* Synchronous Execute API (used for inline cache-miss fills) */
-int32_t oxide_blood_php_execute(
-    uint64_t pool_handle,
-    const uint8_t *method,
-    size_t method_len,
-    const uint8_t *uri,
-    size_t uri_len,
-    const uint8_t *path,
-    size_t path_len,
-    const uint8_t *query,
-    size_t query_len,
-    const uint8_t *remote_addr,
-    size_t remote_addr_len,
-    const uint8_t *raw_headers,
-    size_t raw_headers_len,
-    const uint8_t *body,
-    size_t body_len,
-    uint64_t *out_meta,
-    size_t out_meta_len,
-    uint8_t *out_ct,
-    size_t out_ct_cap,
-    uint8_t *out_headers,
-    size_t out_headers_cap,
-    uint8_t *out_body,
-    size_t out_body_cap
-);
-
-int32_t oxide_blood_php_take_result(
-    uint64_t result_handle,
-    uint8_t *out_ct,
-    size_t out_ct_cap,
-    uint8_t *out_headers,
-    size_t out_headers_cap,
-    uint8_t *out_body,
-    size_t out_body_cap
-);
 
 /* Read aggregated pool stats into out_stats (len >= 10):
  * [0]=php_reqs, [1]=active_workers, [2]=recycles, [3]=gc_runs,
@@ -218,6 +205,7 @@ uint64_t oxide_blood_php_amqp_redacted_url(uint64_t pool_handle, uint8_t *out_bu
 /* ---------------- OS Helpers (UDS, peer IP, safe static realpath, compression) ---------------- */
 
 int32_t oxide_blood_unix_listen(const uint8_t *path, size_t path_len, int32_t backlog);
+void oxide_blood_unix_unlink(const uint8_t *path, size_t path_len);
 int32_t oxide_blood_accept_fd(
     int32_t listen_fd,
     int32_t is_unix,
@@ -236,6 +224,14 @@ int32_t oxide_blood_static_resolve(
     size_t out_resolved_cap,
     uint64_t *out_meta,
     size_t out_meta_len
+);
+/* Read exact byte range [offset, offset + dst_cap) from a resolved static file via pread(). */
+int64_t oxide_blood_static_pread(
+    const uint8_t *path,
+    size_t path_len,
+    uint64_t offset,
+    uint8_t *dst,
+    size_t dst_cap
 );
 uint64_t oxide_blood_compress_buf(
     int32_t enc_flag,

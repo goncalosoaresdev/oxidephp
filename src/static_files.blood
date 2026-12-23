@@ -27,9 +27,7 @@ pub fn guess_mime_type(path: str) -> str {
     else { "application/octet-stream" }
 }
 
-priv fn is_compressible_static_mime(ct: str) -> bool {
-    ct.starts_with("text/") || ct.starts_with("application/javascript") || ct.starts_with("application/json") || ct.starts_with("image/svg+xml") || ct.starts_with("application/xml")
-}
+priv const STATIC_COMPRESS_MAX_BYTES: u64 = 4u64 * 1024u64 * 1024u64
 
 priv fn format_hex_u64(v: u64) -> str {
     let hex: [u8; 16] = [
@@ -161,7 +159,7 @@ pub fn try_build_static_wire(
         }
     }
 
-    // 2. Byte Range check (206 Partial Content / 416 Range Not Satisfiable)
+    // 2. Byte Range check (206 Partial Content / 416 Range Not Satisfiable) using pread() (O(range) I/O!)
     if range_b.len() > 0u64 {
         let rstr: str = std.text.from_utf8_lossy(range_b)
         let (rkind, rstart, rend) = parse_byte_range(rstr, fsize)
@@ -172,21 +170,35 @@ pub fn try_build_static_wire(
             return Option.Some((416u16, move w))
         }
         if rkind == 1u8 {
-            let data: Vec<u8> = try { std.sys.Fs.read(resolved_path)? } catch { std.sys.IoError { .. } => return Option.None }
-            let end_excl: u64 = rend + 1u64
-            if end_excl > data.len() { return Option.None }
-            let slice_v: [u8] = data.view_of()[rstart..end_excl]
+            let rlen_req: u64 = rend - rstart + 1u64
             let extra206: str = "etag: $etag\r\naccept-ranges: bytes\r\ncontent-range: bytes $rstart-$rend/$fsize\r\ncache-control: public, max-age=3600\r\n"
-            let (w, _, _) = format_wire_response_vec(206u16, ct, extra206, slice_v, date_37, !keep_alive, is_head)
+            if is_head {
+                let empty_v: Vec<u8> = Vec.new()
+                let (w, _, _) = format_wire_response_vec_len(206u16, ct, extra206, empty_v.view_of(), rlen_req, date_37, !keep_alive, true)
+                return Option.Some((206u16, move w))
+            }
+            let rbuf: Vec<u8> = std.Vec.with_capacity_u8(rlen_req)
+            std.Vec.resize_u8(mut rbuf, rlen_req, 0u8)
+            let got: i64 = PhpHost.static_pread(resolved_buf.view_of()[0u64..rlen], rstart, mut rbuf.view_of_mut())
+            if got < 0i64 || got.to_u64() != rlen_req { return Option.None }
+            let (w, _, _) = format_wire_response_vec(206u16, ct, extra206, rbuf.view_of(), date_37, !keep_alive, false)
             return Option.Some((206u16, move w))
         }
     }
 
-    // 3. Full file read (+ optional on-the-fly zstd/gzip compression for text/js/css/svg/json >= 256B)
-    let data: Vec<u8> = try { std.sys.Fs.read(resolved_path)? } catch { std.sys.IoError { .. } => return Option.None }
     let base_extra: str = "etag: $etag\r\naccept-ranges: bytes\r\ncache-control: public, max-age=3600\r\n"
 
-    if !is_head && data.len() >= 256u64 && accept_enc_b.len() > 0u64 && is_compressible_static_mime(ct.clone()) {
+    // 3. HEAD requests need zero disk I/O — we already have exact `fsize` from stat()!
+    if is_head {
+        let empty_v: Vec<u8> = Vec.new()
+        let (w, _, _) = format_wire_response_vec_len(200u16, ct, base_extra, empty_v.view_of(), fsize, date_37, !keep_alive, true)
+        return Option.Some((200u16, move w))
+    }
+
+    // 4. Full file read (+ optional on-the-fly zstd/gzip compression for compressible MIME in [256B, 4MiB])
+    let data: Vec<u8> = try { std.sys.Fs.read(resolved_path)? } catch { std.sys.IoError { .. } => return Option.None }
+
+    if data.len() >= COMPRESS_MIN_BYTES && data.len() <= STATIC_COMPRESS_MAX_BYTES && accept_enc_b.len() > 0u64 && is_compressible_content_type(ct.clone()) {
         let enc: Encoding = negotiate_encoding(Option.Some(std.text.from_utf8_lossy(accept_enc_b)))
         let enc_flag: i32 = match enc {
             Encoding.Zstd => 2i32,
@@ -210,6 +222,6 @@ pub fn try_build_static_wire(
         }
     }
 
-    let (w, _, _) = format_wire_response_vec(200u16, ct, base_extra, data.view_of(), date_37, !keep_alive, is_head)
+    let (w, _, _) = format_wire_response_vec(200u16, ct, base_extra, data.view_of(), date_37, !keep_alive, false)
     Option.Some((200u16, move w))
 }

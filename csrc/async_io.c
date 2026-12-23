@@ -145,8 +145,10 @@ struct OxideAsyncIoEngine {
     int epfd;
     int wake_efd;
     pthread_t io_thread;
+    int io_thread_started;
     CURLM *curlm;
     uint64_t curl_deadline_ms;
+    HttpTask *active_http_head;
 
     pthread_mutex_t inbox_mu;
     SleepTask *sleep_inbox;
@@ -167,6 +169,7 @@ struct OxideAsyncIoEngine {
     RedisTask *redis_head;
     RedisTask *redis_tail;
     pthread_t redis_threads[REDIS_WORKERS];
+    int redis_threads_started;
 
     pthread_mutex_t redis_pools_mu;
     RedisUrlPool *redis_pools[MAX_POOLED_URLS];
@@ -175,11 +178,28 @@ struct OxideAsyncIoEngine {
 
 /* ==================== Sleep Heap Helpers ==================== */
 
+static void http_task_free(HttpTask *t) {
+    if (!t) return;
+    free(t->method);
+    free(t->url);
+    if (t->req_headers) curl_slist_free_all(t->req_headers);
+    free(t->req_body);
+    free(t);
+}
+
 static void heap_push(OxideAsyncIoEngine *eng, SleepTask t) {
     if (eng->timers_len == eng->timers_cap) {
         size_t ncap = eng->timers_cap ? eng->timers_cap * 2 : 64;
         SleepTask *nt = (SleepTask *)realloc(eng->timers, ncap * sizeof(SleepTask));
-        if (!nt) return;
+        if (!nt) {
+            /* Never silently drop a timer — deliver an immediate error so the Fiber never hangs */
+            OxideIoCompletion *c = comp_new(t.op_id, RUNTIME_IO_KIND_SLEEP);
+            if (c) {
+                comp_set_error(c, "Out of memory scheduling sleep timer");
+                t.deliver(t.worker_ctx, c);
+            }
+            return;
+        }
         eng->timers = nt;
         eng->timers_cap = ncap;
     }
@@ -321,7 +341,9 @@ static int curl_sock_cb(CURL *easy, curl_socket_t s, int what, void *userp, void
     else if (what == CURL_POLL_INOUT) ev.events = EPOLLIN | EPOLLOUT;
 
     if (!socketp) {
-        epoll_ctl(eng->epfd, EPOLL_CTL_ADD, s, &ev);
+        if (epoll_ctl(eng->epfd, EPOLL_CTL_ADD, s, &ev) != 0 && errno == EEXIST) {
+            epoll_ctl(eng->epfd, EPOLL_CTL_MOD, s, &ev);
+        }
         curl_multi_assign(eng->curlm, s, (void *)(uintptr_t)1);
     } else {
         epoll_ctl(eng->epfd, EPOLL_CTL_MOD, s, &ev);
@@ -345,14 +367,12 @@ static void start_http_task(OxideAsyncIoEngine *eng, HttpTask *t) {
     if (!easy) {
         comp_set_error(t->comp, "curl_easy_init failed");
         t->deliver(t->worker_ctx, t->comp);
-        free(t->method);
-        free(t->url);
-        if (t->req_headers) curl_slist_free_all(t->req_headers);
-        free(t->req_body);
-        free(t);
+        http_task_free(t);
         return;
     }
     t->easy = easy;
+    t->next = eng->active_http_head;
+    eng->active_http_head = t;
     curl_easy_setopt(easy, CURLOPT_URL, t->url);
     curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 0L);
@@ -397,6 +417,13 @@ static void drain_curl_done(OxideAsyncIoEngine *eng) {
         curl_easy_cleanup(easy);
 
         if (t) {
+            /* Unlink from active_http_head */
+            HttpTask **pp = &eng->active_http_head;
+            while (*pp) {
+                if (*pp == t) { *pp = t->next; break; }
+                pp = &(*pp)->next;
+            }
+            t->easy = NULL;
             if (t->body_overflow) {
                 comp_set_error(t->comp, "Async HTTP response exceeds max allowed size (16777216 bytes)");
             } else if (res != CURLE_OK) {
@@ -408,11 +435,7 @@ static void drain_curl_done(OxideAsyncIoEngine *eng) {
                 t->comp->http_status = (uint16_t)code;
             }
             t->deliver(t->worker_ctx, t->comp);
-            free(t->method);
-            free(t->url);
-            if (t->req_headers) curl_slist_free_all(t->req_headers);
-            free(t->req_body);
-            free(t);
+            http_task_free(t);
         }
     }
 }
@@ -836,6 +859,10 @@ static int redis_connect_endpoint(const RedisEndpoint *ep, char *err, size_t err
 }
 
 static RedisUrlPool *get_redis_pool(OxideAsyncIoEngine *eng, const char *url, char *err, size_t err_cap) {
+    if (!url || strlen(url) >= 512) {
+        snprintf(err, err_cap, "Redis URL is empty or too long");
+        return NULL;
+    }
     pthread_mutex_lock(&eng->redis_pools_mu);
     for (int i = 0; i < eng->redis_pool_count; i++) {
         if (strcmp(eng->redis_pools[i]->url, url) == 0) {
@@ -997,9 +1024,22 @@ OxideAsyncIoEngine *oxide_async_io_create(void) {
     pthread_cond_init(&eng->redis_q_cv, NULL);
     pthread_mutex_init(&eng->redis_pools_mu, NULL);
 
-    pthread_create(&eng->io_thread, NULL, io_thread_main, eng);
+    if (pthread_create(&eng->io_thread, NULL, io_thread_main, eng) == 0) {
+        eng->io_thread_started = 1;
+    } else {
+        oxide_async_io_destroy(eng);
+        return NULL;
+    }
     for (int i = 0; i < REDIS_WORKERS; i++) {
-        pthread_create(&eng->redis_threads[i], NULL, redis_worker_main, eng);
+        if (pthread_create(&eng->redis_threads[i], NULL, redis_worker_main, eng) == 0) {
+            eng->redis_threads_started++;
+        } else {
+            break;
+        }
+    }
+    if (eng->redis_threads_started == 0) {
+        oxide_async_io_destroy(eng);
+        return NULL;
     }
     return eng;
 }
@@ -1013,15 +1053,46 @@ static void wake_io_thread(OxideAsyncIoEngine *eng) {
 void oxide_async_io_destroy(OxideAsyncIoEngine *eng) {
     if (!eng) return;
     atomic_store_explicit(&eng->stopping, 1, memory_order_release);
-    wake_io_thread(eng);
-    pthread_join(eng->io_thread, NULL);
+    if (eng->io_thread_started) {
+        wake_io_thread(eng);
+        pthread_join(eng->io_thread, NULL);
+        eng->io_thread_started = 0;
+    }
 
     pthread_mutex_lock(&eng->redis_q_mu);
     pthread_cond_broadcast(&eng->redis_q_cv);
     pthread_mutex_unlock(&eng->redis_q_mu);
-    for (int i = 0; i < REDIS_WORKERS; i++) {
+    for (int i = 0; i < eng->redis_threads_started; i++) {
         pthread_join(eng->redis_threads[i], NULL);
     }
+    eng->redis_threads_started = 0;
+
+    /* Clean up any in-flight or queued HTTP & Redis tasks without leaking handles or buffers */
+    while (eng->active_http_head) {
+        HttpTask *t = eng->active_http_head;
+        eng->active_http_head = t->next;
+        if (t->easy) {
+            curl_multi_remove_handle(eng->curlm, t->easy);
+            curl_easy_cleanup(t->easy);
+        }
+        oxide_io_completion_free(t->comp);
+        http_task_free(t);
+    }
+    while (eng->http_inbox_head) {
+        HttpTask *t = eng->http_inbox_head;
+        eng->http_inbox_head = t->next;
+        oxide_io_completion_free(t->comp);
+        http_task_free(t);
+    }
+    eng->http_inbox_tail = NULL;
+    while (eng->redis_head) {
+        RedisTask *rt = eng->redis_head;
+        eng->redis_head = rt->next;
+        free(rt->url);
+        free(rt->encoded_cmd);
+        free(rt);
+    }
+    eng->redis_tail = NULL;
 
     curl_multi_cleanup(eng->curlm);
     close(eng->wake_efd);
@@ -1161,9 +1232,12 @@ int oxide_async_io_submit_redis(
     }
     if (!eff_url || eff_url_len == 0) return 0;
 
-    /* Binary-safe RESP2 array encoding */
+    /* Binary-safe RESP2 array encoding with overflow guard (+32B/arg covers max 20-digit len + $\r\n\r\n) */
     size_t est = 32;
-    for (size_t i = 0; i < args_len; i++) est += args[i].value_len + 24;
+    for (size_t i = 0; i < args_len; i++) {
+        if (args[i].value_len > (SIZE_MAX - est - 32)) return 0;
+        est += args[i].value_len + 32;
+    }
     uint8_t *enc = (uint8_t *)malloc(est);
     if (!enc) return 0;
     size_t pos = (size_t)snprintf((char *)enc, est, "*%zu\r\n", args_len);
