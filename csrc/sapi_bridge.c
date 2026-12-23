@@ -2423,19 +2423,31 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_runtime_amqp_publish, 0, 3, _IS_
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_ARRAY, 0, "[]")
 ZEND_END_ARG_INFO()
 
-static PHP_FUNCTION(runtime_amqp_publish) {
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_runtime_amqp_publish_delayed, 0, 4, _IS_BOOL, 0)
+    ZEND_ARG_TYPE_INFO(0, exchange, IS_STRING, 0)
+    ZEND_ARG_TYPE_INFO(0, routing_key, IS_STRING, 0)
+    ZEND_ARG_TYPE_INFO(0, body, IS_STRING, 0)
+    ZEND_ARG_TYPE_INFO(0, delay_ms, IS_LONG, 0)
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_ARRAY, 0, "[]")
+ZEND_END_ARG_INFO()
+
+static void amqp_publish_impl(INTERNAL_FUNCTION_PARAMETERS, int delayed) {
     char *exchange = "";
     size_t exchange_len = 0;
     char *routing_key = "";
     size_t routing_key_len = 0;
     char *body = "";
     size_t body_len = 0;
+    zend_long delay_ms = 0;
     HashTable *opt_ht = NULL;
 
-    ZEND_PARSE_PARAMETERS_START(3, 4)
+    ZEND_PARSE_PARAMETERS_START(delayed ? 4 : 3, delayed ? 5 : 4)
         Z_PARAM_STRING(exchange, exchange_len)
         Z_PARAM_STRING(routing_key, routing_key_len)
         Z_PARAM_STRING(body, body_len)
+        if (delayed) {
+            Z_PARAM_LONG(delay_ms)
+        }
         Z_PARAM_OPTIONAL
         Z_PARAM_ARRAY_HT(opt_ht)
     ZEND_PARSE_PARAMETERS_END();
@@ -2463,6 +2475,7 @@ static PHP_FUNCTION(runtime_amqp_publish) {
     req.delivery_mode = 2; /* Persistent by default */
     req.confirm = 1;       /* Wait for broker publisher confirm by default */
     req.mandatory = 0;
+    req.delay_ms = delay_ms > 0 ? (uint64_t)delay_ms : 0;
 
     PublishTmpStrings tmps;
     tmps.len = 0;
@@ -2544,6 +2557,14 @@ static PHP_FUNCTION(runtime_amqp_publish) {
     RETURN_BOOL(ok != 0);
 }
 
+static PHP_FUNCTION(runtime_amqp_publish) {
+    amqp_publish_impl(INTERNAL_FUNCTION_PARAM_PASSTHRU, 0);
+}
+
+static PHP_FUNCTION(runtime_amqp_publish_delayed) {
+    amqp_publish_impl(INTERNAL_FUNCTION_PARAM_PASSTHRU, 1);
+}
+
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_runtime_amqp_last_error, 0, 0, IS_STRING, 0)
 ZEND_END_ARG_INFO()
 
@@ -2570,6 +2591,7 @@ static const zend_function_entry runtime_functions[] = {
     PHP_NAMED_FE(oxide_submit_redis, PHP_FN(runtime_submit_redis), arginfo_runtime_submit_redis)
     PHP_NAMED_FE(oxide_handle_amqp_delivery, PHP_FN(runtime_handle_amqp_delivery), arginfo_runtime_handle_amqp_delivery)
     PHP_NAMED_FE(oxide_amqp_publish, PHP_FN(runtime_amqp_publish), arginfo_runtime_amqp_publish)
+    PHP_NAMED_FE(oxide_amqp_publish_delayed, PHP_FN(runtime_amqp_publish_delayed), arginfo_runtime_amqp_publish_delayed)
     PHP_NAMED_FE(oxide_amqp_last_error, PHP_FN(runtime_amqp_last_error), arginfo_runtime_amqp_last_error)
     PHP_FE_END
 };

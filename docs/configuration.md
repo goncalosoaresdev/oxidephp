@@ -79,7 +79,7 @@ These variables are read by the bundled PHP worker scripts:
 | `OXIDE_AMQP_CONNECTION_TIMEOUT` | `--amqp-connection-timeout` | `10` | Broker connection timeout in seconds |
 | `OXIDE_AMQP_PUBLISH_TIMEOUT` | `--amqp-publish-timeout` | `10` | Publisher confirm timeout in seconds |
 | `OXIDE_AMQP_DECLARE_QUEUE` | `--amqp-declare-queue` | `false` | Declare durable queue(s), exchange, bindings, and DLX on connect |
-| `OXIDE_AMQP_QUEUE_TYPE` | `--amqp-queue-type` | `classic` | Queue type when declaring (`classic` or `quorum`) |
+| `OXIDE_AMQP_QUEUE_TYPE` | `--amqp-queue-type` | `classic` | Queue type when declaring, also for delay queues (`classic` or `quorum`) |
 | `OXIDE_AMQP_EXCHANGE` | `--amqp-exchange` | *(unset)* | Exchange to declare and bind |
 | `OXIDE_AMQP_EXCHANGE_TYPE` | `--amqp-exchange-type` | `topic` | Exchange type (`topic`, `direct`, `fanout`, `headers`) |
 | `OXIDE_AMQP_ROUTING_KEYS` | `--amqp-routing-keys` | *(unset)* | Comma-separated routing keys to bind |

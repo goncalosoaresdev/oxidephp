@@ -9,11 +9,13 @@
 #include <amqp_ssl_socket.h>
 #include <amqp_tcp_socket.h>
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -164,6 +166,7 @@ struct OxideAmqpPublisher {
     uint16_t heartbeat_secs;
     uint64_t conn_timeout_secs;
     uint64_t pub_timeout_secs;
+    int queue_type;
 
     pthread_mutex_t mu;
     amqp_connection_state_t conn;
@@ -202,6 +205,10 @@ static int pub_ensure_connected_locked(OxideAmqpPublisher *pub, int force_reconn
     amqp_connection_state_t c = connect_amqp_url(pub->url, pub->heartbeat_secs, pub->conn_timeout_secs, err, err_cap);
     if (!c) return -1;
 
+    /* Without this a broker that stops answering would block the worker forever. */
+    struct timeval rpc_tv = { (time_t)pub->pub_timeout_secs, 0 };
+    amqp_set_rpc_timeout(c, &rpc_tv);
+
     amqp_channel_open(c, 1);
     amqp_rpc_reply_t r = amqp_get_rpc_reply(c);
     if (r.reply_type != AMQP_RESPONSE_NORMAL) {
@@ -229,7 +236,8 @@ OxideAmqpPublisher *oxide_amqp_publisher_create(
     const char *url,
     uint16_t heartbeat_secs,
     uint64_t conn_timeout_secs,
-    uint64_t pub_timeout_secs
+    uint64_t pub_timeout_secs,
+    int queue_type
 ) {
     if (!url || !url[0]) return NULL;
     OxideAmqpPublisher *pub = (OxideAmqpPublisher *)calloc(1, sizeof(OxideAmqpPublisher));
@@ -238,6 +246,7 @@ OxideAmqpPublisher *oxide_amqp_publisher_create(
     pub->heartbeat_secs = heartbeat_secs;
     pub->conn_timeout_secs = conn_timeout_secs ? conn_timeout_secs : 10;
     pub->pub_timeout_secs = pub_timeout_secs ? pub_timeout_secs : 10;
+    pub->queue_type = queue_type;
     pthread_mutex_init(&pub->mu, NULL);
     return pub;
 }
@@ -264,6 +273,70 @@ void oxide_amqp_publisher_stats(OxideAmqpPublisher *pub, uint64_t *published, ui
     if (reconnects) *reconnects = atomic_load_explicit(&pub->reconnects, memory_order_relaxed);
 }
 
+/* An unused delay queue is deleted this long after its last message was due. */
+#define DELAY_QUEUE_GRACE_MS 3600000ULL
+/* RabbitMQ limits TTL and expiry arguments to 32 bits. */
+#define DELAY_MAX_MS (4294967295ULL - DELAY_QUEUE_GRACE_MS)
+
+/* One queue per target and delay length: RabbitMQ only expires messages at the head of a queue, so
+ * mixing delays would let a long one hold back shorter ones. The type is part of the name because
+ * redeclaring a queue with another type is an error. */
+static int delay_queue_name(const OxideAmqpPublisher *pub, const RuntimeCAmqpPublish *req, char *out, size_t cap) {
+    int n = snprintf(out, cap, "%.*s%s%.*s.delayed.%llu%s",
+                     (int)req->exchange_len, req->exchange ? req->exchange : "",
+                     req->exchange_len ? "/" : "",
+                     (int)req->routing_key_len, req->routing_key ? req->routing_key : "",
+                     (unsigned long long)req->delay_ms,
+                     pub->queue_type == OXIDE_AMQP_QUEUE_QUORUM ? ".quorum" : "");
+    return (n > 0 && (size_t)n < cap) ? 0 : -1;
+}
+
+static void set_str_arg(amqp_table_entry_t *e, const char *key, amqp_bytes_t v) {
+    e->key = amqp_cstring_bytes(key);
+    e->value.kind = AMQP_FIELD_KIND_UTF8;
+    e->value.value.bytes = v;
+}
+
+static void set_i64_arg(amqp_table_entry_t *e, const char *key, uint64_t v) {
+    e->key = amqp_cstring_bytes(key);
+    e->value.kind = AMQP_FIELD_KIND_I64;
+    e->value.value.i64 = (int64_t)v;
+}
+
+/* Runs before every delayed publish: publishing does not count as use, but declaring restarts the
+ * x-expires timer, so the queue always outlives the message. Returns 0 on success, 1 when the
+ * broker refused, -1 when the connection failed. */
+static int pub_declare_delay_queue_locked(
+    OxideAmqpPublisher *pub, const RuntimeCAmqpPublish *req, const char *name, char *err, size_t err_cap
+) {
+    amqp_bytes_t exch = { req->exchange_len, (void *)(req->exchange ? req->exchange : "") };
+    amqp_bytes_t rkey = { req->routing_key_len, (void *)(req->routing_key ? req->routing_key : "") };
+    amqp_table_entry_t args[7];
+    int n = 0;
+    set_i64_arg(&args[n++], "x-message-ttl", req->delay_ms);
+    set_i64_arg(&args[n++], "x-expires", req->delay_ms + DELAY_QUEUE_GRACE_MS);
+    set_str_arg(&args[n++], "x-dead-letter-exchange", exch);
+    set_str_arg(&args[n++], "x-dead-letter-routing-key", rkey);
+    if (pub->queue_type == OXIDE_AMQP_QUEUE_QUORUM) {
+        set_str_arg(&args[n++], "x-queue-type", amqp_cstring_bytes("quorum"));
+        set_str_arg(&args[n++], "x-dead-letter-strategy", amqp_cstring_bytes("at-least-once"));
+        set_str_arg(&args[n++], "x-overflow", amqp_cstring_bytes("reject-publish"));
+    }
+    amqp_table_t tbl = { n, args };
+    amqp_queue_declare(pub->conn, 1, amqp_cstring_bytes(name), 0, 1, 0, 0, tbl);
+    amqp_rpc_reply_t r = amqp_get_rpc_reply(pub->conn);
+    if (r.reply_type == AMQP_RESPONSE_NORMAL) return 0;
+    if (r.reply_type == AMQP_RESPONSE_SERVER_EXCEPTION && r.reply.id == AMQP_CHANNEL_CLOSE_METHOD && r.reply.decoded) {
+        const amqp_channel_close_t *cl = (const amqp_channel_close_t *)r.reply.decoded;
+        snprintf(err, err_cap, "AMQP delay queue declare refused: %.*s",
+                 (int)(cl->reply_text.len > 180 ? 180 : cl->reply_text.len), (const char *)cl->reply_text.bytes);
+        return 1;
+    }
+    snprintf(err, err_cap, "AMQP delay queue declare failed: %s",
+             r.reply_type == AMQP_RESPONSE_LIBRARY_EXCEPTION ? amqp_error_string2(r.library_error) : "connection closed");
+    return -1;
+}
+
 int oxide_amqp_publisher_publish(
     OxideAmqpPublisher *pub,
     const RuntimeCAmqpPublish *req,
@@ -277,6 +350,17 @@ int oxide_amqp_publisher_publish(
     }
 
     char err[256] = {0};
+    char delay_queue[256]; /* AMQP names are at most 255 bytes */
+    if (req->delay_ms > 0) {
+        const char *bad = NULL;
+        if (req->delay_ms > DELAY_MAX_MS) bad = "AMQP delay is too long (maximum is about 49 days)";
+        else if (delay_queue_name(pub, req, delay_queue, sizeof(delay_queue)) != 0) bad = "AMQP delay queue name is too long";
+        if (bad) {
+            atomic_fetch_add_explicit(&pub->publish_errors, 1, memory_order_relaxed);
+            write_err_msg(bad, err_buf, err_buf_cap, out_err_len);
+            return 0;
+        }
+    }
     pthread_mutex_lock(&pub->mu);
 
     for (int attempt = 0; attempt < 2; attempt++) {
@@ -288,6 +372,18 @@ int oxide_amqp_publisher_publish(
                 return 0;
             }
             continue;
+        }
+
+        if (req->delay_ms > 0) {
+            int drc = pub_declare_delay_queue_locked(pub, req, delay_queue, err, sizeof(err));
+            if (drc != 0) {
+                pub_disconnect_locked(pub);
+                if (drc < 0 && attempt == 0) continue;
+                pthread_mutex_unlock(&pub->mu);
+                atomic_fetch_add_explicit(&pub->publish_errors, 1, memory_order_relaxed);
+                write_err_msg(err, err_buf, err_buf_cap, out_err_len);
+                return 0;
+            }
         }
 
         amqp_basic_properties_t props;
@@ -335,7 +431,7 @@ int oxide_amqp_publisher_publish(
             props.user_id.bytes = (void *)req->user_id;
             props.user_id.len = req->user_id_len;
         }
-        if (req->expiration && req->expiration_len) {
+        if (req->expiration && req->expiration_len && req->delay_ms == 0) {
             props._flags |= AMQP_BASIC_EXPIRATION_FLAG;
             props.expiration.bytes = (void *)req->expiration;
             props.expiration.len = req->expiration_len;
@@ -389,8 +485,14 @@ int oxide_amqp_publisher_publish(
         amqp_bytes_t exch = { req->exchange_len, (void *)(req->exchange ? req->exchange : "") };
         amqp_bytes_t rkey = { req->routing_key_len, (void *)(req->routing_key ? req->routing_key : "") };
         amqp_bytes_t body = { req->body_len, (void *)(req->body ? (const void *)req->body : (const void *)"") };
+        int mandatory = req->mandatory ? 1 : 0;
+        if (req->delay_ms > 0) {
+            exch = amqp_empty_bytes;
+            rkey = amqp_cstring_bytes(delay_queue);
+            mandatory = 1;
+        }
 
-        int rc = amqp_basic_publish(pub->conn, pub_chan, exch, rkey, req->mandatory ? 1 : 0, 0, &props, body);
+        int rc = amqp_basic_publish(pub->conn, pub_chan, exch, rkey, mandatory, 0, &props, body);
         free(entries);
 
         if (rc != AMQP_STATUS_OK) {
@@ -656,6 +758,7 @@ struct OxideAmqpConsumer {
     uint64_t conn_epoch;
     pthread_t thread;
     int thread_started;
+    int wake_fd; /* signalled when a delivery is finished or the consumer must stop */
 
     /* Pending deliveries -> PHP workers */
     pthread_mutex_t work_mu;
@@ -680,6 +783,26 @@ struct OxideAmqpConsumer {
     _Atomic uint64_t in_flight;
     _Atomic uint64_t ack_errors;
 };
+
+static void consumer_wake(OxideAmqpConsumer *c) {
+    uint64_t one = 1;
+    ssize_t rc = write(c->wake_fd, &one, sizeof(one));
+    (void)rc; /* EAGAIN means a wakeup is already pending */
+}
+
+/* Sleep until the broker sends something or a worker finishes a delivery. With the prefetch window
+ * full the broker is silent, so waiting on the socket alone would hold back finished acks. */
+static void consumer_wait(OxideAmqpConsumer *c, amqp_connection_state_t conn) {
+    struct pollfd fds[2] = {
+        { .fd = amqp_get_sockfd(conn), .events = POLLIN },
+        { .fd = c->wake_fd, .events = POLLIN },
+    };
+    if (poll(fds, 2, 100) > 0 && fds[1].revents) {
+        uint64_t n;
+        ssize_t rc = read(c->wake_fd, &n, sizeof(n));
+        (void)rc;
+    }
+}
 
 static void flush_completed_acks(OxideAmqpConsumer *c, amqp_connection_state_t conn) {
     pthread_mutex_lock(&c->done_mu);
@@ -895,10 +1018,11 @@ static void *consumer_thread_main(void *arg) {
             amqp_envelope_t env;
             memset(&env, 0, sizeof(env));
             amqp_maybe_release_buffers(conn);
-            struct timeval tv = {0, 100000}; /* 100ms */
+            struct timeval tv = {0, 0}; /* consumer_wait() does the waiting */
             amqp_rpc_reply_t res = amqp_consume_message(conn, &env, &tv, 0);
             if (res.reply_type == AMQP_RESPONSE_LIBRARY_EXCEPTION &&
                 res.library_error == AMQP_STATUS_TIMEOUT) {
+                consumer_wait(c, conn);
                 continue;
             }
             if (res.reply_type != AMQP_RESPONSE_NORMAL) {
@@ -1041,6 +1165,7 @@ OxideAmqpConsumer *oxide_amqp_consumer_create(const OxideAmqpConfig *cfg) {
     pthread_mutex_init(&c->work_mu, NULL);
     pthread_cond_init(&c->work_cv, NULL);
     pthread_mutex_init(&c->done_mu, NULL);
+    c->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC); /* on failure acks wait for the 100 ms poll */
     return c;
 }
 
@@ -1057,6 +1182,7 @@ void oxide_amqp_consumer_stop(OxideAmqpConsumer *c) {
     pthread_mutex_lock(&c->work_mu);
     pthread_cond_broadcast(&c->work_cv);
     pthread_mutex_unlock(&c->work_mu);
+    consumer_wake(c);
 }
 
 void oxide_amqp_consumer_destroy(OxideAmqpConsumer *c) {
@@ -1079,6 +1205,7 @@ void oxide_amqp_consumer_destroy(OxideAmqpConsumer *c) {
     pthread_mutex_destroy(&c->work_mu);
     pthread_cond_destroy(&c->work_cv);
     pthread_mutex_destroy(&c->done_mu);
+    if (c->wake_fd >= 0) close(c->wake_fd);
     str_list_free(&c->queues);
     str_list_free(&c->routing_keys);
     free(c->url);
@@ -1172,4 +1299,5 @@ void oxide_amqp_consumer_finish_job(
     else c->done_head = job;
     c->done_tail = job;
     pthread_mutex_unlock(&c->done_mu);
+    consumer_wake(c);
 }

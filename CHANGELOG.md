@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `oxide_amqp_publish_delayed()` publishes AMQP messages with a delay on stock RabbitMQ. The runtime declares the delay queues itself.
+
 ### Fixed
 - **Streaming is now real streaming.** Chunks reach the client as PHP produces them, with backpressure at 256 KB. Before, the whole response was buffered in memory and sent when the handler returned.
 - Client disconnects are visible to PHP (`oxide_stream_chunk()` returns `false`, `connection_aborted()` works), and failed streams no longer look complete. HTTP/1.0 clients no longer receive chunked encoding.
@@ -20,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Requests could wait behind a busy worker while others were idle (lost wakeups with several HTTP threads).
 - Large static files are sent with `sendfile()` instead of being read into memory on the event loop.
 - `TRACE` and unknown methods return `501` instead of reaching PHP as `GET`. Generated request IDs are unique across HTTP threads. A `Date` header set by PHP is no longer duplicated.
+- AMQP consumers send acks as soon as a job finishes. Before, a full prefetch window held them back for up to 100 ms, which capped short jobs at about `prefetch * 10` per second.
+- AMQP: a broker that stops answering can no longer block a publishing worker forever.
 - AMQP: `mandatory` messages that cannot be routed are reported as errors, and publisher connections idle for longer than the heartbeat are reopened before use.
 
 ### Security

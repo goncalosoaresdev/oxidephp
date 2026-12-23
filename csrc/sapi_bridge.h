@@ -113,6 +113,7 @@ typedef struct {
     uint8_t delivery_mode;
     int mandatory;
     int confirm;
+    uint64_t delay_ms;             /* > 0: hold in a TTL queue, then route to exchange/routing_key */
 } RuntimeCAmqpPublish;
 
 typedef struct {
