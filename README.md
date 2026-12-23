@@ -41,7 +41,14 @@ Raw PHP 8.4 throughput and p99 latency comparing **OxidePHP** against modern PHP
 | **FrankenPHP 1.14.2** (`Worker, PHP 8.4.29`) | 16,568 req/s (`11.68 ms`) | 16,583 req/s (`11.30 ms`) | 13,002 req/s (`15.61 ms`) | 16,437 req/s (`11.49 ms`) | 103.3 MiB | 834 MB |
 | **Nginx 1.30 + PHP-FPM** (`PHP 8.4.25`) | 6,721 req/s (`1.01 ms`) | 5,226 req/s (`1.21 ms`) | 6,676 req/s (`1.00 ms`) | 6,637 req/s (`0.90 ms`) | 18.6 MiB | 794 MB |
 
-*Values show throughput (`req/s`) and `p99` latency in parentheses. Measured on Apple M4 (Docker Desktop Linux `arm64`, server pinned to 4 CPUs). OxidePHP delivers **52–60x** PHP-FPM, **18–21x** FrankenPHP, **12–13x** RoadRunner, **2.3x** Swoole on gzip-compressed responses, and the lowest `p99` tail latency across all four workloads in a **284 MB** container image.*
+*Values show throughput (`req/s`) and `p99` latency in parentheses. Measured on Apple M4 (Docker Desktop Linux `arm64`, server pinned to 4 CPUs). OxidePHP delivers **52–60x** PHP-FPM, **18–21x** FrankenPHP, **12–13x** RoadRunner, and the lowest `p99` tail latency of the persistent-worker runtimes in a **284 MB** container image. Swoole is faster on uncompressed responses.*
+
+How to read these numbers:
+
+- They measure runtime overhead with trivial handlers. In a real application most of the time goes to your code and database, and the differences shrink accordingly.
+- The gzip column compared different compression levels (OxidePHP level 1, Swoole level 6). At the same level the two are close. The script now uses level 1 for both.
+- The PHP-FPM `p99` is not comparable: with keep-alive, the few connections that hold a worker are fast while the others wait. Its throughput is the meaningful figure.
+- The OxidePHP binary is profile-optimized on a workload that resembles this benchmark.
 
 Reproduce locally with:
 

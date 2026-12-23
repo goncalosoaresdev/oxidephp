@@ -11,6 +11,8 @@ Set `OXIDE_PUBLIC_DIR` to serve static files directly (for example `/var/www/app
 - **Byte ranges**: Supports single HTTP `Range` requests (`206 Partial Content` and `416 Range Not Satisfiable`).
 - **Compression**: Compresses text, JS, JSON, SVG, and XML on the fly using `zstd` (preferred) or `gzip` based on `Accept-Encoding`.
 
+Files over 128 KB are sent with `sendfile()`, so large downloads do not use memory. On-the-fly compression applies up to 1 MiB; larger text files are sent uncompressed.
+
 Files that do not exist in `OXIDE_PUBLIC_DIR` fall through to the PHP worker.
 
 ## L1 Edge Response Cache
@@ -32,6 +34,7 @@ Cached responses include `X-Oxide-Cache: HIT` or `X-Oxide-Cache: MISS`.
 The cache follows RFC HTTP semantics to avoid leaking private data:
 
 - Entries are partitioned by `Host` header.
+- Only `GET` responses are stored. `HEAD` requests can be answered from the cache but never fill it.
 - Requests carrying `Authorization` or `Cookie` headers bypass the cache.
 - Responses with `Set-Cookie`, `Cache-Control: private`, `no-store`, or `no-cache` are never cached.
 - `Vary` headers are respected.
@@ -48,6 +51,8 @@ OXIDE_TRUSTED_PROXIES="10.0.0.0/8,172.16.0.0/12"
 OXIDE_TRUSTED_PROXIES="private"  # RFC1918 + loopback ranges
 OXIDE_TRUSTED_PROXIES="*"        # Trust all upstream hops
 ```
+
+> **HTTPS behind a proxy**: `X-Forwarded-Proto` is only honored when the connection comes from a trusted proxy. If TLS ends at your load balancer and `OXIDE_TRUSTED_PROXIES` is not set, Laravel will see `http` and generate `http://` URLs.
 
 OxidePHP also generates or propagates `X-Request-Id` and forwards W3C `traceparent` headers automatically.
 

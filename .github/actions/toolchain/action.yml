@@ -1,0 +1,58 @@
+name: Prepare toolchain cache
+description: Set up buildx and make sure the PHP + Blood toolchain for this commit is in the registry cache.
+
+inputs:
+  php:
+    description: PHP version
+    required: true
+  pgo:
+    description: "1 = PGO build of PHP, 0 = plain build"
+    required: true
+  token:
+    description: Token for ghcr.io
+    required: true
+
+outputs:
+  cache_ref:
+    description: Registry cache reference to pass to cache-from
+    value: ${{ steps.key.outputs.ref }}
+
+runs:
+  using: composite
+  steps:
+    - uses: docker/setup-buildx-action@v4
+
+    - id: key
+      shell: bash
+      env:
+        PHP: ${{ inputs.php }}
+        PGO: ${{ inputs.pgo }}
+        # Pull requests from forks have a read-only token
+        CAN_PUSH: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+      run: |
+        case "${RUNNER_ARCH}" in ARM64) ARCH=arm64 ;; *) ARCH=amd64 ;; esac
+        TAG="$(./scripts/ci-toolchain-key.sh "${PHP}" "${PGO}" "${ARCH}")"
+        REF="ghcr.io/${GITHUB_REPOSITORY,,}:${TAG}"
+        if docker buildx imagetools inspect --raw "${REF}" >/dev/null 2>&1; then HIT=true; else HIT=false; fi
+        echo "Toolchain cache ${REF}: hit=${HIT}"
+        { echo "ref=${REF}"; echo "hit=${HIT}"; echo "can_push=${CAN_PUSH}"; } >> "${GITHUB_OUTPUT}"
+
+    - if: steps.key.outputs.can_push == 'true'
+      uses: docker/login-action@v4
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ inputs.token }}
+
+    - name: Build toolchain (cache miss)
+      if: steps.key.outputs.hit != 'true'
+      uses: docker/build-push-action@v7
+      with:
+        context: .
+        file: docker/Dockerfile.runtime
+        target: toolchain
+        push: false
+        build-args: |
+          PHP_VERSION=${{ inputs.php }}
+          ENABLE_PGO=${{ inputs.pgo }}
+        cache-to: ${{ steps.key.outputs.can_push == 'true' && format('type=registry,ref={0},mode=max,compression=zstd', steps.key.outputs.ref) || '' }}

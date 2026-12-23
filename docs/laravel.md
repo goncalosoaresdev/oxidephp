@@ -74,6 +74,8 @@ OXIDE_FLUSH_HOOK=/var/www/app/config/oxide-flush.php
 
 ## Streaming Downloads & SSE
 
+Long-running streams should stop when `connection_aborted()` returns `1`. The async worker (`/app/laravel-async-worker.php`) buffers streamed responses, so use the synchronous worker for SSE and large downloads.
+
 In `/app/laravel-worker.php`, `BinaryFileResponse` and `StreamedResponse` stream directly through OxidePHP without buffering the full response in PHP memory:
 
 - `response()->download($path)->deleteFileAfterSend()` works out of the box.

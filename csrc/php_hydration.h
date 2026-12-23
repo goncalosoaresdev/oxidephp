@@ -53,14 +53,22 @@ typedef struct {
 
     RuntimeUploadedFile *c_files;
     size_t c_files_cap;
+
+    size_t max_vars;    /* per-source limit, like PHP's max_input_vars */
+    int vars_truncated; /* last request exceeded it */
 } OxideHydrationState;
 
 void oxide_hydration_init(OxideHydrationState *hs);
 void oxide_hydration_cleanup_files(OxideHydrationState *hs);
+/* Take over the staged uploads of the request just hydrated (used when several requests are in
+ * flight on one worker). Free with oxide_staged_files_free(), which also unlinks the temp files. */
+OxideStagedFile *oxide_hydration_detach_files(OxideHydrationState *hs, size_t *out_len);
+void oxide_staged_files_free(OxideStagedFile *files, size_t len);
 void oxide_hydration_destroy(OxideHydrationState *hs);
 
 /* Populate out_req->server_vars, query_params, cookies, post_params, uploaded_files
- * with 100% parity to crates/oxide-php/src/lib.rs populate_c_request(). */
+ * `trust_forwarded`: honour X-Forwarded-Proto (only when the peer is a trusted proxy).
+ * `max_vars`: maximum query, cookie and body variables, each (0 = unlimited). */
 void oxide_hydrate_laravel_request(
     OxideHydrationState *hs,
     const RuntimeHeader *hdrs,
@@ -77,6 +85,8 @@ void oxide_hydrate_laravel_request(
     size_t body_len,
     const char *remote_addr,
     size_t remote_addr_len,
+    int trust_forwarded,
+    size_t max_vars,
     RuntimeCRequest *out_req
 );
 

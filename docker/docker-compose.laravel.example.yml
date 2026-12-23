@@ -32,5 +32,7 @@ services:
       OXIDE_MAX_REQUESTS: 1000
       OXIDE_EXPOSE_ERRORS: "false"
       OXIDE_LOG_FORMAT: pretty
+      # Behind a TLS-terminating proxy, set this or Laravel will generate http:// URLs:
+      # OXIDE_TRUSTED_PROXIES: private
     extra_hosts:
       - "host.docker.internal:host-gateway"

@@ -164,6 +164,14 @@ static HStrRef percent_decode_ref(OxideHydrationState *hs, const char *in, size_
     return r;
 }
 
+/* True once a source reached max_vars. Checked before parsing each variable, so a body with millions
+ * of tiny pairs costs neither memory nor hash insertions. */
+static inline int vars_full(OxideHydrationState *hs, const HKvVec *out) {
+    if (hs->max_vars == 0 || out->len < hs->max_vars) return 0;
+    hs->vars_truncated = 1;
+    return 1;
+}
+
 static void parse_urlencoded(OxideHydrationState *hs, const char *s, size_t len, HKvVec *out) {
     size_t pos = 0;
     while (pos < len) {
@@ -171,6 +179,7 @@ static void parse_urlencoded(OxideHydrationState *hs, const char *s, size_t len,
         while (amp < len && s[amp] != '&') amp++;
         size_t pair_len = amp - pos;
         if (pair_len > 0) {
+            if (vars_full(hs, out)) return;
             const char *p = s + pos;
             const char *eq = (const char *)memchr(p, '=', pair_len);
             if (eq) {
@@ -198,6 +207,7 @@ static void parse_cookies(OxideHydrationState *hs, const char *s, size_t len, HK
         while (a < b && (s[a] == ' ' || s[a] == '\t')) a++;
         while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t')) b--;
         if (b > a) {
+            if (vars_full(hs, out)) return;
             const char *p = s + a;
             size_t pl = b - a;
             const char *eq = (const char *)memchr(p, '=', pl);
@@ -467,6 +477,7 @@ static void parse_multipart(
                 push_staged_file(hs, field_name, field_len, filename, fname_len, ct, ctl, tmpl, strlen(tmpl), data_len, UPLOAD_ERR_OK_VAL);
             }
         } else {
+            if (vars_full(hs, post_out)) continue; /* later parts may still be files */
             kv_push(post_out,
                     href_arena_copy(hs, field_name, field_len),
                     href_borrow(data, data_len));
@@ -508,9 +519,9 @@ void oxide_hydration_init(OxideHydrationState *hs) {
     memset(hs, 0, sizeof(*hs));
 }
 
-void oxide_hydration_cleanup_files(OxideHydrationState *hs) {
-    for (size_t i = 0; i < hs->staged_len; i++) {
-        OxideStagedFile *sf = &hs->staged_files[i];
+static void staged_files_clear(OxideStagedFile *files, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        OxideStagedFile *sf = &files[i];
         if (sf->tmp_path) {
             unlink(sf->tmp_path);
             free(sf->tmp_path);
@@ -519,7 +530,26 @@ void oxide_hydration_cleanup_files(OxideHydrationState *hs) {
         free(sf->filename);
         free(sf->mime_type);
     }
+}
+
+void oxide_hydration_cleanup_files(OxideHydrationState *hs) {
+    staged_files_clear(hs->staged_files, hs->staged_len);
     hs->staged_len = 0;
+}
+
+OxideStagedFile *oxide_hydration_detach_files(OxideHydrationState *hs, size_t *out_len) {
+    OxideStagedFile *files = hs->staged_files;
+    *out_len = hs->staged_len;
+    hs->staged_files = NULL;
+    hs->staged_len = 0;
+    hs->staged_cap = 0;
+    return files;
+}
+
+void oxide_staged_files_free(OxideStagedFile *files, size_t len) {
+    if (!files) return;
+    staged_files_clear(files, len);
+    free(files);
 }
 
 void oxide_hydration_destroy(OxideHydrationState *hs) {
@@ -550,9 +580,13 @@ void oxide_hydrate_laravel_request(
     size_t body_len,
     const char *remote_addr,
     size_t remote_addr_len,
+    int trust_forwarded,
+    size_t max_vars,
     RuntimeCRequest *out_req
 ) {
     oxide_hydration_cleanup_files(hs);
+    hs->max_vars = max_vars;
+    hs->vars_truncated = 0;
     hs->arena_len = 0;
     if (hs->arena_cap > ARENA_SHRINK_THRESHOLD) {
         free(hs->arena);
@@ -600,7 +634,7 @@ void oxide_hydrate_laravel_request(
         } else {
             if (ieq_n(n, nl, "cookie", 6)) {
                 parse_cookies(hs, v, vl, &c_refs);
-            } else if (ieq_n(n, nl, "x-forwarded-proto", 17) && ieq_n(v, vl, "https", 5)) {
+            } else if (trust_forwarded && ieq_n(n, nl, "x-forwarded-proto", 17) && ieq_n(v, vl, "https", 5)) {
                 forwarded_https = 1;
             }
             HStrRef kref = href_arena_alloc(hs, 5 + nl);

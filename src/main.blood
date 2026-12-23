@@ -6,6 +6,7 @@ priv const ADMIN_ROUTE_METRICS: u32 = 102u32
 
 pub const HEALTHZ_STARTING_JSON: str = "{\"status\":\"starting\"}"
 pub const HEALTHZ_OK_JSON: str = "{\"status\":\"ok\"}"
+pub const HEALTHZ_UNHEALTHY_JSON: str = "{\"status\":\"unhealthy\"}"
 pub const HEALTHZ_DRAINING_JSON: str = "{\"status\":\"draining\"}"
 
 pub const LIFECYCLE_STARTING: u8 = 0u8
@@ -524,14 +525,16 @@ priv layer AdminExchange(shared: std.sync.Shared<RuntimeShared>): http.Exchange 
                 false
             } else if mode == MODE_AMQP {
                 let aq: AmqpStatsSnapshot = php_read_amqp_stats(pool_h)
-                aq.connected != 0u64
+                aq.connected != 0u64 && PhpHost.healthy(pool_h) != 0i32
             } else {
-                true
+                PhpHost.healthy(pool_h) != 0i32
             }
             let (st_c, body_s) = if healthy {
                 (200u16, HEALTHZ_OK_JSON)
             } else if lc == LIFECYCLE_DRAINING {
                 (503u16, HEALTHZ_DRAINING_JSON)
+            } else if lc == LIFECYCLE_READY {
+                (503u16, HEALTHZ_UNHEALTHY_JSON)
             } else {
                 (503u16, HEALTHZ_STARTING_JSON)
             }

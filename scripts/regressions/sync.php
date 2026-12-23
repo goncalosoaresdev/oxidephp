@@ -1,0 +1,41 @@
+<?php
+// Worker used by scripts/verify-regressions.py (blocking mode).
+$t = static fn (string $b, array $h = []): array => ['status' => 200, 'headers' => ['content-type' => 'text/plain'] + $h, 'body' => $b];
+$handler = static function (array $r) use ($t): ?array {
+    switch ($r['path']) {
+        case '/stream':
+            oxide_stream_start(200, ['content-type' => 'text/event-stream']);
+            for ($i = 0; $i < 5; $i++) { oxide_stream_chunk("data: $i\n\n"); usleep(400000); }
+            return null;
+        case '/longstream': // longer than OXIDE_REQUEST_TIMEOUT in total, but never silent for that long
+            oxide_stream_start(200, ['content-type' => 'text/event-stream']);
+            for ($i = 0; $i < 6; $i++) { oxide_stream_chunk("data: $i\n\n"); usleep(700000); }
+            return null;
+        case '/bigstream':
+            oxide_stream_start(200, ['content-type' => 'application/octet-stream']);
+            $c = str_repeat('x', 1 << 20);
+            for ($i = 0; $i < 300; $i++) { oxide_stream_chunk($c); }
+            return null;
+        case '/gone':
+            oxide_stream_start(200, ['content-type' => 'text/event-stream']);
+            $n = 0;
+            while ($n < 40 && oxide_stream_chunk("data: x\n\n")) { $n++; usleep(100000); }
+            error_log("GONE accepted=$n");
+            return null;
+        case '/brokenstream':
+            oxide_stream_start(200, ['content-type' => 'text/plain']);
+            oxide_stream_chunk('partial');
+            throw new RuntimeException('mid-stream failure');
+        case '/api/cached/h': return $t($r['method'] === 'HEAD' ? '' : 'REAL BODY');
+        case '/exit': echo 'bye'; exit(1);
+        case '/oom': $a = []; while (true) { $a[] = str_repeat('x', 1 << 20); }
+        case '/slow': usleep(500000); return $t('slow');
+        case '/slower': usleep(2500000); return $t('slower');
+        case '/date': return $t('d', ['Date' => 'Thu, 01 Jan 1970 00:00:00 GMT']);
+        case '/limit': set_time_limit(3); return $t('limited');
+        case '/m': return $t('method=' . $r['method']);
+        case '/hlen': return $t('len=' . strlen($r['headers']['cookie'] ?? ''));
+    }
+    return $t('ok');
+};
+while (oxide_handle_request($handler)) {}

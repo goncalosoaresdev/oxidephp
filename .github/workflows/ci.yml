@@ -24,11 +24,17 @@ jobs:
       - name: Check shell script syntax
         run: bash -n scripts/*.sh
 
+      - name: Fuzz the request parser (60 s, ASan + UBSan)
+        run: |
+          clang -g -O1 -fsanitize=fuzzer,address,undefined -Icsrc \
+            tools/fuzz_hydration.c csrc/php_hydration.c -o /tmp/fuzz
+          mkdir -p /tmp/corpus && /tmp/fuzz -max_total_time=60 -max_len=4096 /tmp/corpus
+
       - name: Check PHP worker syntax
         run: |
           docker run --rm -v "${{ github.workspace }}:/src:ro" php:8.3-cli-alpine sh -c '
             set -e
-            for f in /src/php/*.php /src/docker/pgo-train.php; do
+            for f in /src/php/*.php /src/scripts/regressions/*.php /src/docker/pgo-train.php; do
               php -l "$f"
             done
           '
@@ -48,59 +54,38 @@ jobs:
             laravel: "13"
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
 
-      - uses: docker/setup-buildx-action@v4
-
-      - name: Set cache reference
-        id: meta
+      # Required checks must always report, so documentation-only PRs skip the steps, not the job
+      - name: Detect documentation-only changes
+        id: changes
+        if: github.event_name == 'pull_request'
         run: |
-          REPO_LOWER="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
-          CACHE_REF="ghcr.io/${REPO_LOWER}:buildcache-ci-php${{ matrix.php }}"
-          echo "cache_ref=${CACHE_REF}" >> "$GITHUB_OUTPUT"
-          if [ "${GITHUB_EVENT_NAME}" != "pull_request" ] || [ "${{ github.event.pull_request.head.repo.full_name }}" = "${GITHUB_REPOSITORY}" ]; then
-            echo "can_push_cache=true" >> "$GITHUB_OUTPUT"
-            echo "cache_to=type=registry,ref=${CACHE_REF},mode=max,compression=zstd" >> "$GITHUB_OUTPUT"
-          else
-            echo "can_push_cache=false" >> "$GITHUB_OUTPUT"
-            echo "cache_to=" >> "$GITHUB_OUTPUT"
+          FILES="$(git diff --name-only HEAD^1 HEAD)"
+          echo "${FILES}"
+          if [ -n "${FILES}" ] && ! grep -qvE '^(docs|assets)/|^[^/]+\.md$|^LICENSE$|^\.github/(ISSUE_TEMPLATE/|PULL_REQUEST_TEMPLATE)' <<<"${FILES}"; then
+            echo "docs_only=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Log in to GitHub Container Registry
-        if: steps.meta.outputs.can_push_cache == 'true'
-        uses: docker/login-action@v4
+      - name: Prepare PHP + Blood toolchain
+        id: toolchain
+        if: steps.changes.outputs.docs_only != 'true'
+        uses: ./.github/actions/toolchain
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          php: ${{ matrix.php }}
+          pgo: "0"
+          token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Run Blood check & unit tests (PHP ${{ matrix.php }})
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: docker/Dockerfile.runtime
-          target: test
-          load: false
-          push: false
-          build-args: |
-            PHP_VERSION=${{ matrix.php }}
-            ENABLE_PGO=0
-          cache-from: type=registry,ref=${{ steps.meta.outputs.cache_ref }}
-          cache-to: ${{ steps.meta.outputs.cache_to }}
-
-      - name: Build OxidePHP image (oxidephp:php${{ matrix.php }})
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: docker/Dockerfile.runtime
-          load: true
-          push: false
-          tags: oxidephp:php${{ matrix.php }}
-          build-args: |
-            PHP_VERSION=${{ matrix.php }}
-            ENABLE_PGO=0
-          cache-from: type=registry,ref=${{ steps.meta.outputs.cache_ref }}
+      - name: Unit tests & image build (oxidephp:php${{ matrix.php }})
+        if: steps.changes.outputs.docs_only != 'true'
+        env:
+          PHP_VERSION: ${{ matrix.php }}
+          CACHE_FROM: ${{ steps.toolchain.outputs.cache_ref }}
+        run: docker buildx bake -f docker/docker-bake.hcl
 
       - name: Verify bundled PHP extensions & Argon2id
+        if: steps.changes.outputs.docs_only != 'true'
         run: |
           EXTS="$(docker run --rm --entrypoint /usr/local/bin/php "oxidephp:php${{ matrix.php }}" -r 'echo implode(",", get_loaded_extensions());')"
           echo "Loaded extensions: ${EXTS}"
@@ -123,22 +108,6 @@ jobs:
             echo "Argon2id OK: " . implode(",", password_algos()) . "\n";
           '
 
-      - name: Run PHP sync, SSE, Fiber & hardening checks
-        env:
-          SKIP_BUILD: "1"
-          PHP_VERSIONS: ${{ matrix.php }}
-          LARAVEL_MATRIX: ""
-        run: ./scripts/verify-matrix.sh
-
-      - name: Run Laravel ${{ matrix.laravel }} (PHP ${{ matrix.php }}) integration checks
-        env:
-          PHP_VERSIONS: ""
-          LARAVEL_MATRIX: "${{ matrix.laravel }}:${{ matrix.php }}"
-        run: ./scripts/verify-matrix.sh
-
-      - name: Run RabbitMQ / AMQP consumer & publisher checks
-        if: matrix.php == '8.3'
-        env:
-          SKIP_BUILD: "1"
-          OXIDE_AMQP_IMAGE: oxidephp:php8.3
-        run: ./scripts/verify-amqp.sh
+      - name: Integration suites (PHP, hardening, regressions, Laravel ${{ matrix.laravel }}${{ matrix.php == '8.3' && ', RabbitMQ' || '' }})
+        if: steps.changes.outputs.docs_only != 'true'
+        run: ./scripts/verify-all.sh "${{ matrix.php }}" "${{ matrix.laravel }}" ${{ matrix.php == '8.3' && 'amqp' || '' }}

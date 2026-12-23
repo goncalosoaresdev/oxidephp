@@ -194,7 +194,7 @@ require_once '/app/app_logic.php';
     'reactor_num' => ${HTTP_THREADS},
     'enable_coroutine' => false,
     'http_compression' => true,
-    'http_compression_level' => 6,
+    'http_compression_level' => 1, // same level as OxidePHP
     'open_tcp_nodelay' => true,
     'log_level' => SWOOLE_LOG_ERROR,
 ]);

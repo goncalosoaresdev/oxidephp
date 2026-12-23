@@ -36,6 +36,15 @@ pub shareable extern service PhpHost {
         body: [u8],
         req_flags: i32,
     ) -> i32 = "oxide_blood_php_submit_async";
+    fn healthy(pool_handle: u64) -> i32 = "oxide_blood_php_healthy";
+    fn stream_pump(
+        pool_handle: u64,
+        job_handle: u64,
+        fd: i32,
+        date_hdr: [u8],
+        force_close: i32,
+    ) -> i32 = "oxide_blood_php_stream_pump";
+    fn stream_close(pool_handle: u64, job_handle: u64) = "oxide_blood_php_stream_close";
     fn has_done(pool_handle: u64, shard_idx: u32) -> i32 = "oxide_blood_php_has_done";
     fn arm_if_empty(pool_handle: u64, shard_idx: u32) -> i32 = "oxide_blood_php_arm_if_empty";
     fn disarm(pool_handle: u64, shard_idx: u32) = "oxide_blood_php_disarm";
@@ -120,6 +129,8 @@ pub shareable extern service PhpHost {
         offset: u64,
         mut dst: [u8],
     ) -> i64 = "oxide_blood_static_pread";
+    fn static_open(path: [u8]) -> i32 = "oxide_blood_static_open";
+    fn send_file(sock_fd: i32, file_fd: i32, offset: u64, len: u64) -> i64 = "oxide_blood_send_file";
     fn compress_buf(
         enc_flag: i32,
         src: [u8],
