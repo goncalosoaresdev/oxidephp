@@ -5,46 +5,55 @@ ARG DEBIAN_SUITE=bookworm
 ARG ENABLE_PGO=1
 ARG TARGET_CPU=
 ARG PHPREDIS_VERSION=
-ARG CARGO_LTO=fat
-ARG CARGO_CGU=1
+ARG BLOOD_VERSION=0.0.19
 
 # Stage 0: Grab official PHP ZTS source tarball (supports PHP 8.2, 8.3, 8.4, 8.5, 8.6)
 FROM php:${PHP_VERSION}-zts-${DEBIAN_SUITE} AS php-src
 
-# Stage 1: Compile PGO-optimized ZTS libphp (--enable-embed=shared) + phpredis + Rust binary
-FROM rust:1-${DEBIAN_SUITE} AS builder
+# Stage 1: Compile PGO-optimized ZTS libphp (--enable-embed=shared) + phpredis + Blood binary
+FROM debian:${DEBIAN_SUITE}-slim AS builder
 ARG PHP_VERSION
 ARG ENABLE_PGO
 ARG TARGET_CPU
 ARG PHPREDIS_VERSION
-ARG CARGO_LTO
-ARG CARGO_CGU
+ARG BLOOD_VERSION
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     autoconf \
     bison \
     build-essential \
     ca-certificates \
-    clang \
+    clang-19 \
+    curl \
+    git \
     libargon2-dev \
+    libclang-rt-19-dev \
     libcurl4-openssl-dev \
     libicu-dev \
     libonig-dev \
+    librabbitmq-dev \
     libsodium-dev \
     libsqlite3-dev \
     libssl-dev \
     libxml2-dev \
     libzip-dev \
+    libzstd-dev \
+    lld-19 \
+    llvm-19 \
     pkg-config \
     re2c \
     xz-utils \
     zlib1g-dev \
+    && ln -sf /usr/bin/clang-19 /usr/local/bin/clang \
+    && ln -sf /usr/bin/lld-19 /usr/local/bin/lld \
+    && ln -sf /usr/bin/ld.lld-19 /usr/local/bin/ld.lld \
+    && ln -sf /usr/bin/llvm-profdata-19 /usr/local/bin/llvm-profdata \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=php-src /usr/src/php.tar.xz /usr/src/php.tar.xz
 COPY docker/pgo-train.php /tmp/pgo-train.php
 
-# Layer 1: Build & install ZTS libphp (cached independently of phpredis & Rust code)
+# Layer 1: Build & install ZTS libphp (cached independently of phpredis & Blood code)
 RUN mkdir -p /usr/src/php \
     && tar -xf /usr/src/php.tar.xz -C /usr/src/php --strip-components=1 \
     && cd /usr/src/php \
@@ -128,50 +137,60 @@ RUN REDIS_VER="${PHPREDIS_VERSION}" \
     && ldconfig \
     && rm -rf /usr/src/phpredis /tmp/redis.tgz
 
+# Layer 3: Install pinned Blood toolchain & fetch package dependencies (cached independently of source edits)
+ENV BLOOD_HOME=/opt/blood
+ENV PATH="/opt/blood/bin:${PATH}"
+
+RUN curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh \
+    && sh install.sh --version "${BLOOD_VERSION}" --root /opt/blood \
+    && rm -f install.sh \
+    && blood --version
+
 WORKDIR /build
+COPY package.blood package.lock ./
+RUN blood pkg fetch
 
-# Layer 3: Pre-build all third-party Rust dependencies into a cacheable layer
-# Editing OxidePHP Rust/C source files only recompiles our 4 tiny workspace crates (~5s)
-COPY Cargo.toml ./
-COPY crates/oxide-php-sys/Cargo.toml crates/oxide-php-sys/Cargo.toml
-COPY crates/oxide-php/Cargo.toml crates/oxide-php/Cargo.toml
-COPY crates/oxide-http/Cargo.toml crates/oxide-http/Cargo.toml
-COPY crates/oxide-amqp/Cargo.toml crates/oxide-amqp/Cargo.toml
-COPY crates/oxide-cli/Cargo.toml crates/oxide-cli/Cargo.toml
+# Layer 4: Build OxidePHP Blood + C runtime (with 2-pass LLVM PGO + full LTO when ENABLE_PGO=1)
+COPY php/bench-worker.php /tmp/pgo-worker.php
+COPY tools ./tools
+COPY csrc ./csrc
+COPY src ./src
 
-RUN mkdir -p crates/oxide-php-sys/src crates/oxide-php/src crates/oxide-http/src crates/oxide-amqp/src crates/oxide-cli/src \
-    && echo 'fn main() {}' > crates/oxide-php-sys/build.rs \
-    && echo '' > crates/oxide-php-sys/src/lib.rs \
-    && echo '' > crates/oxide-php/src/lib.rs \
-    && echo '' > crates/oxide-http/src/lib.rs \
-    && echo '' > crates/oxide-amqp/src/lib.rs \
-    && echo 'fn main() {}' > crates/oxide-cli/src/main.rs \
-    && RUST_CPU_FLAG="" \
-    && if [ -n "${TARGET_CPU}" ]; then RUST_CPU_FLAG="-C target-cpu=${TARGET_CPU}"; fi \
-    && OXIDE_TARGET_CPU="${TARGET_CPU}" \
-       RUSTFLAGS="${RUST_CPU_FLAG}" \
-       CARGO_PROFILE_RELEASE_LTO="${CARGO_LTO}" \
-       CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_CGU}" \
-       cargo build --release --bin oxidephp
+RUN set -eu; \
+    if [ "${ENABLE_PGO}" = "1" ]; then \
+        mkdir -p /tmp/pgo-raw; \
+        blood build oxidephp.main --release --opt 3 --lto full --pgo generate=/tmp/pgo-raw -o /tmp/oxidephp-pgo; \
+        clang -O2 -pthread tools/pgo_train.c -o /tmp/pgo_train; \
+        LLVM_PROFILE_FILE="/tmp/pgo-raw/oxide-%p.profraw" \
+            OXIDE_LISTEN="127.0.0.1:18088" \
+            OXIDE_ADMIN_LISTEN="off" \
+            OXIDE_SCRIPT="/tmp/pgo-worker.php" \
+            OXIDE_CACHE_PREFIXES="/api/cached" \
+            OXIDE_WORKERS="4" \
+            OXIDE_HTTP_THREADS="2" \
+            /tmp/oxidephp-pgo & \
+        SRV_PID=$!; \
+        for i in $(seq 1 50); do \
+            if curl -sf http://127.0.0.1:18088/healthz >/dev/null 2>&1; then break; fi; \
+            sleep 0.1; \
+        done; \
+        /tmp/pgo_train; \
+        kill -TERM "${SRV_PID}"; \
+        wait "${SRV_PID}"; \
+        llvm-profdata merge -o /tmp/pgo.profdata /tmp/pgo-raw/*.profraw; \
+        blood build oxidephp.main --release --opt 3 --lto full --pgo use=/tmp/pgo.profdata -o /usr/local/bin/oxidephp; \
+        rm -rf /tmp/pgo-raw /tmp/pgo.profdata /tmp/oxidephp-pgo /tmp/pgo_train /tmp/pgo-worker.php; \
+    else \
+        blood build oxidephp.main --release --opt 3 --lto full -o /usr/local/bin/oxidephp; \
+        rm -f /tmp/pgo-worker.php; \
+    fi; \
+    strip /usr/local/bin/oxidephp 2>/dev/null || true
 
-# Layer 4: Build OxidePHP workspace crates (reuses Layer 3 pre-built dependencies)
-COPY crates ./crates
-RUN find crates -type f \( -name '*.rs' -o -name '*.c' -o -name '*.h' \) -exec touch {} + \
-    && RUST_CPU_FLAG="" \
-    && if [ -n "${TARGET_CPU}" ]; then RUST_CPU_FLAG="-C target-cpu=${TARGET_CPU}"; fi \
-    && OXIDE_TARGET_CPU="${TARGET_CPU}" \
-       RUSTFLAGS="${RUST_CPU_FLAG}" \
-       CARGO_PROFILE_RELEASE_LTO="${CARGO_LTO}" \
-       CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_CGU}" \
-       cargo build --release --bin oxidephp
-
-# Optional test stage: reuses release dependencies instead of recompiling all crates in debug mode
+# Optional test stage: runs Blood type/effect checker + unit tests
 FROM builder AS test
-ARG CARGO_LTO
-ARG CARGO_CGU
-RUN CARGO_PROFILE_RELEASE_LTO="${CARGO_LTO}" \
-    CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_CGU}" \
-    cargo test --workspace --release
+RUN set -eu; \
+    blood check; \
+    blood test
 
 # Stage 2: Minimal container-ready runtime image
 FROM debian:${DEBIAN_SUITE}-slim AS runtime
@@ -182,11 +201,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libcurl4 \
     libicu72 \
     libonig5 \
+    librabbitmq4 \
     libsodium23 \
     libsqlite3-0 \
     libssl3 \
     libxml2 \
     libzip4 \
+    libzstd1 \
     zlib1g \
     && rm -rf /var/lib/apt/lists/*
 
@@ -197,7 +218,7 @@ COPY --from=builder /usr/local/include/php /usr/local/include/php
 COPY --from=builder /usr/local/bin/php /usr/local/bin/php
 COPY --from=builder /usr/local/bin/phpize /usr/local/bin/phpize
 COPY --from=builder /usr/local/bin/php-config /usr/local/bin/php-config
-COPY --from=builder /build/target/release/oxidephp /usr/local/bin/oxidephp
+COPY --from=builder /usr/local/bin/oxidephp /usr/local/bin/oxidephp
 COPY scripts/install-oxide-extensions /usr/local/bin/install-oxide-extensions
 RUN chmod +x /usr/local/bin/install-oxide-extensions
 
@@ -243,10 +264,6 @@ RUN groupadd --gid 1000 oxide \
     && useradd --uid 1000 --gid 1000 --shell /usr/sbin/nologin --create-home oxide \
     && chown -R oxide:oxide /app \
     && chmod 1777 /tmp
-
-# Keep mimalloc lock-free speed while promptly returning unused OS pages for low container RSS
-ENV MIMALLOC_EAGER_COMMIT=0
-ENV MIMALLOC_PURGE_DELAY=10
 
 ENV OXIDE_LISTEN=0.0.0.0:8080
 ENV OXIDE_SCRIPT=/app/worker.php

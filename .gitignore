@@ -1,6 +1,5 @@
-# Rust build artifacts
-/target/
-**/*.rs.bk
+# Blood build cache
+.blood/
 
 # Environment & secrets
 .env

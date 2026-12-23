@@ -1,0 +1,2944 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+#include "blood_php_host.h"
+#include "amqp_host.h"
+#include "async_io.h"
+#include "php_hydration.h"
+#include "sapi_bridge.h"
+
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+#include <zlib.h>
+#include <zstd.h>
+
+#define MAX_WORKER_FIBERS 256
+
+#define MAX_SHARDS 16
+#define SHARD_SLAB_JOBS 1024
+#define SHARD_RING_MASK (SHARD_SLAB_JOBS - 1)
+#define REQ_INLINE_CAP 1536
+#define JOB_MAX_HEADERS 32
+#define RESP_CT_INLINE_CAP 96
+#define RESP_HDR_INLINE_CAP 512
+#define RESP_BODY_INLINE_CAP 2048
+#define COMPRESS_MIN_BYTES 256
+
+#if defined(__aarch64__)
+#define CPU_RELAX() __asm__ __volatile__("yield" ::: "memory")
+#elif defined(__x86_64__)
+#define CPU_RELAX() __asm__ __volatile__("pause" ::: "memory")
+#else
+#define CPU_RELAX() ((void)0)
+#endif
+
+static const uint8_t REMOTE_LOOPBACK[9] = "127.0.0.1";
+
+typedef struct PhpJob PhpJob;
+
+typedef struct {
+    uint16_t status;
+    uint8_t is_stream;
+    uint8_t did_compress;
+    char *ct;
+    size_t ct_len;
+    char *headers;
+    size_t headers_len;
+    size_t headers_cap;
+    uint8_t *body;
+    size_t body_len;
+    size_t body_cap;
+} PhpResultBuf;
+
+struct PhpJob {
+    int is_async;
+    PhpJob *next_free;
+
+    /* Async routing metadata */
+    uint32_t shard_idx;
+    uint32_t conn_slot;
+    uint32_t conn_gen;
+    uint64_t req_id;
+    int32_t has_accept_enc;
+    int32_t enc_flag;
+    uint8_t headers_parsed;
+    uint8_t is_head_req;
+    uint8_t keep_alive;
+    uint8_t x_req_id_len;
+    uint8_t x_req_id[64];
+
+    /* Request storage (inline fast buffer or heap for large requests) */
+    uint8_t req_inline[REQ_INLINE_CAP];
+    uint8_t *req_heap;
+
+    const uint8_t *method;
+    size_t method_len;
+    const uint8_t *uri;
+    size_t uri_len;
+    const uint8_t *path;
+    size_t path_len;
+    const uint8_t *query;
+    size_t query_len;
+    const uint8_t *remote_addr;
+    size_t remote_addr_len;
+    const uint8_t *raw_headers;
+    size_t raw_headers_len;
+    const uint8_t *body;
+    size_t body_len;
+
+    /* Pre-parsed headers (populated in-place on HTTP reactor thread; zero header work on PHP worker!) */
+    RuntimeHeader parsed_hdrs[JOB_MAX_HEADERS];
+    size_t parsed_hdr_count;
+
+    /* Async inline response storage (zero malloc on responses <= 2KB) */
+    uint16_t resp_status;
+    uint8_t resp_is_stream;
+    uint8_t resp_did_compress;
+    char resp_ct_inline[RESP_CT_INLINE_CAP];
+    char *resp_ct_heap;
+    size_t resp_ct_len;
+    char resp_hdr_inline[RESP_HDR_INLINE_CAP];
+    char *resp_hdr_heap;
+    size_t resp_hdr_len;
+    size_t resp_hdr_cap;
+    uint8_t resp_body_inline[RESP_BODY_INLINE_CAP];
+    uint8_t *resp_body_heap;
+    size_t resp_body_len;
+    size_t resp_body_cap;
+
+    /* Sync-only fields */
+    pthread_mutex_t done_mu;
+    pthread_cond_t done_cv;
+    int done;
+    PhpResultBuf *sync_result;
+};
+
+/* Lock-free Vyukov bounded ring slot */
+typedef struct {
+    _Atomic uint32_t seq;
+    PhpJob *job;
+} RingSlot;
+
+/* Per-shard 128-byte aligned state:
+ * 100% LOCK-FREE submission ring (Vyukov MPMC), completion ring (Vyukov MPSC),
+ * and single-threaded shard reactor freelist! Zero mutex locks on the entire hot path!
+ */
+typedef struct __attribute__((aligned(128))) {
+    _Atomic uint32_t sub_tail __attribute__((aligned(128)));
+    _Atomic uint32_t sub_head __attribute__((aligned(128)));
+    _Atomic uint32_t sub_waiters __attribute__((aligned(128)));
+    pthread_mutex_t sub_mu;
+    pthread_cond_t sub_cv;
+    RingSlot sub_slots[SHARD_SLAB_JOBS] __attribute__((aligned(128)));
+
+    /* Single-threaded shard reactor freelist & completion consumer cursor (ZERO lock!) */
+    PhpJob *free_head __attribute__((aligned(128)));
+    PhpJob *slab;
+    uint32_t done_head;
+    uint64_t in_flight_local;
+    _Atomic uint64_t in_flight;
+
+    /* Lock-free completion ring (PHP workers -> HTTP reactor, exact sleep-boundary wake!) */
+    _Atomic uint32_t done_tail __attribute__((aligned(128)));
+    _Atomic int reactor_armed __attribute__((aligned(128)));
+    _Atomic int closed;
+    RingSlot done_slots[SHARD_SLAB_JOBS] __attribute__((aligned(128)));
+} ShardState;
+
+typedef struct BloodPhpPool BloodPhpPool;
+
+/* Per-worker 128-byte aligned context: ZERO cross-core false sharing or shared atomic RMWs! */
+typedef struct __attribute__((aligned(128))) {
+    BloodPhpPool *pool;
+    uint32_t worker_id;
+    uint32_t home_shard;
+    uint64_t requests_on_worker;
+    int ready_signaled;
+
+    oxide_blood_wake_fn wake_cb;
+    void *wake_ctx;
+
+    PhpJob *current_job;
+    PhpResultBuf *active_sync_result;
+    int response_sent;
+    int request_counted;
+
+    uint64_t php_requests_local;
+    uint64_t compressed_local;
+    uint64_t recycles_local;
+    uint64_t gc_runs_local;
+    uint64_t peak_mem_local;
+
+    _Atomic uint64_t php_requests;
+    _Atomic uint64_t compressed_responses;
+    _Atomic uint64_t worker_recycles;
+    _Atomic uint64_t worker_restarts;
+    _Atomic uint64_t gc_runs;
+    _Atomic uint64_t current_memory_bytes;
+    _Atomic uint64_t peak_memory_bytes;
+    _Atomic uint64_t async_io_ops;
+
+    ZSTD_CCtx *zstd_cctx;
+    z_stream gz_stream;
+    int gz_inited;
+    uint8_t *comp_scratch;
+    size_t comp_scratch_cap;
+
+    RuntimeHeader hdr_buf[64];
+    char hdr_name_arena[4096];
+
+    /* Lazy full Laravel/multipart hydration state */
+    OxideHydrationState hydration;
+    int hydration_inited;
+
+    /* Per-worker Fiber event loop state (used only by async Fiber workers) */
+    pthread_mutex_t io_mu;
+    OxideIoCompletion *io_head;
+    OxideIoCompletion *io_tail;
+    OxideIoCompletion *last_io_comp;
+    uint64_t next_op_id;
+    uint32_t pending_io_ops;
+    PhpJob *fiber_jobs[MAX_WORKER_FIBERS];
+    uint64_t fiber_req_ids[MAX_WORKER_FIBERS];
+    uint64_t next_fiber_req_id;
+
+    /* Per-worker AMQP consumer job state */
+    OxideAmqpJob *current_amqp_job;
+    int amqp_outcome_sent;
+} BloodWorkerCtx;
+
+struct BloodPhpPool {
+    char *script_path;
+    uint32_t num_workers;
+    uint32_t num_shards;
+    uint64_t max_requests;
+    uint64_t max_memory_bytes;
+    uint64_t gc_interval;
+    RuntimeWorkerOptions worker_opts;
+    _Atomic int closing;
+    _Atomic int gateway_mode;
+
+    ShardState *shards;
+    BloodWorkerCtx *ctxs;
+    pthread_t *threads;
+
+    pthread_mutex_t ready_mu;
+    pthread_cond_t ready_cv;
+    uint32_t ready_count;
+    uint32_t failed_count;
+
+    pthread_mutex_t async_io_mu;
+    OxideAsyncIoEngine *async_io;
+
+    OxideAmqpPublisher *amqp_pub;
+    OxideAmqpConsumer *amqp_cons;
+
+    _Atomic uint64_t active_workers __attribute__((aligned(128)));
+};
+
+static void result_buf_free(PhpResultBuf *r) {
+    if (!r) return;
+    free(r->ct);
+    free(r->headers);
+    free(r->body);
+    free(r);
+}
+
+static inline void async_job_clear(PhpJob *j) {
+    if (__builtin_expect(j->req_heap != NULL, 0)) { free(j->req_heap); j->req_heap = NULL; }
+    if (__builtin_expect(j->resp_ct_heap != NULL, 0)) { free(j->resp_ct_heap); j->resp_ct_heap = NULL; }
+    if (__builtin_expect(j->resp_hdr_heap != NULL, 0)) { free(j->resp_hdr_heap); j->resp_hdr_heap = NULL; }
+    if (__builtin_expect(j->resp_body_heap != NULL, 0)) { free(j->resp_body_heap); j->resp_body_heap = NULL; }
+    j->resp_ct_len = 0;
+    j->resp_hdr_len = 0;
+    j->resp_hdr_cap = 0;
+    j->resp_body_len = 0;
+    j->resp_body_cap = 0;
+    j->resp_status = 0;
+    j->resp_is_stream = 0;
+    j->resp_did_compress = 0;
+    j->headers_parsed = 0;
+    j->parsed_hdr_count = 0;
+}
+
+static inline void shard_recycle_one_local(ShardState *st, PhpJob *j) {
+    async_job_clear(j);
+    j->next_free = st->free_head;
+    st->free_head = j;
+}
+
+static inline void shard_recycle_batch_local(ShardState *st, PhpJob **jobs, uint32_t count) {
+    PhpJob *head = st->free_head;
+    for (uint32_t i = 0; i < count; i++) {
+        PhpJob *j = jobs[i];
+        async_job_clear(j);
+        j->next_free = head;
+        head = j;
+    }
+    st->free_head = head;
+}
+
+static inline bool sub_try_push(ShardState *st, PhpJob *job) {
+    uint32_t pos = atomic_load_explicit(&st->sub_tail, memory_order_relaxed);
+    for (;;) {
+        RingSlot *slot = &st->sub_slots[pos & SHARD_RING_MASK];
+        uint32_t seq = atomic_load_explicit(&slot->seq, memory_order_acquire);
+        int32_t diff = (int32_t)(seq - pos);
+        if (diff == 0) {
+            if (atomic_compare_exchange_weak_explicit(
+                    &st->sub_tail, &pos, pos + 1,
+                    memory_order_relaxed, memory_order_relaxed)) {
+                slot->job = job;
+                atomic_store_explicit(&slot->seq, pos + 1, memory_order_seq_cst);
+                return true;
+            }
+        } else if (diff < 0) {
+            return false;
+        } else {
+            pos = atomic_load_explicit(&st->sub_tail, memory_order_relaxed);
+        }
+    }
+}
+
+static inline PhpJob *try_pop_shard(ShardState *st) {
+    uint32_t pos = atomic_load_explicit(&st->sub_head, memory_order_relaxed);
+    for (;;) {
+        RingSlot *slot = &st->sub_slots[pos & SHARD_RING_MASK];
+        uint32_t seq = atomic_load_explicit(&slot->seq, memory_order_acquire);
+        int32_t diff = (int32_t)(seq - (pos + 1));
+        if (diff == 0) {
+            if (atomic_compare_exchange_weak_explicit(
+                    &st->sub_head, &pos, pos + 1,
+                    memory_order_relaxed, memory_order_relaxed)) {
+                PhpJob *job = slot->job;
+                atomic_store_explicit(&slot->seq, pos + SHARD_SLAB_JOBS, memory_order_release);
+                return job;
+            }
+        } else if (diff < 0) {
+            return NULL;
+        } else {
+            pos = atomic_load_explicit(&st->sub_head, memory_order_relaxed);
+        }
+    }
+}
+
+static inline bool ascii_ieq_n(const char *a, size_t a_len, const char *b, size_t b_len) {
+    if (a_len != b_len) return false;
+    for (size_t i = 0; i < b_len; i++) {
+        unsigned char ca = (unsigned char)a[i];
+        unsigned char cb = (unsigned char)b[i];
+        if (ca >= 'A' && ca <= 'Z') ca += 32;
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+static inline bool ascii_istarts_with_n(const char *a, size_t a_len, const char *prefix, size_t plen) {
+    if (a_len < plen) return false;
+    for (size_t i = 0; i < plen; i++) {
+        unsigned char ca = (unsigned char)a[i];
+        unsigned char cb = (unsigned char)prefix[i];
+        if (ca >= 'A' && ca <= 'Z') ca += 32;
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+/* RFC 9110 tchar validation: blocks CRLF / NUL / control chars / whitespace in header names! */
+static inline bool is_valid_hdr_name(const char *s, size_t n) {
+    if (!s || n == 0 || n > 256) return false;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+            continue;
+        }
+        /* Remaining RFC 9110 tchar punctuation */
+        if (c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' ||
+            c == '*' || c == '+' || c == '.' || c == '^' || c == '`' || c == '|' || c == '~') {
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+/* RFC 9110 field-value validation: blocks CR, LF, NUL, and CTLs (prevents HTTP response splitting!). */
+static inline bool is_safe_hdr_val(const char *s, size_t n) {
+    if (!s) return false;
+    if (n > 8192) return false;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (__builtin_expect((c < 0x20 && c != '\t') || c == 0x7F, 0)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static inline bool is_compressible_ct(const char *ct, size_t ct_len) {
+    if (!ct || ct_len == 0) return false;
+    if (ct_len >= 16 && (ct[0] == 'a' || ct[0] == 'A') && ascii_istarts_with_n(ct, ct_len, "application/json", 16)) {
+        return true;
+    }
+    if (ascii_istarts_with_n(ct, ct_len, "text/event-stream", 17)) return false;
+    if (ascii_istarts_with_n(ct, ct_len, "text/", 5)) return true;
+    if (ascii_istarts_with_n(ct, ct_len, "application/javascript", 22)) return true;
+    if (ascii_istarts_with_n(ct, ct_len, "application/xml", 15)) return true;
+    if (ascii_istarts_with_n(ct, ct_len, "image/svg+xml", 13)) return true;
+    return false;
+}
+
+static int32_t negotiate_accept_encoding_c(const char *val, size_t len) {
+    int32_t best = OXIDE_ENC_NONE;
+    size_t i = 0;
+    while (i < len) {
+        size_t start = i;
+        while (i < len && val[i] != ',') i++;
+        size_t end = i;
+        if (i < len && val[i] == ',') i++;
+
+        while (start < end && (val[start] == ' ' || val[start] == '\t')) start++;
+        size_t tok_end = start;
+        while (tok_end < end && val[tok_end] != ';') tok_end++;
+        size_t t_end = tok_end;
+        while (t_end > start && (val[t_end - 1] == ' ' || val[t_end - 1] == '\t')) t_end--;
+
+        size_t tlen = t_end - start;
+        if (tlen == 4) {
+            bool is_zstd = ascii_ieq_n(val + start, 4, "zstd", 4);
+            bool is_gzip = !is_zstd && ascii_ieq_n(val + start, 4, "gzip", 4);
+            if (is_zstd || is_gzip) {
+                bool q_zero = false;
+                for (size_t k = tok_end; k + 2 < end; k++) {
+                    if ((val[k] == 'q' || val[k] == 'Q') && val[k + 1] == '=') {
+                        bool saw_d = false, all_z = true;
+                        for (size_t m = k + 2; m < end && val[m] != ';' && val[m] != ' '; m++) {
+                            if (val[m] >= '0' && val[m] <= '9') {
+                                saw_d = true;
+                                if (val[m] != '0') all_z = false;
+                            }
+                        }
+                        if (saw_d && all_z) { q_zero = true; break; }
+                    }
+                }
+                if (!q_zero) {
+                    if (is_zstd) return OXIDE_ENC_ZSTD;
+                    best = OXIDE_ENC_GZIP;
+                }
+            }
+        }
+    }
+    return best;
+}
+
+static uint8_t *worker_ensure_comp_scratch(BloodWorkerCtx *w, size_t need) {
+    if (need <= w->comp_scratch_cap && w->comp_scratch) return w->comp_scratch;
+    size_t next = w->comp_scratch_cap ? w->comp_scratch_cap * 2 : 16384;
+    while (next < need) next *= 2;
+    uint8_t *p = (uint8_t *)realloc(w->comp_scratch, next);
+    if (!p) return NULL;
+    w->comp_scratch = p;
+    w->comp_scratch_cap = next;
+    return p;
+}
+
+static size_t worker_try_compress(
+    BloodWorkerCtx *w,
+    int32_t enc_flag,
+    const uint8_t *body,
+    size_t body_len
+) {
+    if (enc_flag == OXIDE_ENC_ZSTD) {
+        if (!w->zstd_cctx) {
+            w->zstd_cctx = ZSTD_createCCtx();
+            if (!w->zstd_cctx) return 0;
+        }
+        size_t bound = ZSTD_compressBound(body_len);
+        uint8_t *dst = worker_ensure_comp_scratch(w, bound);
+        if (!dst) return 0;
+        size_t csz = ZSTD_compressCCtx(w->zstd_cctx, dst, bound, body, body_len, 1);
+        if (!ZSTD_isError(csz) && csz > 0 && csz < body_len) return csz;
+        return 0;
+    }
+    if (enc_flag == OXIDE_ENC_GZIP) {
+        if (!w->gz_inited) {
+            memset(&w->gz_stream, 0, sizeof(w->gz_stream));
+            if (deflateInit2(&w->gz_stream, 1, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+                return 0;
+            }
+            w->gz_inited = 1;
+        } else {
+            if (deflateReset(&w->gz_stream) != Z_OK) return 0;
+        }
+        uLong bound = deflateBound(&w->gz_stream, (uLong)body_len) + 32;
+        uint8_t *dst = worker_ensure_comp_scratch(w, (size_t)bound);
+        if (!dst) return 0;
+        w->gz_stream.next_in = (Bytef *)body;
+        w->gz_stream.avail_in = (uInt)body_len;
+        w->gz_stream.next_out = (Bytef *)dst;
+        w->gz_stream.avail_out = (uInt)bound;
+        int rc = deflate(&w->gz_stream, Z_FINISH);
+        if (rc == Z_STREAM_END) {
+            size_t csz = (size_t)w->gz_stream.total_out;
+            if (csz > 0 && csz < body_len) return csz;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+static inline void job_append_hdr_raw(PhpJob *j, const char *data, size_t n) {
+    if (n == 0) return;
+    if (!j->resp_hdr_heap && j->resp_hdr_len + n <= RESP_HDR_INLINE_CAP) {
+        memcpy(j->resp_hdr_inline + j->resp_hdr_len, data, n);
+        j->resp_hdr_len += n;
+        return;
+    }
+    if (!j->resp_hdr_heap) {
+        size_t cap = RESP_HDR_INLINE_CAP * 2;
+        while (cap < j->resp_hdr_len + n) cap *= 2;
+        j->resp_hdr_heap = (char *)malloc(cap);
+        if (!j->resp_hdr_heap) return;
+        memcpy(j->resp_hdr_heap, j->resp_hdr_inline, j->resp_hdr_len);
+        j->resp_hdr_cap = cap;
+    } else if (j->resp_hdr_len + n > j->resp_hdr_cap) {
+        size_t cap = j->resp_hdr_cap * 2;
+        while (cap < j->resp_hdr_len + n) cap *= 2;
+        char *g = (char *)realloc(j->resp_hdr_heap, cap);
+        if (!g) return;
+        j->resp_hdr_heap = g;
+        j->resp_hdr_cap = cap;
+    }
+    memcpy(j->resp_hdr_heap + j->resp_hdr_len, data, n);
+    j->resp_hdr_len += n;
+}
+
+static inline void job_append_body_raw(PhpJob *j, const uint8_t *src, size_t n) {
+    if (n == 0) return;
+    if (!j->resp_body_heap && j->resp_body_len + n <= RESP_BODY_INLINE_CAP) {
+        memcpy(j->resp_body_inline + j->resp_body_len, src, n);
+        j->resp_body_len += n;
+        return;
+    }
+    if (!j->resp_body_heap) {
+        size_t cap = RESP_BODY_INLINE_CAP * 2;
+        while (cap < j->resp_body_len + n) cap *= 2;
+        j->resp_body_heap = (uint8_t *)malloc(cap);
+        if (!j->resp_body_heap) return;
+        if (j->resp_body_len > 0) memcpy(j->resp_body_heap, j->resp_body_inline, j->resp_body_len);
+        j->resp_body_cap = cap;
+    } else if (j->resp_body_len + n > j->resp_body_cap) {
+        size_t cap = j->resp_body_cap * 2;
+        while (cap < j->resp_body_len + n) cap *= 2;
+        uint8_t *g = (uint8_t *)realloc(j->resp_body_heap, cap);
+        if (!g) return;
+        j->resp_body_heap = g;
+        j->resp_body_cap = cap;
+    }
+    memcpy(j->resp_body_heap + j->resp_body_len, src, n);
+    j->resp_body_len += n;
+}
+
+static inline bool job_set_headers(PhpJob *j, const RuntimeHeader *headers, size_t headers_len, int gateway_mode) {
+    bool has_content_encoding = false;
+    bool has_request_id = false;
+    if (headers && headers_len > 0) {
+        for (size_t i = 0; i < headers_len; i++) {
+            const char *name = headers[i].name;
+            size_t nlen = headers[i].name_len;
+            const char *val = headers[i].value;
+            size_t vlen = headers[i].value_len;
+            if (!name || !val || nlen == 0) continue;
+
+            /* Security: reject CRLF / control-char injection in header name or value! */
+            if (__builtin_expect(!is_valid_hdr_name(name, nlen) || !is_safe_hdr_val(val, vlen), 0)) {
+                continue;
+            }
+
+            if (nlen == 12 && ascii_ieq_n(name, 12, "content-type", 12)) {
+                if (__builtin_expect(j->resp_ct_heap != NULL, 0)) { free(j->resp_ct_heap); j->resp_ct_heap = NULL; }
+                if (__builtin_expect(vlen <= RESP_CT_INLINE_CAP, 1)) {
+                    memcpy(j->resp_ct_inline, val, vlen);
+                    j->resp_ct_len = vlen;
+                } else {
+                    j->resp_ct_heap = (char *)malloc(vlen);
+                    if (j->resp_ct_heap) {
+                        memcpy(j->resp_ct_heap, val, vlen);
+                        j->resp_ct_len = vlen;
+                    }
+                }
+                continue;
+            }
+            /* Strip framing & hop-by-hop headers (we own HTTP/1.1 framing!) */
+            if ((nlen == 14 && ascii_ieq_n(name, 14, "content-length", 14)) ||
+                (nlen == 17 && ascii_ieq_n(name, 17, "transfer-encoding", 17)) ||
+                (nlen == 10 && ascii_ieq_n(name, 10, "connection", 10)) ||
+                (nlen == 10 && ascii_ieq_n(name, 10, "keep-alive", 10)) ||
+                (nlen == 7 && ascii_ieq_n(name, 7, "upgrade", 7))) {
+                continue;
+            }
+            /* Standalone safety: strip gateway-only surrogate tag headers when not in gateway_mode */
+            if (!gateway_mode &&
+                ((nlen == 18 && ascii_ieq_n(name, 18, "x-oxide-cache-tags", 18)) ||
+                 (nlen == 18 && ascii_ieq_n(name, 18, "x-oxide-purge-tags", 18)))) {
+                continue;
+            }
+            if (nlen == 16 && ascii_ieq_n(name, 16, "content-encoding", 16)) {
+                has_content_encoding = true;
+            } else if (nlen == 12 && ascii_ieq_n(name, 12, "x-request-id", 12)) {
+                has_request_id = true;
+            }
+            job_append_hdr_raw(j, name, nlen);
+            job_append_hdr_raw(j, ": ", 2);
+            job_append_hdr_raw(j, val, vlen);
+            job_append_hdr_raw(j, "\r\n", 2);
+        }
+    }
+    if (__builtin_expect(!has_request_id && j->x_req_id_len > 0, 0)) {
+        job_append_hdr_raw(j, "x-request-id: ", 14);
+        job_append_hdr_raw(j, (const char *)j->x_req_id, j->x_req_id_len);
+        job_append_hdr_raw(j, "\r\n", 2);
+    }
+    return has_content_encoding;
+}
+
+static void sync_buf_append_bytes(uint8_t **buf, size_t *len, size_t *cap, const uint8_t *src, size_t n) {
+    if (n == 0) return;
+    if (*len + n > *cap) {
+        size_t new_cap = (*cap == 0) ? 4096 : (*cap * 2);
+        while (new_cap < *len + n) new_cap *= 2;
+        uint8_t *grown = (uint8_t *)realloc(*buf, new_cap);
+        if (!grown) return;
+        *buf = grown;
+        *cap = new_cap;
+    }
+    memcpy(*buf + *len, src, n);
+    *len += n;
+}
+
+static void sync_buf_set_headers(PhpResultBuf *r, const RuntimeHeader *headers, size_t headers_len) {
+    if (!headers || headers_len == 0) return;
+    size_t est = 0;
+    for (size_t i = 0; i < headers_len; i++) {
+        if (!headers[i].name || !headers[i].value) continue;
+        est += headers[i].name_len + headers[i].value_len + 4;
+    }
+    if (est > 0) {
+        r->headers = (char *)malloc(est + 1);
+        r->headers_cap = r->headers ? (est + 1) : 0;
+        r->headers_len = 0;
+    }
+    for (size_t i = 0; i < headers_len; i++) {
+        const char *name = headers[i].name;
+        size_t nlen = headers[i].name_len;
+        const char *val = headers[i].value;
+        size_t vlen = headers[i].value_len;
+        if (!name || !val || nlen == 0) continue;
+        if (__builtin_expect(!is_valid_hdr_name(name, nlen) || !is_safe_hdr_val(val, vlen), 0)) {
+            continue;
+        }
+        if ((nlen == 14 && ascii_ieq_n(name, 14, "content-length", 14)) ||
+            (nlen == 17 && ascii_ieq_n(name, 17, "transfer-encoding", 17)) ||
+            (nlen == 10 && ascii_ieq_n(name, 10, "connection", 10)) ||
+            (nlen == 10 && ascii_ieq_n(name, 10, "keep-alive", 10)) ||
+            (nlen == 7 && ascii_ieq_n(name, 7, "upgrade", 7))) {
+            continue;
+        }
+        if (nlen == 12 && ascii_ieq_n(name, 12, "content-type", 12)) {
+            free(r->ct);
+            r->ct = (char *)malloc(vlen + 1);
+            if (r->ct) {
+                memcpy(r->ct, val, vlen);
+                r->ct[vlen] = '\0';
+                r->ct_len = vlen;
+            }
+            continue;
+        }
+        if (!r->headers) continue;
+        size_t need = nlen + 2 + vlen + 2;
+        if (r->headers_len + need > r->headers_cap) {
+            size_t new_cap = (r->headers_cap + need) * 2;
+            char *grown = (char *)realloc(r->headers, new_cap);
+            if (!grown) continue;
+            r->headers = grown;
+            r->headers_cap = new_cap;
+        }
+        memcpy(r->headers + r->headers_len, name, nlen);
+        r->headers_len += nlen;
+        r->headers[r->headers_len++] = ':';
+        r->headers[r->headers_len++] = ' ';
+        memcpy(r->headers + r->headers_len, val, vlen);
+        r->headers_len += vlen;
+        r->headers[r->headers_len++] = '\r';
+        r->headers[r->headers_len++] = '\n';
+    }
+}
+
+/* Single-pass IN-PLACE wire header parser (runs on HTTP reactor thread!). */
+static inline int parse_wire_headers_inplace(
+    uint8_t *raw,
+    size_t raw_len,
+    RuntimeHeader *dst,
+    size_t dst_cap,
+    int32_t has_accept_enc,
+    int32_t *out_enc_flag,
+    size_t *out_count
+) {
+    size_t count = 0;
+    size_t pos = 0;
+    int32_t enc = OXIDE_ENC_NONE;
+
+    while (pos < raw_len) {
+        size_t line_start = pos;
+        while (pos < raw_len && raw[pos] != '\n') pos++;
+        size_t line_end = pos;
+        if (pos < raw_len && raw[pos] == '\n') pos++;
+        if (line_end > line_start && raw[line_end - 1] == '\r') line_end--;
+        if (line_end == line_start) continue;
+
+        size_t colon = line_start;
+        while (colon < line_end && raw[colon] != ':') colon++;
+        if (colon == line_start || colon >= line_end) continue;
+
+        if (__builtin_expect(count >= dst_cap, 0)) {
+            return 0;
+        }
+
+        size_t nlen = colon - line_start;
+        char *lower_name = (char *)(raw + line_start);
+        for (size_t i = 0; i < nlen; i++) {
+            unsigned char c = raw[line_start + i];
+            if (c >= 'A' && c <= 'Z') raw[line_start + i] = (uint8_t)(c + 32);
+        }
+
+        size_t vstart = colon + 1;
+        while (vstart < line_end && (raw[vstart] == ' ' || raw[vstart] == '\t')) vstart++;
+        size_t vend = line_end;
+        while (vend > vstart && (raw[vend - 1] == ' ' || raw[vend - 1] == '\t')) vend--;
+
+        size_t vlen = vend - vstart;
+        const char *vptr = (const char *)(raw + vstart);
+
+        if (__builtin_expect(has_accept_enc && nlen == 15 && memcmp(lower_name, "accept-encoding", 15) == 0, 0)) {
+            enc = negotiate_accept_encoding_c(vptr, vlen);
+        }
+
+        dst[count].name = lower_name;
+        dst[count].name_len = nlen;
+        dst[count].value = vptr;
+        dst[count].value_len = vlen;
+        count++;
+    }
+
+    *out_enc_flag = enc;
+    *out_count = count;
+    return 1;
+}
+
+static size_t parse_raw_wire_headers(
+    const uint8_t *raw,
+    size_t raw_len,
+    RuntimeHeader *dst,
+    size_t dst_cap,
+    char *name_arena,
+    size_t name_arena_cap,
+    int32_t has_accept_enc,
+    int32_t *out_enc_flag
+) {
+    size_t count = 0;
+    size_t arena_used = 0;
+    size_t pos = 0;
+    int32_t enc = OXIDE_ENC_NONE;
+
+    while (pos < raw_len && count < dst_cap) {
+        size_t line_start = pos;
+        while (pos < raw_len && raw[pos] != '\n') pos++;
+        size_t line_end = pos;
+        if (pos < raw_len && raw[pos] == '\n') pos++;
+        if (line_end > line_start && raw[line_end - 1] == '\r') line_end--;
+        if (line_end == line_start) continue;
+
+        size_t colon = line_start;
+        while (colon < line_end && raw[colon] != ':') colon++;
+        if (colon == line_start || colon >= line_end) continue;
+
+        size_t nlen = colon - line_start;
+        if (arena_used + nlen > name_arena_cap) break;
+        char *lower_name = name_arena + arena_used;
+        for (size_t i = 0; i < nlen; i++) {
+            unsigned char c = raw[line_start + i];
+            lower_name[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : (char)c;
+        }
+        arena_used += nlen;
+
+        size_t vstart = colon + 1;
+        while (vstart < line_end && (raw[vstart] == ' ' || raw[vstart] == '\t')) vstart++;
+        size_t vend = line_end;
+        while (vend > vstart && (raw[vend - 1] == ' ' || raw[vend - 1] == '\t')) vend--;
+
+        size_t vlen = vend - vstart;
+        const char *vptr = (const char *)(raw + vstart);
+
+        if (has_accept_enc && nlen == 15 && memcmp(lower_name, "accept-encoding", 15) == 0) {
+            enc = negotiate_accept_encoding_c(vptr, vlen);
+        }
+
+        dst[count].name = lower_name;
+        dst[count].name_len = nlen;
+        dst[count].value = vptr;
+        dst[count].value_len = vlen;
+        count++;
+    }
+
+    if (out_enc_flag) *out_enc_flag = enc;
+    return count;
+}
+
+/* Fast HTTP/1.1 wire response size computation & serialization directly from a PhpJob! */
+static inline const char *http_status_line(uint16_t code, size_t *out_len) {
+    switch (code) {
+        case 200: *out_len = 17; return "HTTP/1.1 200 OK\r\n";
+        case 201: *out_len = 22; return "HTTP/1.1 201 Created\r\n";
+        case 202: *out_len = 23; return "HTTP/1.1 202 Accepted\r\n";
+        case 204: *out_len = 25; return "HTTP/1.1 204 No Content\r\n";
+        case 301: *out_len = 32; return "HTTP/1.1 301 Moved Permanently\r\n";
+        case 302: *out_len = 20; return "HTTP/1.1 302 Found\r\n";
+        case 304: *out_len = 27; return "HTTP/1.1 304 Not Modified\r\n";
+        case 400: *out_len = 26; return "HTTP/1.1 400 Bad Request\r\n";
+        case 401: *out_len = 27; return "HTTP/1.1 401 Unauthorized\r\n";
+        case 403: *out_len = 24; return "HTTP/1.1 403 Forbidden\r\n";
+        case 404: *out_len = 24; return "HTTP/1.1 404 Not Found\r\n";
+        case 405: *out_len = 33; return "HTTP/1.1 405 Method Not Allowed\r\n";
+        case 413: *out_len = 32; return "HTTP/1.1 413 Content Too Large\r\n";
+        case 422: *out_len = 36; return "HTTP/1.1 422 Unprocessable Content\r\n";
+        case 429: *out_len = 32; return "HTTP/1.1 429 Too Many Requests\r\n";
+        case 500: *out_len = 36; return "HTTP/1.1 500 Internal Server Error\r\n";
+        case 502: *out_len = 26; return "HTTP/1.1 502 Bad Gateway\r\n";
+        case 503: *out_len = 34; return "HTTP/1.1 503 Service Unavailable\r\n";
+        case 504: *out_len = 30; return "HTTP/1.1 504 Gateway Timeout\r\n";
+        default:  *out_len = 0;  return NULL;
+    }
+}
+
+static inline size_t fmt_u64_dec(char *dst, uint64_t v) {
+    char tmp[24];
+    size_t n = 0;
+    do {
+        tmp[n++] = (char)('0' + (v % 10));
+        v /= 10;
+    } while (v > 0);
+    for (size_t i = 0; i < n; i++) {
+        dst[i] = tmp[n - 1 - i];
+    }
+    return n;
+}
+
+static inline size_t job_wire_size(const PhpJob *job, size_t date_hdr_len, int close_after) {
+    uint16_t st = (job->resp_status >= 100 && job->resp_status <= 599) ? job->resp_status : 500;
+    size_t slen = 0;
+    (void)http_status_line(st, &slen);
+    if (slen == 0) slen = 15; /* "HTTP/1.1 NNN \r\n" */
+
+    bool no_body_status = (st == 204 || st == 304 || (st >= 100 && st < 200));
+    bool send_body = !no_body_status && !job->is_head_req;
+    size_t ct_len = job->resp_ct_len > 0 ? job->resp_ct_len : 25; /* "text/plain; charset=utf-8" */
+
+    char cl_tmp[24];
+    size_t cl_digits = no_body_status ? 0 : fmt_u64_dec(cl_tmp, (uint64_t)job->resp_body_len);
+    size_t cl_line_len = no_body_status ? 0 : (16 + cl_digits + 2); /* "Content-Length: " + digits + "\r\n" */
+    size_t conn_line_len = close_after ? 19 : 0; /* "Connection: close\r\n" */
+
+    return slen
+        + date_hdr_len
+        + (14 + ct_len + 2) /* "Content-Type: " + ct + "\r\n" */
+        + cl_line_len
+        + conn_line_len
+        + job->resp_hdr_len
+        + 2 /* "\r\n" */
+        + (send_body ? job->resp_body_len : 0);
+}
+
+static inline size_t job_write_wire(
+    const PhpJob *job,
+    const uint8_t *date_hdr,
+    size_t date_hdr_len,
+    int close_after,
+    uint8_t *dst
+) {
+    uint8_t *p = dst;
+    uint16_t st = (job->resp_status >= 100 && job->resp_status <= 599) ? job->resp_status : 500;
+    size_t slen = 0;
+    const char *sline = http_status_line(st, &slen);
+    if (__builtin_expect(sline != NULL, 1)) {
+        memcpy(p, sline, slen);
+        p += slen;
+    } else {
+        memcpy(p, "HTTP/1.1 ", 9); p += 9;
+        p[0] = (uint8_t)('0' + (st / 100));
+        p[1] = (uint8_t)('0' + ((st / 10) % 10));
+        p[2] = (uint8_t)('0' + (st % 10));
+        p[3] = ' '; p[4] = '\r'; p[5] = '\n';
+        p += 6;
+    }
+
+    if (date_hdr && date_hdr_len > 0) {
+        memcpy(p, date_hdr, date_hdr_len);
+        p += date_hdr_len;
+    }
+
+    memcpy(p, "content-type: ", 14); p += 14;
+    if (job->resp_ct_len > 0) {
+        const char *ct_src = job->resp_ct_heap ? job->resp_ct_heap : job->resp_ct_inline;
+        memcpy(p, ct_src, job->resp_ct_len);
+        p += job->resp_ct_len;
+    } else {
+        memcpy(p, "text/plain; charset=utf-8", 25);
+        p += 25;
+    }
+    p[0] = '\r'; p[1] = '\n'; p += 2;
+
+    bool no_body_status = (st == 204 || st == 304 || (st >= 100 && st < 200));
+    if (!no_body_status) {
+        memcpy(p, "content-length: ", 16); p += 16;
+        p += fmt_u64_dec((char *)p, (uint64_t)job->resp_body_len);
+        p[0] = '\r'; p[1] = '\n'; p += 2;
+    }
+
+    if (__builtin_expect(close_after != 0, 0)) {
+        memcpy(p, "connection: close\r\n", 19);
+        p += 19;
+    }
+
+    if (job->resp_hdr_len > 0) {
+        const char *hdr_src = job->resp_hdr_heap ? job->resp_hdr_heap : job->resp_hdr_inline;
+        memcpy(p, hdr_src, job->resp_hdr_len);
+        p += job->resp_hdr_len;
+    }
+
+    p[0] = '\r'; p[1] = '\n'; p += 2;
+
+    if (!no_body_status && !job->is_head_req && job->resp_body_len > 0) {
+        const uint8_t *body_src = job->resp_body_heap ? job->resp_body_heap : job->resp_body_inline;
+        memcpy(p, body_src, job->resp_body_len);
+        p += job->resp_body_len;
+    }
+
+    return (size_t)(p - dst);
+}
+
+static void signal_worker_ready(BloodWorkerCtx *w) {
+    if (w->ready_signaled) return;
+    w->ready_signaled = 1;
+    BloodPhpPool *p = w->pool;
+    pthread_mutex_lock(&p->ready_mu);
+    p->ready_count++;
+    pthread_cond_broadcast(&p->ready_cv);
+    pthread_mutex_unlock(&p->ready_mu);
+}
+
+/* 100% LOCK-FREE Vyukov MPSC completion publish + exact sleep-boundary direct wake! */
+static inline void publish_async_completion(BloodWorkerCtx *w, PhpJob *job) {
+    BloodPhpPool *p = w->pool;
+    uint32_t sidx = job->shard_idx;
+    if (__builtin_expect(sidx >= p->num_shards, 0)) {
+        async_job_clear(job);
+        return;
+    }
+    ShardState *st = &p->shards[sidx];
+    if (__builtin_expect(atomic_load_explicit(&st->closed, memory_order_acquire) != 0, 0)) {
+        async_job_clear(job);
+        return;
+    }
+
+    uint32_t pos = atomic_fetch_add_explicit(&st->done_tail, 1, memory_order_relaxed);
+    RingSlot *slot = &st->done_slots[pos & SHARD_RING_MASK];
+    while (__builtin_expect(atomic_load_explicit(&slot->seq, memory_order_acquire) != pos, 0)) {
+        if (atomic_load_explicit(&st->closed, memory_order_acquire)) {
+            async_job_clear(job);
+            return;
+        }
+        CPU_RELAX();
+    }
+    slot->job = job;
+    /* STLR paired with LDAR in arm_if_empty -> zero DMB ISH! */
+    atomic_store_explicit(&slot->seq, pos + 1, memory_order_seq_cst);
+
+    if (__builtin_expect(atomic_load_explicit(&st->reactor_armed, memory_order_seq_cst) != 0, 0)) {
+        if (atomic_exchange_explicit(&st->reactor_armed, 0, memory_order_acq_rel) == 1) {
+            if (w->wake_cb) {
+                w->wake_cb(w->wake_ctx, sidx);
+            }
+        }
+    }
+}
+
+static void finish_current_job(BloodWorkerCtx *w, int status_code) {
+    PhpJob *job = w->current_job;
+    if (!job) return;
+    w->current_job = NULL;
+
+    if (job->is_async) {
+        if (__builtin_expect(status_code != 1 && job->resp_status == 0, 0)) {
+            job->resp_status = 500;
+            const char *msg = "PHP worker failed";
+            job_append_body_raw(job, (const uint8_t *)msg, strlen(msg));
+        }
+        publish_async_completion(w, job);
+        return;
+    }
+
+    PhpResultBuf *res = w->active_sync_result;
+    w->active_sync_result = NULL;
+    pthread_mutex_lock(&job->done_mu);
+    job->sync_result = res;
+    job->done = status_code;
+    pthread_cond_signal(&job->done_cv);
+    pthread_mutex_unlock(&job->done_mu);
+}
+
+static PhpJob *worker_dequeue_job(BloodWorkerCtx *w) {
+    BloodPhpPool *p = w->pool;
+    uint32_t home = w->home_shard;
+    uint32_t nshards = p->num_shards;
+    ShardState *home_st = &p->shards[home];
+
+    PhpJob *job = try_pop_shard(home_st);
+    if (__builtin_expect(job != NULL, 1)) return job;
+
+    for (uint32_t off = 1; off < nshards; off++) {
+        uint32_t peer = (home + off) % nshards;
+        job = try_pop_shard(&p->shards[peer]);
+        if (job) return job;
+    }
+
+    if (__builtin_expect(atomic_load_explicit(&p->closing, memory_order_acquire) != 0, 0)) {
+        return NULL;
+    }
+
+    pthread_mutex_lock(&home_st->sub_mu);
+    atomic_fetch_add_explicit(&home_st->sub_waiters, 1, memory_order_seq_cst);
+    for (;;) {
+        job = try_pop_shard(home_st);
+        if (job) {
+            atomic_fetch_sub_explicit(&home_st->sub_waiters, 1, memory_order_relaxed);
+            pthread_mutex_unlock(&home_st->sub_mu);
+            return job;
+        }
+        for (uint32_t off = 1; off < nshards; off++) {
+            uint32_t peer = (home + off) % nshards;
+            job = try_pop_shard(&p->shards[peer]);
+            if (job) {
+                atomic_fetch_sub_explicit(&home_st->sub_waiters, 1, memory_order_relaxed);
+                pthread_mutex_unlock(&home_st->sub_mu);
+                return job;
+            }
+        }
+        if (atomic_load_explicit(&p->closing, memory_order_acquire)) {
+            atomic_fetch_sub_explicit(&home_st->sub_waiters, 1, memory_order_relaxed);
+            pthread_mutex_unlock(&home_st->sub_mu);
+            return NULL;
+        }
+        pthread_cond_wait(&home_st->sub_cv, &home_st->sub_mu);
+    }
+}
+
+/* ---------------- SAPI Bridge Callbacks (ZTS PHP worker OS thread) ---------------- */
+
+static void populate_job_to_creq(
+    BloodWorkerCtx *w,
+    PhpJob *job,
+    int needs_laravel_hydration,
+    RuntimeCRequest *out_req
+) {
+    out_req->method = (const char *)job->method;
+    out_req->method_len = job->method_len;
+    out_req->uri = (const char *)job->uri;
+    out_req->uri_len = job->uri_len;
+    out_req->path = (const char *)job->path;
+    out_req->path_len = job->path_len;
+    out_req->query = (const char *)job->query;
+    out_req->query_len = job->query_len;
+    out_req->body = (const char *)job->body;
+    out_req->body_len = job->body_len;
+    out_req->remote_addr = (const char *)job->remote_addr;
+    out_req->remote_addr_len = job->remote_addr_len;
+    out_req->headers = NULL;
+    out_req->headers_len = 0;
+    out_req->server_vars = NULL;
+    out_req->server_vars_len = 0;
+    out_req->query_params = NULL;
+    out_req->query_params_len = 0;
+    out_req->cookies = NULL;
+    out_req->cookies_len = 0;
+    out_req->post_params = NULL;
+    out_req->post_params_len = 0;
+    out_req->uploaded_files = NULL;
+    out_req->uploaded_files_len = 0;
+
+    const RuntimeHeader *hdrs_ptr;
+    size_t hdr_count;
+
+    if (__builtin_expect(job->headers_parsed != 0, 1)) {
+        hdrs_ptr = job->parsed_hdrs;
+        hdr_count = job->parsed_hdr_count;
+    } else {
+        int32_t negotiated_enc = OXIDE_ENC_NONE;
+        hdr_count = parse_raw_wire_headers(
+            job->raw_headers,
+            job->raw_headers_len,
+            w->hdr_buf,
+            64,
+            w->hdr_name_arena,
+            sizeof(w->hdr_name_arena),
+            job->has_accept_enc,
+            &negotiated_enc
+        );
+        job->enc_flag = negotiated_enc;
+        hdrs_ptr = w->hdr_buf;
+    }
+
+    if (__builtin_expect(!needs_laravel_hydration, 1)) {
+        out_req->headers = hdrs_ptr;
+        out_req->headers_len = hdr_count;
+    } else {
+        if (!w->hydration_inited) {
+            oxide_hydration_init(&w->hydration);
+            w->hydration_inited = 1;
+        }
+        oxide_hydrate_laravel_request(
+            &w->hydration,
+            hdrs_ptr,
+            hdr_count,
+            (const char *)job->method,
+            job->method_len,
+            (const char *)job->uri,
+            job->uri_len,
+            (const char *)job->path,
+            job->path_len,
+            (const char *)job->query,
+            job->query_len,
+            (const char *)job->body,
+            job->body_len,
+            (const char *)job->remote_addr,
+            job->remote_addr_len,
+            out_req
+        );
+    }
+}
+
+static inline void job_append_gateway_headers(BloodWorkerCtx *w, PhpJob *job) {
+    BloodPhpPool *p = w->pool;
+    if (__builtin_expect(atomic_load_explicit(&p->gateway_mode, memory_order_relaxed) == 0, 1)) return;
+    uint64_t infl = oxide_blood_php_in_flight((uint64_t)(uintptr_t)p);
+    uint64_t workers = atomic_load_explicit(&p->active_workers, memory_order_relaxed);
+    uint64_t peak = 0;
+    for (uint32_t i = 0; i < p->num_workers; i++) {
+        uint64_t pm = atomic_load_explicit(&p->ctxs[i].peak_memory_bytes, memory_order_relaxed);
+        if (pm > peak) peak = pm;
+    }
+    uint64_t mb_x10 = (peak * 10ULL) / (1024ULL * 1024ULL);
+    int draining = atomic_load_explicit(&p->closing, memory_order_relaxed) ? 1 : 0;
+    char lbuf[160];
+    int ln;
+    if (draining) {
+        ln = snprintf(lbuf, sizeof(lbuf),
+                      "X-Oxide-Load: in_flight=%llu;workers=%llu;mem_mb=%llu.%llu;draining=1\r\nX-Oxide-Draining: 1\r\n",
+                      (unsigned long long)infl, (unsigned long long)workers,
+                      (unsigned long long)(mb_x10 / 10ULL), (unsigned long long)(mb_x10 % 10ULL));
+    } else {
+        ln = snprintf(lbuf, sizeof(lbuf),
+                      "X-Oxide-Load: in_flight=%llu;workers=%llu;mem_mb=%llu.%llu\r\n",
+                      (unsigned long long)infl, (unsigned long long)workers,
+                      (unsigned long long)(mb_x10 / 10ULL), (unsigned long long)(mb_x10 % 10ULL));
+    }
+    if (ln > 0) job_append_hdr_raw(job, lbuf, (size_t)ln);
+}
+
+static int cb_next_request(void *ctx, int needs_laravel_hydration, RuntimeCRequest *out_req) {
+    BloodWorkerCtx *w = (BloodWorkerCtx *)ctx;
+
+    if (__builtin_expect(!w->ready_signaled, 0)) {
+        signal_worker_ready(w);
+    }
+
+    if (__builtin_expect(w->current_job != NULL, 0)) {
+        finish_current_job(w, -1);
+    }
+
+    PhpJob *job = worker_dequeue_job(w);
+    if (__builtin_expect(!job, 0)) {
+        return 0;
+    }
+
+    w->current_job = job;
+    w->active_sync_result = NULL;
+    w->response_sent = 0;
+    w->request_counted = 0;
+
+    populate_job_to_creq(w, job, needs_laravel_hydration, out_req);
+    return 1;
+}
+
+static void cb_send_response(
+    void *ctx,
+    uint16_t status,
+    const RuntimeHeader *headers,
+    size_t headers_len,
+    const uint8_t *body,
+    size_t body_len
+) {
+    BloodWorkerCtx *w = (BloodWorkerCtx *)ctx;
+    PhpJob *job = w->current_job;
+    if (!job) return;
+
+    w->response_sent = 1;
+    w->request_counted = 1;
+    w->php_requests_local++;
+    atomic_store_explicit(&w->php_requests, w->php_requests_local, memory_order_relaxed);
+
+    if (__builtin_expect(job->is_async != 0, 1)) {
+        int gw = atomic_load_explicit(&w->pool->gateway_mode, memory_order_relaxed);
+        job->resp_status = status;
+        job->resp_is_stream = 0;
+        job->resp_did_compress = 0;
+        bool has_ce = job_set_headers(job, headers, headers_len, gw);
+        job_append_gateway_headers(w, job);
+
+        bool compressed = false;
+        if (__builtin_expect(job->enc_flag != OXIDE_ENC_NONE && !has_ce && body && body_len >= COMPRESS_MIN_BYTES, 0)) {
+            const char *ct_ptr = job->resp_ct_heap ? job->resp_ct_heap : job->resp_ct_inline;
+            if (is_compressible_ct(ct_ptr, job->resp_ct_len)) {
+                size_t csz = worker_try_compress(w, job->enc_flag, body, body_len);
+                if (csz > 0) {
+                    job_append_body_raw(job, w->comp_scratch, csz);
+                    if (job->enc_flag == OXIDE_ENC_ZSTD) {
+                        static const char h[] = "content-encoding: zstd\r\nvary: Accept-Encoding\r\n";
+                        job_append_hdr_raw(job, h, sizeof(h) - 1);
+                    } else {
+                        static const char h[] = "content-encoding: gzip\r\nvary: Accept-Encoding\r\n";
+                        job_append_hdr_raw(job, h, sizeof(h) - 1);
+                    }
+                    job->resp_did_compress = (uint8_t)job->enc_flag;
+                    w->compressed_local++;
+                    atomic_store_explicit(&w->compressed_responses, w->compressed_local, memory_order_relaxed);
+                    compressed = true;
+                }
+            }
+        }
+        if (!compressed && body && body_len > 0) {
+            job_append_body_raw(job, body, body_len);
+        }
+        finish_current_job(w, 1);
+        return;
+    }
+
+    PhpResultBuf *r = (PhpResultBuf *)calloc(1, sizeof(PhpResultBuf));
+    if (r) {
+        r->status = status;
+        r->is_stream = 0;
+        sync_buf_set_headers(r, headers, headers_len);
+        if (body && body_len > 0) {
+            r->body = (uint8_t *)malloc(body_len);
+            if (r->body) {
+                memcpy(r->body, body, body_len);
+                r->body_len = body_len;
+                r->body_cap = body_len;
+            }
+        }
+    }
+    w->active_sync_result = r;
+    finish_current_job(w, r ? 1 : -1);
+}
+
+static int cb_start_stream(
+    void *ctx,
+    uint16_t status,
+    const RuntimeHeader *headers,
+    size_t headers_len
+) {
+    BloodWorkerCtx *w = (BloodWorkerCtx *)ctx;
+    PhpJob *job = w->current_job;
+    if (!job) return 0;
+
+    w->response_sent = 1;
+    if (job->is_async) {
+        int gw = atomic_load_explicit(&w->pool->gateway_mode, memory_order_relaxed);
+        job->resp_status = status;
+        job->resp_is_stream = 1;
+        job->resp_did_compress = 0;
+        (void)job_set_headers(job, headers, headers_len, gw);
+        job_append_gateway_headers(w, job);
+        return 1;
+    }
+
+    PhpResultBuf *r = (PhpResultBuf *)calloc(1, sizeof(PhpResultBuf));
+    if (!r) return 0;
+    r->status = status;
+    r->is_stream = 1;
+    sync_buf_set_headers(r, headers, headers_len);
+    w->active_sync_result = r;
+    return 1;
+}
+
+static int cb_send_chunk(void *ctx, const uint8_t *chunk, size_t chunk_len) {
+    BloodWorkerCtx *w = (BloodWorkerCtx *)ctx;
+    PhpJob *job = w->current_job;
+    if (!job) return 0;
+
+    if (job->is_async) {
+        if (chunk && chunk_len > 0) job_append_body_raw(job, chunk, chunk_len);
+        return 1;
+    }
+    if (!w->active_sync_result) return 0;
+    if (chunk && chunk_len > 0) {
+        sync_buf_append_bytes(
+            &w->active_sync_result->body,
+            &w->active_sync_result->body_len,
+            &w->active_sync_result->body_cap,
+            chunk,
+            chunk_len
+        );
+    }
+    return 1;
+}
+
+static void cb_finish_stream(void *ctx) {
+    BloodWorkerCtx *w = (BloodWorkerCtx *)ctx;
+    if (!w->request_counted) {
+        w->request_counted = 1;
+        w->php_requests_local++;
+        atomic_store_explicit(&w->php_requests, w->php_requests_local, memory_order_relaxed);
+    }
+    if (w->current_job && w->current_job->is_async) {
+        finish_current_job(w, 1);
+    } else {
+        finish_current_job(w, w->active_sync_result ? 1 : -1);
+    }
+}
+
+static int cb_after_request(void *ctx, size_t memory_bytes) {
+    BloodWorkerCtx *w = (BloodWorkerCtx *)ctx;
+    BloodPhpPool *p = w->pool;
+
+    if (__builtin_expect(!w->response_sent && w->current_job != NULL, 0)) {
+        if (w->current_job->is_async) {
+            w->current_job->resp_status = 500;
+            const char *msg = "PHP worker returned no response";
+            job_append_body_raw(w->current_job, (const uint8_t *)msg, strlen(msg));
+            finish_current_job(w, 1);
+        } else {
+            PhpResultBuf *r = (PhpResultBuf *)calloc(1, sizeof(PhpResultBuf));
+            if (r) {
+                r->status = 500;
+                const char *msg = "PHP worker returned no response";
+                r->body_len = strlen(msg);
+                r->body = (uint8_t *)malloc(r->body_len);
+                if (r->body) memcpy(r->body, msg, r->body_len);
+            }
+            w->active_sync_result = r;
+            finish_current_job(w, r ? 1 : -1);
+        }
+    }
+
+    if (__builtin_expect(!w->request_counted, 0)) {
+        w->request_counted = 1;
+        w->php_requests_local++;
+        atomic_store_explicit(&w->php_requests, w->php_requests_local, memory_order_relaxed);
+    }
+
+    if (__builtin_expect(w->hydration_inited && w->hydration.staged_len > 0, 0)) {
+        oxide_hydration_cleanup_files(&w->hydration);
+    }
+
+    uint64_t mem64 = (uint64_t)memory_bytes;
+    atomic_store_explicit(&w->current_memory_bytes, mem64, memory_order_relaxed);
+    if (__builtin_expect(mem64 > w->peak_mem_local, 0)) {
+        w->peak_mem_local = mem64;
+        atomic_store_explicit(&w->peak_memory_bytes, mem64, memory_order_relaxed);
+    }
+
+    w->requests_on_worker++;
+    int flags = RUNTIME_AFTER_CONTINUE;
+
+    if (__builtin_expect(
+            (p->max_requests > 0 && w->requests_on_worker >= p->max_requests) ||
+            (p->max_memory_bytes > 0 && mem64 >= p->max_memory_bytes),
+            0)) {
+        w->requests_on_worker = 0;
+        w->recycles_local++;
+        atomic_store_explicit(&w->worker_recycles, w->recycles_local, memory_order_relaxed);
+        flags |= RUNTIME_AFTER_RECYCLE;
+    } else if (__builtin_expect(p->gc_interval > 0 && (w->requests_on_worker % p->gc_interval) == 0, 0)) {
+        w->gc_runs_local++;
+        atomic_store_explicit(&w->gc_runs, w->gc_runs_local, memory_order_relaxed);
+        flags |= RUNTIME_AFTER_GC;
+    }
+
+    return flags;
+}
+
+static void cb_log_message(void *ctx, const char *message, size_t len) {
+    (void)ctx;
+    if (message && len > 0) {
+        fprintf(stderr, "[php] %.*s\n", (int)len, message);
+    }
+}
+
+/* ---------------- Fiber Async Event Loop + Async I/O Callbacks ---------------- */
+
+static OxideAsyncIoEngine *pool_ensure_async_io(BloodPhpPool *p) {
+    OxideAsyncIoEngine *eng = p->async_io;
+    if (__builtin_expect(eng != NULL, 1)) return eng;
+    pthread_mutex_lock(&p->async_io_mu);
+    if (!p->async_io) {
+        p->async_io = oxide_async_io_create();
+    }
+    eng = p->async_io;
+    pthread_mutex_unlock(&p->async_io_mu);
+    return eng;
+}
+
+static void worker_deliver_io_completion(void *worker_ctx, OxideIoCompletion *comp) {
+    BloodWorkerCtx *w = (BloodWorkerCtx *)worker_ctx;
+    if (!w || !comp) { oxide_io_completion_free(comp); return; }
+    comp->next = NULL;
+    pthread_mutex_lock(&w->io_mu);
+    if (w->io_tail) w->io_tail->next = comp;
+    else w->io_head = comp;
+    w->io_tail = comp;
+    pthread_mutex_unlock(&w->io_mu);
+
+    ShardState *home_st = &w->pool->shards[w->home_shard];
+    pthread_mutex_lock(&home_st->sub_mu);
+    pthread_cond_broadcast(&home_st->sub_cv);
+    pthread_mutex_unlock(&home_st->sub_mu);
+}
+
+static int emit_io_comp_to_event(BloodWorkerCtx *w, OxideIoCompletion *comp, RuntimeEvent *out_ev) {
+    oxide_io_completion_free(w->last_io_comp);
+    w->last_io_comp = comp;
+    if (w->pending_io_ops > 0) w->pending_io_ops--;
+
+    memset(out_ev, 0, sizeof(*out_ev));
+    out_ev->event_type = RUNTIME_EVENT_IO_DONE;
+    out_ev->id = comp->op_id;
+    out_ev->io_kind = comp->io_kind;
+    out_ev->io_ok = comp->io_ok;
+    out_ev->http_status = comp->http_status;
+    out_ev->http_headers = comp->http_headers;
+    out_ev->http_headers_len = comp->http_headers_len;
+    out_ev->io_body = comp->body;
+    out_ev->io_body_len = comp->body_len;
+    out_ev->io_error = comp->error;
+    out_ev->io_error_len = comp->error_len;
+    return RUNTIME_EVENT_IO_DONE;
+}
+
+static OxideIoCompletion *worker_try_pop_io(BloodWorkerCtx *w) {
+    pthread_mutex_lock(&w->io_mu);
+    OxideIoCompletion *c = w->io_head;
+    if (c) {
+        w->io_head = c->next;
+        if (!w->io_head) w->io_tail = NULL;
+        c->next = NULL;
+    }
+    pthread_mutex_unlock(&w->io_mu);
+    return c;
+}
+
+static int emit_fiber_request(
+    BloodWorkerCtx *w,
+    PhpJob *job,
+    int needs_laravel_hydration,
+    RuntimeEvent *out_ev,
+    RuntimeCRequest *out_req
+) {
+    uint64_t req_id = ++w->next_fiber_req_id;
+    int slot = -1;
+    for (int i = 0; i < MAX_WORKER_FIBERS; i++) {
+        if (!w->fiber_jobs[i]) { slot = i; break; }
+    }
+    if (slot < 0) {
+        job->resp_status = 503;
+        const char *msg = "Worker fiber table full";
+        job_append_body_raw(job, (const uint8_t *)msg, strlen(msg));
+        publish_async_completion(w, job);
+        return -1;
+    }
+    w->fiber_jobs[slot] = job;
+    w->fiber_req_ids[slot] = req_id;
+    populate_job_to_creq(w, job, needs_laravel_hydration, out_req);
+    memset(out_ev, 0, sizeof(*out_ev));
+    out_ev->event_type = RUNTIME_EVENT_REQUEST;
+    out_ev->id = req_id;
+    return RUNTIME_EVENT_REQUEST;
+}
+
+static int cb_poll_event(
+    void *ctx,
+    uint32_t active_fibers,
+    uint32_t max_fibers,
+    int needs_laravel_hydration,
+    RuntimeEvent *out_event,
+    RuntimeCRequest *out_req
+) {
+    BloodWorkerCtx *w = (BloodWorkerCtx *)ctx;
+    if (__builtin_expect(!w->ready_signaled, 0)) {
+        signal_worker_ready(w);
+    }
+
+    BloodPhpPool *p = w->pool;
+    uint32_t home = w->home_shard;
+    uint32_t nshards = p->num_shards;
+    ShardState *home_st = &p->shards[home];
+
+    for (;;) {
+        /* 1. Always prioritize ready async I/O completions */
+        OxideIoCompletion *comp = worker_try_pop_io(w);
+        if (comp) {
+            return emit_io_comp_to_event(w, comp, out_event);
+        }
+
+        int closing = atomic_load_explicit(&p->closing, memory_order_acquire);
+
+        /* 2. If room for new Fibers and not closing, try lock-free request pop */
+        if (!closing && active_fibers < max_fibers) {
+            PhpJob *job = try_pop_shard(home_st);
+            if (!job) {
+                for (uint32_t off = 1; off < nshards; off++) {
+                    job = try_pop_shard(&p->shards[(home + off) % nshards]);
+                    if (job) break;
+                }
+            }
+            if (job) {
+                int rc = emit_fiber_request(w, job, needs_laravel_hydration, out_event, out_req);
+                if (rc >= 0) return rc;
+                continue;
+            }
+        }
+
+        /* 3. Shutdown check once active fibers or pending IO drain */
+        if (closing && (active_fibers == 0 || w->pending_io_ops == 0)) {
+            out_event->event_type = RUNTIME_EVENT_SHUTDOWN;
+            return RUNTIME_EVENT_SHUTDOWN;
+        }
+        if (active_fibers >= max_fibers && w->pending_io_ops == 0) {
+            out_event->event_type = RUNTIME_EVENT_SHUTDOWN;
+            return RUNTIME_EVENT_SHUTDOWN;
+        }
+
+        /* 4. Sleep on home_st->sub_cv until either a new HTTP job OR an I/O completion arrives */
+        pthread_mutex_lock(&home_st->sub_mu);
+        atomic_fetch_add_explicit(&home_st->sub_waiters, 1, memory_order_seq_cst);
+        for (;;) {
+            comp = worker_try_pop_io(w);
+            if (comp) {
+                atomic_fetch_sub_explicit(&home_st->sub_waiters, 1, memory_order_relaxed);
+                pthread_mutex_unlock(&home_st->sub_mu);
+                return emit_io_comp_to_event(w, comp, out_event);
+            }
+            closing = atomic_load_explicit(&p->closing, memory_order_acquire);
+            if (!closing && active_fibers < max_fibers) {
+                PhpJob *job = try_pop_shard(home_st);
+                if (!job) {
+                    for (uint32_t off = 1; off < nshards; off++) {
+                        job = try_pop_shard(&p->shards[(home + off) % nshards]);
+                        if (job) break;
+                    }
+                }
+                if (job) {
+                    atomic_fetch_sub_explicit(&home_st->sub_waiters, 1, memory_order_relaxed);
+                    pthread_mutex_unlock(&home_st->sub_mu);
+                    int rc = emit_fiber_request(w, job, needs_laravel_hydration, out_event, out_req);
+                    if (rc >= 0) return rc;
+                    break;
+                }
+            }
+            if (closing && (active_fibers == 0 || w->pending_io_ops == 0)) {
+                atomic_fetch_sub_explicit(&home_st->sub_waiters, 1, memory_order_relaxed);
+                pthread_mutex_unlock(&home_st->sub_mu);
+                out_event->event_type = RUNTIME_EVENT_SHUTDOWN;
+                return RUNTIME_EVENT_SHUTDOWN;
+            }
+            pthread_cond_wait(&home_st->sub_cv, &home_st->sub_mu);
+        }
+    }
+}
+
+static int cb_finish_request(
+    void *ctx,
+    uint64_t req_id,
+    uint16_t status,
+    const RuntimeHeader *headers,
+    size_t headers_len,
+    const uint8_t *body,
+    size_t body_len,
+    size_t memory_bytes
+) {
+    BloodWorkerCtx *w = (BloodWorkerCtx *)ctx;
+    PhpJob *job = NULL;
+    for (int i = 0; i < MAX_WORKER_FIBERS; i++) {
+        if (w->fiber_jobs[i] && w->fiber_req_ids[i] == req_id) {
+            job = w->fiber_jobs[i];
+            w->fiber_jobs[i] = NULL;
+            w->fiber_req_ids[i] = 0;
+            break;
+        }
+    }
+
+    if (job) {
+        w->php_requests_local++;
+        atomic_store_explicit(&w->php_requests, w->php_requests_local, memory_order_relaxed);
+        if (job->is_async) {
+            int gw = atomic_load_explicit(&w->pool->gateway_mode, memory_order_relaxed);
+            job->resp_status = status;
+            job->resp_is_stream = 0;
+            job->resp_did_compress = 0;
+            bool has_ce = job_set_headers(job, headers, headers_len, gw);
+            job_append_gateway_headers(w, job);
+            bool compressed = false;
+            if (job->enc_flag != OXIDE_ENC_NONE && !has_ce && body && body_len >= COMPRESS_MIN_BYTES) {
+                const char *ct_ptr = job->resp_ct_heap ? job->resp_ct_heap : job->resp_ct_inline;
+                if (is_compressible_ct(ct_ptr, job->resp_ct_len)) {
+                    size_t csz = worker_try_compress(w, job->enc_flag, body, body_len);
+                    if (csz > 0) {
+                        job_append_body_raw(job, w->comp_scratch, csz);
+                        if (job->enc_flag == OXIDE_ENC_ZSTD) {
+                            static const char h[] = "content-encoding: zstd\r\nvary: Accept-Encoding\r\n";
+                            job_append_hdr_raw(job, h, sizeof(h) - 1);
+                        } else {
+                            static const char h[] = "content-encoding: gzip\r\nvary: Accept-Encoding\r\n";
+                            job_append_hdr_raw(job, h, sizeof(h) - 1);
+                        }
+                        job->resp_did_compress = (uint8_t)job->enc_flag;
+                        w->compressed_local++;
+                        atomic_store_explicit(&w->compressed_responses, w->compressed_local, memory_order_relaxed);
+                        compressed = true;
+                    }
+                }
+            }
+            if (!compressed && body && body_len > 0) {
+                job_append_body_raw(job, body, body_len);
+            }
+            publish_async_completion(w, job);
+        } else {
+            PhpResultBuf *r = (PhpResultBuf *)calloc(1, sizeof(PhpResultBuf));
+            if (r) {
+                r->status = status;
+                sync_buf_set_headers(r, headers, headers_len);
+                if (body && body_len > 0) {
+                    r->body = (uint8_t *)malloc(body_len);
+                    if (r->body) { memcpy(r->body, body, body_len); r->body_len = body_len; r->body_cap = body_len; }
+                }
+            }
+            pthread_mutex_lock(&job->done_mu);
+            job->sync_result = r;
+            job->done = r ? 1 : -1;
+            pthread_cond_signal(&job->done_cv);
+            pthread_mutex_unlock(&job->done_mu);
+        }
+    }
+
+    w->request_counted = 1;
+    w->response_sent = 1;
+    return cb_after_request(ctx, memory_bytes);
+}
+
+static uint64_t cb_submit_sleep(void *ctx, uint64_t delay_ms) {
+    BloodWorkerCtx *w = (BloodWorkerCtx *)ctx;
+    if (w->pending_io_ops >= OXIDE_MAX_PENDING_IO_OPS) return 0;
+    OxideAsyncIoEngine *eng = pool_ensure_async_io(w->pool);
+    if (!eng) return 0;
+    uint64_t op_id = ++w->next_op_id;
+    if (op_id == 0) op_id = ++w->next_op_id;
+    w->pending_io_ops++;
+    atomic_fetch_add_explicit(&w->async_io_ops, 1, memory_order_relaxed);
+    if (!oxide_async_io_submit_sleep(eng, w, worker_deliver_io_completion, op_id, delay_ms)) {
+        w->pending_io_ops--;
+        return 0;
+    }
+    return op_id;
+}
+
+static uint64_t cb_submit_http(
+    void *ctx,
+    const char *method,
+    size_t method_len,
+    const char *url,
+    size_t url_len,
+    const RuntimeHeader *headers,
+    size_t headers_len,
+    const uint8_t *body,
+    size_t body_len
+) {
+    BloodWorkerCtx *w = (BloodWorkerCtx *)ctx;
+    if (w->pending_io_ops >= OXIDE_MAX_PENDING_IO_OPS) return 0;
+    OxideAsyncIoEngine *eng = pool_ensure_async_io(w->pool);
+    if (!eng) return 0;
+    uint64_t op_id = ++w->next_op_id;
+    if (op_id == 0) op_id = ++w->next_op_id;
+    w->pending_io_ops++;
+    atomic_fetch_add_explicit(&w->async_io_ops, 1, memory_order_relaxed);
+    if (!oxide_async_io_submit_http(eng, w, worker_deliver_io_completion, op_id,
+                                    method, method_len, url, url_len, headers, headers_len, body, body_len)) {
+        w->pending_io_ops--;
+        return 0;
+    }
+    return op_id;
+}
+
+static uint64_t cb_submit_redis(
+    void *ctx,
+    const char *url,
+    size_t url_len,
+    const RuntimeHeader *args,
+    size_t args_len
+) {
+    BloodWorkerCtx *w = (BloodWorkerCtx *)ctx;
+    if (!args || args_len == 0 || w->pending_io_ops >= OXIDE_MAX_PENDING_IO_OPS) return 0;
+    OxideAsyncIoEngine *eng = pool_ensure_async_io(w->pool);
+    if (!eng) return 0;
+    uint64_t op_id = ++w->next_op_id;
+    if (op_id == 0) op_id = ++w->next_op_id;
+    w->pending_io_ops++;
+    atomic_fetch_add_explicit(&w->async_io_ops, 1, memory_order_relaxed);
+    if (!oxide_async_io_submit_redis(eng, w, worker_deliver_io_completion, op_id, url, url_len, args, args_len)) {
+        w->pending_io_ops--;
+        return 0;
+    }
+    return op_id;
+}
+
+/* ---------------- AMQP Consumer & Publisher SAPI Callbacks ---------------- */
+
+static int cb_next_amqp_delivery(void *ctx, RuntimeCAmqpDelivery *out_delivery) {
+    BloodWorkerCtx *w = (BloodWorkerCtx *)ctx;
+    if (__builtin_expect(!w->ready_signaled, 0)) {
+        signal_worker_ready(w);
+    }
+    if (w->current_amqp_job) {
+        oxide_amqp_consumer_finish_job(w->pool->amqp_cons, w->current_amqp_job, RUNTIME_AMQP_ERROR, NULL, 0);
+        w->current_amqp_job = NULL;
+    }
+    if (!w->pool->amqp_cons) return 0;
+    OxideAmqpJob *job = oxide_amqp_consumer_pop_job(w->pool->amqp_cons, out_delivery);
+    if (!job) return 0;
+    w->current_amqp_job = job;
+    w->amqp_outcome_sent = 0;
+    w->request_counted = 0;
+    return 1;
+}
+
+static void cb_finish_amqp_delivery(
+    void *ctx,
+    int outcome,
+    const char *error_msg,
+    size_t error_len
+) {
+    BloodWorkerCtx *w = (BloodWorkerCtx *)ctx;
+    if (w->amqp_outcome_sent) return;
+    w->amqp_outcome_sent = 1;
+    w->request_counted = 1;
+    w->php_requests_local++;
+    atomic_store_explicit(&w->php_requests, w->php_requests_local, memory_order_relaxed);
+    if (w->current_amqp_job) {
+        OxideAmqpJob *job = w->current_amqp_job;
+        w->current_amqp_job = NULL;
+        oxide_amqp_consumer_finish_job(w->pool->amqp_cons, job, outcome, error_msg, error_len);
+    }
+}
+
+static int cb_publish_amqp(
+    void *ctx,
+    const RuntimeCAmqpPublish *req,
+    char *err_buf,
+    size_t err_buf_cap,
+    size_t *out_err_len
+) {
+    BloodWorkerCtx *w = (BloodWorkerCtx *)ctx;
+    if (!w || !w->pool || !w->pool->amqp_pub) {
+        const char *msg = "AMQP publisher is not configured (set OXIDE_AMQP_URL)";
+        size_t n = strlen(msg);
+        if (err_buf && err_buf_cap > 0) {
+            size_t cp = n < err_buf_cap - 1 ? n : err_buf_cap - 1;
+            memcpy(err_buf, msg, cp);
+            err_buf[cp] = '\0';
+            if (out_err_len) *out_err_len = cp;
+        } else if (out_err_len) {
+            *out_err_len = 0;
+        }
+        return 0;
+    }
+    return oxide_amqp_publisher_publish(w->pool->amqp_pub, req, err_buf, err_buf_cap, out_err_len);
+}
+
+/* ---------------- Public C ABI for Blood `extern service` ---------------- */
+
+uint64_t oxide_blood_php_version(uint8_t *out_buf, size_t out_cap) {
+    const char *ver = runtime_php_version();
+    if (!ver) ver = "unknown";
+    size_t n = strlen(ver);
+    if (out_buf && out_cap > 0) {
+        size_t cp = n < out_cap ? n : out_cap;
+        memcpy(out_buf, ver, cp);
+        return (uint64_t)cp;
+    }
+    return (uint64_t)n;
+}
+
+uint64_t oxide_blood_php_pool_create(
+    const uint8_t *script_path,
+    size_t script_path_len,
+    const uint8_t *ini_entries,
+    size_t ini_entries_len,
+    uint32_t workers,
+    uint32_t num_shards,
+    uint64_t max_requests,
+    uint64_t max_memory_mb,
+    uint64_t gc_interval,
+    uint64_t request_timeout_secs,
+    int32_t expose_errors
+) {
+    if (!script_path || script_path_len == 0) return 0;
+    if (workers == 0) workers = 1;
+    if (num_shards == 0) num_shards = 1;
+    if (num_shards > MAX_SHARDS) num_shards = MAX_SHARDS;
+
+    char *script_c = (char *)malloc(script_path_len + 1);
+    if (!script_c) return 0;
+    memcpy(script_c, script_path, script_path_len);
+    script_c[script_path_len] = '\0';
+
+    const char *default_ini =
+        "html_errors=0\n"
+        "implicit_flush=0\n"
+        "max_execution_time=0\n"
+        "display_errors=0\n"
+        "log_errors=1\n";
+    char *ini_c = NULL;
+    if (ini_entries && ini_entries_len > 0) {
+        ini_c = (char *)malloc(ini_entries_len + 1);
+        if (!ini_c) { free(script_c); return 0; }
+        memcpy(ini_c, ini_entries, ini_entries_len);
+        ini_c[ini_entries_len] = '\0';
+    }
+
+    int init_rc = runtime_php_init((int)workers, ini_c ? ini_c : default_ini);
+    free(ini_c);
+    if (init_rc != 0) {
+        free(script_c);
+        return 0;
+    }
+
+    BloodPhpPool *p = NULL;
+    if (posix_memalign((void **)&p, 128, sizeof(BloodPhpPool)) != 0 || !p) {
+        free(script_c);
+        runtime_php_shutdown();
+        return 0;
+    }
+    memset(p, 0, sizeof(*p));
+
+    p->script_path = script_c;
+    p->num_workers = workers;
+    p->num_shards = num_shards;
+    p->max_requests = max_requests;
+    p->max_memory_bytes = max_memory_mb * 1024ULL * 1024ULL;
+    p->gc_interval = gc_interval;
+    p->worker_opts.request_timeout_secs = request_timeout_secs;
+    p->worker_opts.expose_errors = expose_errors ? 1 : 0;
+
+    if (posix_memalign((void **)&p->shards, 128, sizeof(ShardState) * num_shards) != 0 || !p->shards) {
+        free(p->script_path);
+        free(p);
+        runtime_php_shutdown();
+        return 0;
+    }
+    memset(p->shards, 0, sizeof(ShardState) * num_shards);
+
+    if (posix_memalign((void **)&p->ctxs, 128, sizeof(BloodWorkerCtx) * workers) != 0 || !p->ctxs) {
+        free(p->shards);
+        free(p->script_path);
+        free(p);
+        runtime_php_shutdown();
+        return 0;
+    }
+    memset(p->ctxs, 0, sizeof(BloodWorkerCtx) * workers);
+    p->threads = (pthread_t *)calloc(workers, sizeof(pthread_t));
+
+    for (uint32_t s = 0; s < num_shards; s++) {
+        ShardState *st = &p->shards[s];
+        pthread_mutex_init(&st->sub_mu, NULL);
+        pthread_cond_init(&st->sub_cv, NULL);
+        atomic_store_explicit(&st->reactor_armed, 0, memory_order_relaxed);
+        for (uint32_t i = 0; i < SHARD_SLAB_JOBS; i++) {
+            atomic_store_explicit(&st->sub_slots[i].seq, i, memory_order_relaxed);
+            atomic_store_explicit(&st->done_slots[i].seq, i, memory_order_relaxed);
+        }
+        st->slab = (PhpJob *)calloc(SHARD_SLAB_JOBS, sizeof(PhpJob));
+        if (st->slab) {
+            for (uint32_t i = 0; i < SHARD_SLAB_JOBS; i++) {
+                st->slab[i].is_async = 1;
+                st->slab[i].shard_idx = s;
+                st->slab[i].next_free = (i + 1 < SHARD_SLAB_JOBS) ? &st->slab[i + 1] : NULL;
+            }
+            st->free_head = &st->slab[0];
+        }
+    }
+
+    for (uint32_t i = 0; i < workers; i++) {
+        p->ctxs[i].pool = p;
+        p->ctxs[i].worker_id = i;
+        p->ctxs[i].home_shard = i % num_shards;
+        pthread_mutex_init(&p->ctxs[i].io_mu, NULL);
+    }
+
+    pthread_mutex_init(&p->ready_mu, NULL);
+    pthread_cond_init(&p->ready_cv, NULL);
+    pthread_mutex_init(&p->async_io_mu, NULL);
+
+    return (uint64_t)(uintptr_t)p;
+}
+
+void oxide_blood_php_set_gateway_mode(uint64_t pool_handle, int32_t enabled) {
+    if (!pool_handle) return;
+    BloodPhpPool *p = (BloodPhpPool *)(uintptr_t)pool_handle;
+    atomic_store_explicit(&p->gateway_mode, enabled ? 1 : 0, memory_order_release);
+}
+
+static void *php_worker_thread_main(void *arg) {
+    BloodWorkerCtx *w = (BloodWorkerCtx *)arg;
+    BloodPhpPool *p = w->pool;
+
+    atomic_fetch_add_explicit(&p->active_workers, 1, memory_order_relaxed);
+
+    RuntimeRustCallbacks cbs;
+    memset(&cbs, 0, sizeof(cbs));
+    cbs.next_request = cb_next_request;
+    cbs.send_response = cb_send_response;
+    cbs.start_stream = cb_start_stream;
+    cbs.send_chunk = cb_send_chunk;
+    cbs.finish_stream = cb_finish_stream;
+    cbs.after_request = cb_after_request;
+    cbs.log_message = cb_log_message;
+    cbs.poll_event = cb_poll_event;
+    cbs.finish_request = cb_finish_request;
+    cbs.submit_sleep = cb_submit_sleep;
+    cbs.submit_http = cb_submit_http;
+    cbs.submit_redis = cb_submit_redis;
+    cbs.next_amqp_delivery = cb_next_amqp_delivery;
+    cbs.finish_amqp_delivery = cb_finish_amqp_delivery;
+    cbs.publish_amqp = cb_publish_amqp;
+
+    int rapid_crashes = 0;
+    for (;;) {
+        struct timespec t0;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+
+        int rc = runtime_php_run_worker(p->script_path, w, &cbs, &p->worker_opts);
+
+        if (!w->ready_signaled) {
+            pthread_mutex_lock(&p->ready_mu);
+            p->failed_count++;
+            pthread_cond_broadcast(&p->ready_cv);
+            pthread_mutex_unlock(&p->ready_mu);
+            break;
+        }
+
+        if (w->current_job) finish_current_job(w, -1);
+        if (w->current_amqp_job) {
+            oxide_amqp_consumer_finish_job(p->amqp_cons, w->current_amqp_job, RUNTIME_AMQP_ERROR, NULL, 0);
+            w->current_amqp_job = NULL;
+        }
+        for (int fi = 0; fi < MAX_WORKER_FIBERS; fi++) {
+            if (w->fiber_jobs[fi]) {
+                PhpJob *fj = w->fiber_jobs[fi];
+                w->fiber_jobs[fi] = NULL;
+                w->fiber_req_ids[fi] = 0;
+                if (fj->is_async) {
+                    fj->resp_status = 500;
+                    const char *msg = "PHP worker exited with active Fiber";
+                    job_append_body_raw(fj, (const uint8_t *)msg, strlen(msg));
+                    publish_async_completion(w, fj);
+                }
+            }
+        }
+        if (w->hydration_inited) {
+            oxide_hydration_cleanup_files(&w->hydration);
+        }
+        w->requests_on_worker = 0;
+        atomic_store_explicit(&w->current_memory_bytes, 0, memory_order_relaxed);
+
+        if (atomic_load_explicit(&p->closing, memory_order_acquire) || rc == 0) {
+            break;
+        }
+
+        atomic_fetch_add_explicit(&w->worker_restarts, 1, memory_order_relaxed);
+        struct timespec t1;
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        if ((t1.tv_sec - t0.tv_sec) >= 10) rapid_crashes = 0;
+        else rapid_crashes++;
+        if (rapid_crashes > 5) break;
+        usleep(100000);
+    }
+
+    if (w->hydration_inited) {
+        oxide_hydration_destroy(&w->hydration);
+        w->hydration_inited = 0;
+    }
+    oxide_io_completion_free(w->last_io_comp);
+    w->last_io_comp = NULL;
+    pthread_mutex_lock(&w->io_mu);
+    while (w->io_head) {
+        OxideIoCompletion *c = w->io_head;
+        w->io_head = c->next;
+        oxide_io_completion_free(c);
+    }
+    w->io_tail = NULL;
+    pthread_mutex_unlock(&w->io_mu);
+
+    if (w->zstd_cctx) { ZSTD_freeCCtx(w->zstd_cctx); w->zstd_cctx = NULL; }
+    if (w->gz_inited) { deflateEnd(&w->gz_stream); w->gz_inited = 0; }
+    free(w->comp_scratch);
+    w->comp_scratch = NULL;
+    w->comp_scratch_cap = 0;
+    w->wake_cb = NULL;
+    w->wake_ctx = NULL;
+
+    atomic_store_explicit(&w->current_memory_bytes, 0, memory_order_relaxed);
+    atomic_fetch_sub_explicit(&p->active_workers, 1, memory_order_release);
+    return NULL;
+}
+
+int32_t oxide_blood_php_run_pool(
+    uint64_t pool_handle,
+    oxide_blood_wake_fn wake_cb,
+    void *wake_ctx
+) {
+    if (!pool_handle) return -1;
+    BloodPhpPool *p = (BloodPhpPool *)(uintptr_t)pool_handle;
+
+    for (uint32_t i = 0; i < p->num_workers; i++) {
+        p->ctxs[i].wake_cb = wake_cb;
+        p->ctxs[i].wake_ctx = wake_ctx;
+        if (pthread_create(&p->threads[i], NULL, php_worker_thread_main, &p->ctxs[i]) != 0) {
+            pthread_mutex_lock(&p->ready_mu);
+            p->failed_count++;
+            pthread_cond_broadcast(&p->ready_cv);
+            pthread_mutex_unlock(&p->ready_mu);
+        }
+    }
+
+    for (uint32_t i = 0; i < p->num_workers; i++) {
+        if (p->threads[i]) {
+            pthread_join(p->threads[i], NULL);
+            p->threads[i] = 0;
+        }
+    }
+    return 0;
+}
+
+int32_t oxide_blood_php_wait_ready(uint64_t pool_handle, uint64_t timeout_secs) {
+    if (!pool_handle) return -1;
+    BloodPhpPool *p = (BloodPhpPool *)(uintptr_t)pool_handle;
+
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += (time_t)(timeout_secs > 0 ? timeout_secs : 30);
+
+    pthread_mutex_lock(&p->ready_mu);
+    while ((p->ready_count + p->failed_count) < p->num_workers &&
+           !atomic_load_explicit(&p->closing, memory_order_acquire)) {
+        if (pthread_cond_timedwait(&p->ready_cv, &p->ready_mu, &deadline) == ETIMEDOUT) break;
+    }
+    uint32_t ok_count = p->ready_count;
+    uint32_t fail_count = p->failed_count;
+    pthread_mutex_unlock(&p->ready_mu);
+
+    return (ok_count == p->num_workers && fail_count == 0) ? 0 : -1;
+}
+
+int32_t oxide_blood_php_submit_async(
+    uint64_t pool_handle,
+    uint32_t shard_idx,
+    uint32_t conn_slot,
+    uint32_t conn_gen,
+    uint64_t req_id,
+    const uint8_t *method,
+    size_t method_len,
+    const uint8_t *uri,
+    size_t uri_len,
+    size_t path_len,
+    const uint8_t *remote_addr,
+    size_t remote_addr_len,
+    const uint8_t *x_request_id,
+    size_t x_request_id_len,
+    const uint8_t *raw_headers,
+    size_t raw_headers_len,
+    const uint8_t *body,
+    size_t body_len,
+    int32_t req_flags
+) {
+    if (__builtin_expect(!pool_handle, 0)) return -1;
+    BloodPhpPool *p = (BloodPhpPool *)(uintptr_t)pool_handle;
+    if (__builtin_expect(shard_idx >= p->num_shards || atomic_load_explicit(&p->closing, memory_order_relaxed), 0)) {
+        return -1;
+    }
+
+    ShardState *st = &p->shards[shard_idx];
+
+    /* Single-threaded shard reactor freelist pop: ZERO mutex lock! */
+    PhpJob *job = st->free_head;
+    if (__builtin_expect(!job, 0)) return -2;
+    st->free_head = job->next_free;
+    job->next_free = NULL;
+
+    size_t eff_rem_len = (remote_addr && remote_addr_len > 0) ? remote_addr_len : 0;
+    size_t total = method_len + uri_len + eff_rem_len + raw_headers_len + body_len;
+    uint8_t *dst = job->req_inline;
+    if (__builtin_expect(total > REQ_INLINE_CAP, 0)) {
+        job->req_heap = (uint8_t *)malloc(total);
+        if (!job->req_heap) {
+            shard_recycle_one_local(st, job);
+            return -2;
+        }
+        dst = job->req_heap;
+    }
+
+    size_t off = 0;
+    job->method = dst + off;
+    job->method_len = method_len;
+    if (method_len > 0 && method) { memcpy(dst + off, method, method_len); off += method_len; }
+
+    job->uri = dst + off;
+    job->uri_len = uri_len;
+    if (uri_len > 0 && uri) { memcpy(dst + off, uri, uri_len); off += uri_len; }
+
+    size_t plen = (path_len <= uri_len) ? path_len : uri_len;
+    job->path = job->uri;
+    job->path_len = plen;
+    if (plen < uri_len && job->uri[plen] == '?') {
+        job->query = job->uri + plen + 1;
+        job->query_len = uri_len - plen - 1;
+    } else {
+        job->query = job->uri + plen;
+        job->query_len = 0;
+    }
+
+    if (__builtin_expect(eff_rem_len > 0, 0)) {
+        job->remote_addr = dst + off;
+        job->remote_addr_len = eff_rem_len;
+        memcpy(dst + off, remote_addr, eff_rem_len);
+        off += eff_rem_len;
+    } else {
+        job->remote_addr = REMOTE_LOOPBACK;
+        job->remote_addr_len = 9;
+    }
+
+    if (__builtin_expect(x_request_id != NULL && x_request_id_len > 0, 0)) {
+        size_t xlen = x_request_id_len <= sizeof(job->x_req_id) ? x_request_id_len : sizeof(job->x_req_id);
+        memcpy(job->x_req_id, x_request_id, xlen);
+        job->x_req_id_len = (uint8_t)xlen;
+    } else {
+        job->x_req_id_len = 0;
+    }
+
+    uint8_t *hdr_mut = dst + off;
+    job->raw_headers = hdr_mut;
+    job->raw_headers_len = raw_headers_len;
+    if (raw_headers_len > 0 && raw_headers) { memcpy(hdr_mut, raw_headers, raw_headers_len); off += raw_headers_len; }
+
+    job->body = dst + off;
+    job->body_len = body_len;
+    if (body_len > 0 && body) { memcpy(dst + off, body, body_len); off += body_len; }
+
+    int32_t has_accept_enc = (req_flags & OXIDE_REQ_FLAG_ACCEPT_ENC) ? 1 : 0;
+    job->shard_idx = shard_idx;
+    job->conn_slot = conn_slot;
+    job->conn_gen = conn_gen;
+    job->req_id = req_id;
+    job->has_accept_enc = has_accept_enc;
+    job->is_head_req = (req_flags & OXIDE_REQ_FLAG_HEAD) ? 1 : 0;
+    job->keep_alive = (req_flags & OXIDE_REQ_FLAG_KEEP_ALIVE) ? 1 : 0;
+    job->enc_flag = OXIDE_ENC_NONE;
+
+    int32_t enc_out = OXIDE_ENC_NONE;
+    size_t parsed_n = 0;
+    if (parse_wire_headers_inplace(
+            hdr_mut,
+            raw_headers_len,
+            job->parsed_hdrs,
+            JOB_MAX_HEADERS,
+            has_accept_enc,
+            &enc_out,
+            &parsed_n)) {
+        job->headers_parsed = 1;
+        job->parsed_hdr_count = parsed_n;
+        job->enc_flag = enc_out;
+    } else {
+        job->headers_parsed = 0;
+        job->parsed_hdr_count = 0;
+    }
+
+    job->resp_status = 0;
+    job->resp_is_stream = 0;
+    job->resp_did_compress = 0;
+    job->resp_ct_len = 0;
+    job->resp_hdr_len = 0;
+    job->resp_body_len = 0;
+
+    if (__builtin_expect(!sub_try_push(st, job), 0)) {
+        shard_recycle_one_local(st, job);
+        return -2;
+    }
+    st->in_flight_local++;
+    atomic_store_explicit(&st->in_flight, st->in_flight_local, memory_order_relaxed);
+
+    if (__builtin_expect(atomic_load_explicit(&st->sub_waiters, memory_order_seq_cst) > 0, 0)) {
+        pthread_mutex_lock(&st->sub_mu);
+        if (atomic_load_explicit(&st->sub_waiters, memory_order_relaxed) > 0) {
+            pthread_cond_signal(&st->sub_cv);
+        }
+        pthread_mutex_unlock(&st->sub_mu);
+    } else if (__builtin_expect(p->num_shards > 1, 1)) {
+        uint32_t peer = (shard_idx + 1) % p->num_shards;
+        ShardState *pst = &p->shards[peer];
+        if (__builtin_expect(atomic_load_explicit(&pst->sub_waiters, memory_order_relaxed) > 0, 0)) {
+            pthread_mutex_lock(&pst->sub_mu);
+            if (atomic_load_explicit(&pst->sub_waiters, memory_order_relaxed) > 0) {
+                pthread_cond_signal(&pst->sub_cv);
+            }
+            pthread_mutex_unlock(&pst->sub_mu);
+        }
+    }
+
+    return 0;
+}
+
+int32_t oxide_blood_php_has_done(uint64_t pool_handle, uint32_t shard_idx) {
+    if (__builtin_expect(!pool_handle, 0)) return 0;
+    BloodPhpPool *p = (BloodPhpPool *)(uintptr_t)pool_handle;
+    if (__builtin_expect(shard_idx >= p->num_shards, 0)) return 0;
+    ShardState *st = &p->shards[shard_idx];
+    uint32_t head = st->done_head;
+    return (atomic_load_explicit(&st->done_slots[head & SHARD_RING_MASK].seq, memory_order_acquire) == head + 1) ? 1 : 0;
+}
+
+/* Exact sleep-boundary Dekker arm: called ONLY right before Poll.wait / Uring.submit_and_wait! */
+int32_t oxide_blood_php_arm_if_empty(uint64_t pool_handle, uint32_t shard_idx) {
+    if (__builtin_expect(!pool_handle, 0)) return 1;
+    BloodPhpPool *p = (BloodPhpPool *)(uintptr_t)pool_handle;
+    if (__builtin_expect(shard_idx >= p->num_shards, 0)) return 1;
+    ShardState *st = &p->shards[shard_idx];
+    uint32_t head = st->done_head;
+    if (atomic_load_explicit(&st->done_slots[head & SHARD_RING_MASK].seq, memory_order_acquire) == head + 1) {
+        return 0;
+    }
+    atomic_store_explicit(&st->reactor_armed, 1, memory_order_seq_cst);
+    if (atomic_load_explicit(&st->done_slots[head & SHARD_RING_MASK].seq, memory_order_seq_cst) == head + 1) {
+        atomic_store_explicit(&st->reactor_armed, 0, memory_order_relaxed);
+        return 0;
+    }
+    return 1;
+}
+
+void oxide_blood_php_disarm(uint64_t pool_handle, uint32_t shard_idx) {
+    if (__builtin_expect(!pool_handle, 0)) return;
+    BloodPhpPool *p = (BloodPhpPool *)(uintptr_t)pool_handle;
+    if (__builtin_expect(shard_idx >= p->num_shards, 0)) return;
+    ShardState *st = &p->shards[shard_idx];
+    if (atomic_load_explicit(&st->reactor_armed, memory_order_relaxed) != 0) {
+        atomic_store_explicit(&st->reactor_armed, 0, memory_order_relaxed);
+    }
+}
+
+void oxide_blood_php_close_shard(uint64_t pool_handle, uint32_t shard_idx) {
+    if (!pool_handle) return;
+    BloodPhpPool *p = (BloodPhpPool *)(uintptr_t)pool_handle;
+    if (shard_idx >= p->num_shards) return;
+    ShardState *st = &p->shards[shard_idx];
+    atomic_store_explicit(&st->closed, 1, memory_order_release);
+}
+
+/* 100% LOCK-FREE batch pop + ZERO-COPY direct HTTP/1.1 wire response formatting! */
+uint64_t oxide_blood_php_poll_wire_batch(
+    uint64_t pool_handle,
+    uint32_t shard_idx,
+    uint64_t max_items,
+    const uint8_t *date_hdr,
+    size_t date_hdr_len,
+    int32_t force_close,
+    uint64_t *out_meta,
+    size_t out_meta_len,
+    uint8_t *out_wire,
+    size_t out_wire_cap
+) {
+    if (__builtin_expect(!pool_handle || !out_meta || max_items == 0, 0)) return 0;
+    BloodPhpPool *p = (BloodPhpPool *)(uintptr_t)pool_handle;
+    if (__builtin_expect(shard_idx >= p->num_shards, 0)) return 0;
+    ShardState *st = &p->shards[shard_idx];
+
+    if (max_items > 64) max_items = 64;
+    if (out_meta_len < max_items * 4) max_items = out_meta_len / 4;
+
+    PhpJob *popped[64];
+    uint32_t count = 0;
+    uint32_t head = st->done_head;
+
+    while (count < max_items) {
+        RingSlot *slot = &st->done_slots[head & SHARD_RING_MASK];
+        if (atomic_load_explicit(&slot->seq, memory_order_acquire) != head + 1) break;
+        popped[count++] = slot->job;
+        atomic_store_explicit(&slot->seq, head + SHARD_SLAB_JOBS, memory_order_release);
+        head++;
+    }
+    st->done_head = head;
+
+    if (count == 0) return 0;
+
+    st->in_flight_local = (st->in_flight_local >= (uint64_t)count) ? (st->in_flight_local - (uint64_t)count) : 0;
+    atomic_store_explicit(&st->in_flight, st->in_flight_local, memory_order_relaxed);
+
+    PhpJob *to_recycle[64];
+    uint32_t recycle_n = 0;
+    size_t wire_off = 0;
+
+    for (uint32_t i = 0; i < count; i++) {
+        PhpJob *job = popped[i];
+        uint64_t *m = out_meta + (i * 4);
+        int close_after = (force_close || !job->keep_alive) ? 1 : 0;
+        size_t need = job_wire_size(job, date_hdr_len, close_after);
+
+        m[0] = (uint64_t)job->conn_slot | ((uint64_t)job->conn_gen << 32);
+        uint64_t flags_hi = ((uint64_t)(job->resp_status ? job->resp_status : 200u) << 32)
+            | ((uint64_t)(job->resp_is_stream ? 1ULL : 0ULL) << 48)
+            | ((uint64_t)(job->resp_did_compress ? 1ULL : 0ULL) << 49)
+            | ((uint64_t)(close_after ? 1ULL : 0ULL) << 63);
+
+        if (__builtin_expect(wire_off + need <= out_wire_cap && out_wire != NULL, 1)) {
+            size_t written = job_write_wire(job, date_hdr, date_hdr_len, close_after, out_wire + wire_off);
+            m[1] = (uint64_t)(wire_off & 0xFFFFFFFFULL) | flags_hi;
+            m[2] = (uint64_t)written;
+            m[3] = 0ULL;
+            wire_off += written;
+            to_recycle[recycle_n++] = job;
+        } else {
+            m[1] = flags_hi;
+            m[2] = (uint64_t)need;
+            m[3] = (uint64_t)(uintptr_t)job;
+        }
+    }
+
+    shard_recycle_batch_local(st, to_recycle, recycle_n);
+    return (uint64_t)count;
+}
+
+uint64_t oxide_blood_php_format_overflow_wire(
+    uint64_t pool_handle,
+    uint64_t job_handle,
+    const uint8_t *date_hdr,
+    size_t date_hdr_len,
+    int32_t force_close,
+    uint8_t *out_wire,
+    size_t out_wire_cap
+) {
+    if (!pool_handle || !job_handle || !out_wire) return 0;
+    BloodPhpPool *p = (BloodPhpPool *)(uintptr_t)pool_handle;
+    PhpJob *job = (PhpJob *)(uintptr_t)job_handle;
+    int close_after = (force_close || !job->keep_alive) ? 1 : 0;
+    size_t need = job_wire_size(job, date_hdr_len, close_after);
+    size_t written = 0;
+    if (need <= out_wire_cap) {
+        written = job_write_wire(job, date_hdr, date_hdr_len, close_after, out_wire);
+    }
+    uint32_t sidx = job->shard_idx;
+    if (sidx < p->num_shards) {
+        shard_recycle_one_local(&p->shards[sidx], job);
+    } else {
+        async_job_clear(job);
+    }
+    return (uint64_t)written;
+}
+
+uint64_t oxide_blood_php_in_flight(uint64_t pool_handle) {
+    if (!pool_handle) return 0;
+    BloodPhpPool *p = (BloodPhpPool *)(uintptr_t)pool_handle;
+    uint64_t total = 0;
+    for (uint32_t s = 0; s < p->num_shards; s++) {
+        total += atomic_load_explicit(&p->shards[s].in_flight, memory_order_relaxed);
+    }
+    return total;
+}
+
+int32_t oxide_blood_php_execute(
+    uint64_t pool_handle,
+    const uint8_t *method,
+    size_t method_len,
+    const uint8_t *uri,
+    size_t uri_len,
+    const uint8_t *path,
+    size_t path_len,
+    const uint8_t *query,
+    size_t query_len,
+    const uint8_t *remote_addr,
+    size_t remote_addr_len,
+    const uint8_t *raw_headers,
+    size_t raw_headers_len,
+    const uint8_t *body,
+    size_t body_len,
+    uint64_t *out_meta,
+    size_t out_meta_len,
+    uint8_t *out_ct,
+    size_t out_ct_cap,
+    uint8_t *out_headers,
+    size_t out_headers_cap,
+    uint8_t *out_body,
+    size_t out_body_cap
+) {
+    if (!pool_handle || !out_meta || out_meta_len < 6) return -1;
+    BloodPhpPool *p = (BloodPhpPool *)(uintptr_t)pool_handle;
+    if (atomic_load_explicit(&p->closing, memory_order_acquire)) return -1;
+
+    PhpJob job;
+    memset(&job, 0, sizeof(job));
+    job.is_async = 0;
+    job.method = method;
+    job.method_len = method_len;
+    job.uri = uri;
+    job.uri_len = uri_len;
+    job.path = path;
+    job.path_len = path_len;
+    job.query = query;
+    job.query_len = query_len;
+    job.remote_addr = remote_addr;
+    job.remote_addr_len = remote_addr_len;
+    job.raw_headers = raw_headers;
+    job.raw_headers_len = raw_headers_len;
+    job.body = body;
+    job.body_len = body_len;
+
+    pthread_mutex_init(&job.done_mu, NULL);
+    pthread_cond_init(&job.done_cv, NULL);
+
+    ShardState *st = &p->shards[0];
+    if (!sub_try_push(st, &job)) {
+        pthread_cond_destroy(&job.done_cv);
+        pthread_mutex_destroy(&job.done_mu);
+        return -2;
+    }
+    if (atomic_load_explicit(&st->sub_waiters, memory_order_seq_cst) > 0) {
+        pthread_mutex_lock(&st->sub_mu);
+        pthread_cond_signal(&st->sub_cv);
+        pthread_mutex_unlock(&st->sub_mu);
+    }
+
+    pthread_mutex_lock(&job.done_mu);
+    while (job.done == 0) {
+        pthread_cond_wait(&job.done_cv, &job.done_mu);
+    }
+    int done_rc = job.done;
+    PhpResultBuf *res = job.sync_result;
+    pthread_mutex_unlock(&job.done_mu);
+
+    pthread_cond_destroy(&job.done_cv);
+    pthread_mutex_destroy(&job.done_mu);
+
+    if (done_rc != 1 || !res) {
+        result_buf_free(res);
+        return -3;
+    }
+
+    out_meta[0] = (uint64_t)res->status;
+    out_meta[1] = (uint64_t)res->ct_len;
+    out_meta[2] = (uint64_t)res->headers_len;
+    out_meta[3] = (uint64_t)res->body_len;
+    out_meta[4] = (uint64_t)(res->is_stream ? 1ULL : 0ULL);
+    out_meta[5] = 0ULL;
+
+    if (res->ct_len <= out_ct_cap && res->headers_len <= out_headers_cap && res->body_len <= out_body_cap) {
+        if (res->ct_len > 0 && out_ct) memcpy(out_ct, res->ct, res->ct_len);
+        if (res->headers_len > 0 && out_headers) memcpy(out_headers, res->headers, res->headers_len);
+        if (res->body_len > 0 && out_body) memcpy(out_body, res->body, res->body_len);
+        result_buf_free(res);
+        return 0;
+    }
+
+    out_meta[5] = (uint64_t)(uintptr_t)res;
+    return 1;
+}
+
+int32_t oxide_blood_php_take_result(
+    uint64_t result_handle,
+    uint8_t *out_ct,
+    size_t out_ct_cap,
+    uint8_t *out_headers,
+    size_t out_headers_cap,
+    uint8_t *out_body,
+    size_t out_body_cap
+) {
+    if (!result_handle) return -1;
+    PhpResultBuf *res = (PhpResultBuf *)(uintptr_t)result_handle;
+    if (res->ct_len > 0 && out_ct && out_ct_cap >= res->ct_len) memcpy(out_ct, res->ct, res->ct_len);
+    if (res->headers_len > 0 && out_headers && out_headers_cap >= res->headers_len) memcpy(out_headers, res->headers, res->headers_len);
+    if (res->body_len > 0 && out_body && out_body_cap >= res->body_len) memcpy(out_body, res->body, res->body_len);
+    result_buf_free(res);
+    return 0;
+}
+
+void oxide_blood_php_stats(uint64_t pool_handle, uint64_t *out_stats, size_t out_stats_len) {
+    if (!pool_handle || !out_stats || out_stats_len < 6) return;
+    BloodPhpPool *p = (BloodPhpPool *)(uintptr_t)pool_handle;
+
+    uint64_t php_reqs = 0;
+    uint64_t recycles = 0;
+    uint64_t restarts = 0;
+    uint64_t gc_runs = 0;
+    uint64_t cur_mem = 0;
+    uint64_t max_cur_mem = 0;
+    uint64_t peak_mem = 0;
+    uint64_t comp = 0;
+    uint64_t async_ops = 0;
+
+    for (uint32_t i = 0; i < p->num_workers; i++) {
+        BloodWorkerCtx *w = &p->ctxs[i];
+        php_reqs += atomic_load_explicit(&w->php_requests, memory_order_relaxed);
+        recycles += atomic_load_explicit(&w->worker_recycles, memory_order_relaxed);
+        restarts += atomic_load_explicit(&w->worker_restarts, memory_order_relaxed);
+        gc_runs += atomic_load_explicit(&w->gc_runs, memory_order_relaxed);
+        uint64_t wm = atomic_load_explicit(&w->current_memory_bytes, memory_order_relaxed);
+        cur_mem += wm;
+        if (wm > max_cur_mem) max_cur_mem = wm;
+        uint64_t wp = atomic_load_explicit(&w->peak_memory_bytes, memory_order_relaxed);
+        if (wp > peak_mem) peak_mem = wp;
+        comp += atomic_load_explicit(&w->compressed_responses, memory_order_relaxed);
+        async_ops += atomic_load_explicit(&w->async_io_ops, memory_order_relaxed);
+    }
+
+    out_stats[0] = php_reqs;
+    out_stats[1] = atomic_load_explicit(&p->active_workers, memory_order_relaxed);
+    out_stats[2] = recycles;
+    out_stats[3] = gc_runs;
+    out_stats[4] = cur_mem;
+    out_stats[5] = peak_mem;
+    if (out_stats_len >= 7) out_stats[6] = comp;
+    if (out_stats_len >= 8) out_stats[7] = async_ops;
+    if (out_stats_len >= 9) out_stats[8] = restarts;
+    if (out_stats_len >= 10) out_stats[9] = max_cur_mem;
+}
+
+/* ---------------- AMQP FFI Bridges ---------------- */
+
+static char *copy_slice_cstr(const uint8_t *s, size_t n) {
+    char *p = (char *)malloc(n + 1);
+    if (!p) return NULL;
+    if (s && n > 0) memcpy(p, s, n);
+    p[n] = '\0';
+    return p;
+}
+
+int32_t oxide_blood_php_init_amqp_publisher(
+    uint64_t pool_handle,
+    const uint8_t *url,
+    size_t url_len,
+    uint16_t heartbeat_secs,
+    uint64_t conn_timeout_secs,
+    uint64_t pub_timeout_secs
+) {
+    if (!pool_handle || !url || url_len == 0) return -1;
+    BloodPhpPool *p = (BloodPhpPool *)(uintptr_t)pool_handle;
+    char *u = copy_slice_cstr(url, url_len);
+    if (!u) return -1;
+    if (p->amqp_pub) oxide_amqp_publisher_destroy(p->amqp_pub);
+    p->amqp_pub = oxide_amqp_publisher_create(u, heartbeat_secs, conn_timeout_secs, pub_timeout_secs);
+    free(u);
+    return p->amqp_pub ? 0 : -1;
+}
+
+int32_t oxide_blood_php_init_amqp_consumer(
+    uint64_t pool_handle,
+    const uint8_t *url,
+    size_t url_len,
+    const uint8_t *queues_csv,
+    size_t queues_csv_len,
+    const uint8_t *consumer_tag,
+    size_t consumer_tag_len,
+    const uint8_t *exchange,
+    size_t exchange_len,
+    const uint8_t *routing_keys_csv,
+    size_t routing_keys_csv_len,
+    const uint8_t *dlx,
+    size_t dlx_len,
+    uint16_t prefetch,
+    uint16_t heartbeat_secs,
+    uint64_t conn_timeout_secs,
+    int32_t declare_queue,
+    int32_t queue_type,
+    int32_t exchange_type,
+    int32_t on_error,
+    int32_t on_timeout,
+    uint64_t max_redeliveries,
+    uint64_t reconnect_min_ms,
+    uint64_t reconnect_max_ms,
+    uint64_t drain_timeout_secs
+) {
+    if (!pool_handle || !url || url_len == 0) return -1;
+    BloodPhpPool *p = (BloodPhpPool *)(uintptr_t)pool_handle;
+    char *u = copy_slice_cstr(url, url_len);
+    char *q = copy_slice_cstr(queues_csv, queues_csv_len);
+    char *ct = copy_slice_cstr(consumer_tag, consumer_tag_len);
+    char *ex = copy_slice_cstr(exchange, exchange_len);
+    char *rk = copy_slice_cstr(routing_keys_csv, routing_keys_csv_len);
+    char *dx = copy_slice_cstr(dlx, dlx_len);
+    OxideAmqpConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.url = u;
+    cfg.queues_csv = q;
+    cfg.consumer_tag = ct;
+    cfg.exchange = ex;
+    cfg.routing_keys_csv = rk;
+    cfg.dlx = dx;
+    cfg.prefetch = prefetch;
+    cfg.heartbeat_secs = heartbeat_secs;
+    cfg.connection_timeout_secs = conn_timeout_secs;
+    cfg.declare_queue = declare_queue;
+    cfg.queue_type = queue_type;
+    cfg.exchange_type = exchange_type;
+    cfg.on_error = on_error;
+    cfg.on_timeout = on_timeout;
+    cfg.max_redeliveries = max_redeliveries;
+    cfg.reconnect_min_ms = reconnect_min_ms;
+    cfg.reconnect_max_ms = reconnect_max_ms;
+    cfg.drain_timeout_secs = drain_timeout_secs;
+    if (p->amqp_cons) oxide_amqp_consumer_destroy(p->amqp_cons);
+    p->amqp_cons = oxide_amqp_consumer_create(&cfg);
+    free(u); free(q); free(ct); free(ex); free(rk); free(dx);
+    return p->amqp_cons ? 0 : -1;
+}
+
+int32_t oxide_blood_php_start_amqp_consumer(uint64_t pool_handle) {
+    if (!pool_handle) return -1;
+    BloodPhpPool *p = (BloodPhpPool *)(uintptr_t)pool_handle;
+    if (!p->amqp_cons) return -1;
+    return oxide_amqp_consumer_start(p->amqp_cons);
+}
+
+void oxide_blood_php_stop_amqp_consumer(uint64_t pool_handle) {
+    if (!pool_handle) return;
+    BloodPhpPool *p = (BloodPhpPool *)(uintptr_t)pool_handle;
+    if (p->amqp_cons) oxide_amqp_consumer_stop(p->amqp_cons);
+}
+
+void oxide_blood_php_amqp_stats(uint64_t pool_handle, uint64_t *out_stats, size_t out_stats_len) {
+    if (!out_stats || out_stats_len < 14) return;
+    memset(out_stats, 0, out_stats_len * sizeof(uint64_t));
+    if (!pool_handle) return;
+    BloodPhpPool *p = (BloodPhpPool *)(uintptr_t)pool_handle;
+    OxideAmqpStats st;
+    oxide_amqp_consumer_stats(p->amqp_cons, &st);
+    uint64_t pub_ok = 0, pub_err = 0, pub_reconn = 0;
+    oxide_amqp_publisher_stats(p->amqp_pub, &pub_ok, &pub_err, &pub_reconn);
+    out_stats[0] = (uint64_t)st.connected;
+    out_stats[1] = st.received;
+    out_stats[2] = st.acked;
+    out_stats[3] = st.nacked;
+    out_stats[4] = st.requeued;
+    out_stats[5] = st.rejected;
+    out_stats[6] = st.errors;
+    out_stats[7] = st.timeouts;
+    out_stats[8] = st.poison_pills;
+    out_stats[9] = st.reconnects;
+    out_stats[10] = st.in_flight;
+    out_stats[11] = pub_ok;
+    out_stats[12] = pub_err;
+    out_stats[13] = st.ack_errors;
+}
+
+uint64_t oxide_blood_php_amqp_redacted_url(uint64_t pool_handle, uint8_t *out_buf, size_t out_cap) {
+    if (!pool_handle) return 0;
+    BloodPhpPool *p = (BloodPhpPool *)(uintptr_t)pool_handle;
+    const char *u = oxide_amqp_consumer_redacted_url(p->amqp_cons);
+    if (!u || !u[0]) return 0;
+    size_t n = strlen(u);
+    if (out_buf && out_cap > 0) {
+        size_t cp = n < out_cap ? n : out_cap;
+        memcpy(out_buf, u, cp);
+        return (uint64_t)cp;
+    }
+    return (uint64_t)n;
+}
+
+/* ---------------- OS Helpers (UDS, Peer IP, Safe Static Resolve, Compression) ---------------- */
+
+int32_t oxide_blood_unix_listen(const uint8_t *path, size_t path_len, int32_t backlog) {
+    if (!path || path_len == 0) return -1;
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    if (path_len >= sizeof(sa.sun_path)) return -1;
+    sa.sun_family = AF_UNIX;
+    memcpy(sa.sun_path, path, path_len);
+    sa.sun_path[path_len] = '\0';
+    unlink(sa.sun_path);
+
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        close(fd);
+        return -1;
+    }
+    chmod(sa.sun_path, 0666);
+    if (listen(fd, backlog > 0 ? backlog : 1024) != 0) {
+        close(fd);
+        unlink(sa.sun_path);
+        return -1;
+    }
+    return fd;
+}
+
+int32_t oxide_blood_accept_fd(
+    int32_t listen_fd,
+    int32_t is_unix,
+    uint8_t *out_ip,
+    size_t out_ip_cap,
+    uint64_t *out_meta,
+    size_t out_meta_len
+) {
+    if (out_meta && out_meta_len >= 1) out_meta[0] = 0;
+    if (listen_fd < 0) return -1;
+    struct sockaddr_storage ss;
+    socklen_t slen = sizeof(ss);
+    int cfd = accept4(listen_fd, (struct sockaddr *)&ss, &slen, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    if (cfd < 0) return (errno == EAGAIN || errno == EWOULDBLOCK) ? -2 : -1;
+
+    if (!is_unix) {
+        int one = 1;
+        setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        if (out_ip && out_ip_cap >= INET6_ADDRSTRLEN) {
+            const char *res = NULL;
+            if (ss.ss_family == AF_INET) {
+                struct sockaddr_in *s4 = (struct sockaddr_in *)&ss;
+                res = inet_ntop(AF_INET, &s4->sin_addr, (char *)out_ip, (socklen_t)out_ip_cap);
+            } else if (ss.ss_family == AF_INET6) {
+                struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&ss;
+                res = inet_ntop(AF_INET6, &s6->sin6_addr, (char *)out_ip, (socklen_t)out_ip_cap);
+            }
+            if (res && out_meta && out_meta_len >= 1) out_meta[0] = (uint64_t)strlen(res);
+        }
+    } else if (out_ip && out_ip_cap >= 9) {
+        memcpy(out_ip, "127.0.0.1", 9);
+        if (out_meta && out_meta_len >= 1) out_meta[0] = 9;
+    }
+    return cfd;
+}
+
+static bool has_blocked_php_ext(const char *path, size_t len) {
+    const char *dot = NULL;
+    for (size_t i = len; i > 0; i--) {
+        if (path[i - 1] == '/') break;
+        if (path[i - 1] == '.') { dot = path + i; break; }
+    }
+    if (!dot) return false;
+    size_t elen = (size_t)((path + len) - dot);
+    return ascii_ieq_n(dot, elen, "php", 3) ||
+           ascii_ieq_n(dot, elen, "phtml", 5) ||
+           ascii_ieq_n(dot, elen, "phar", 4) ||
+           ascii_ieq_n(dot, elen, "php5", 4) ||
+           ascii_ieq_n(dot, elen, "php7", 4) ||
+           ascii_ieq_n(dot, elen, "php8", 4) ||
+           ascii_ieq_n(dot, elen, "inc", 3);
+}
+
+int32_t oxide_blood_static_resolve(
+    const uint8_t *root,
+    size_t root_len,
+    const uint8_t *req_path,
+    size_t req_path_len,
+    uint8_t *out_resolved,
+    size_t out_resolved_cap,
+    uint64_t *out_meta,
+    size_t out_meta_len
+) {
+    if (out_meta && out_meta_len >= 3) { out_meta[0] = 0; out_meta[1] = 0; out_meta[2] = 0; }
+    if (!root || root_len == 0 || !req_path || req_path_len == 0) return 0;
+    if (req_path[0] != '/' || req_path_len > 2048 || root_len > 1024) return 0;
+
+    /* Reject NUL, backslash, dotfile segments (except /.well-known/), and ".." segments upfront */
+    size_t i = 1;
+    while (i < req_path_len) {
+        size_t seg_start = i;
+        while (i < req_path_len && req_path[i] != '/') {
+            if (req_path[i] == '\0' || req_path[i] == '\\') return 0;
+            i++;
+        }
+        size_t seg_len = i - seg_start;
+        if (seg_len > 0 && req_path[seg_start] == '.') {
+            int is_well_known_dir = (seg_len == 11 && memcmp(req_path + seg_start, ".well-known", 11) == 0 && i < req_path_len);
+            if (!is_well_known_dir) return 0;
+        }
+        if (i < req_path_len) i++;
+    }
+    if (req_path_len == 1 || req_path[req_path_len - 1] == '/') return 0;
+
+    char root_c[PATH_MAX];
+    char canon_root[PATH_MAX];
+    if (root_len >= sizeof(root_c)) return 0;
+    memcpy(root_c, root, root_len);
+    root_c[root_len] = '\0';
+    if (!realpath(root_c, canon_root)) return 0;
+    size_t cr_len = strlen(canon_root);
+
+    char cand[PATH_MAX];
+    if (cr_len + req_path_len + 1 >= sizeof(cand)) return 0;
+    memcpy(cand, canon_root, cr_len);
+    memcpy(cand + cr_len, req_path, req_path_len);
+    cand[cr_len + req_path_len] = '\0';
+
+    char canon_file[PATH_MAX];
+    if (!realpath(cand, canon_file)) return 0;
+    size_t cf_len = strlen(canon_file);
+
+    /* Symlink escape check: canonical file MUST reside strictly under canon_root/ */
+    if (cf_len <= cr_len || memcmp(canon_file, canon_root, cr_len) != 0) return 0;
+    if (canon_root[cr_len - 1] != '/' && canon_file[cr_len] != '/') return 0;
+
+    /* Block PHP source files even via symlink */
+    if (has_blocked_php_ext(canon_file, cf_len)) return 0;
+
+    /* Also block dotfiles in resolved path (except /.well-known/) */
+    for (size_t k = cr_len; k < cf_len; k++) {
+        if (canon_file[k] == '/' && k + 1 < cf_len && canon_file[k + 1] == '.') {
+            size_t seg_start = k + 1;
+            size_t seg_end = seg_start;
+            while (seg_end < cf_len && canon_file[seg_end] != '/') seg_end++;
+            int is_well_known_dir = ((seg_end - seg_start) == 11 && memcmp(canon_file + seg_start, ".well-known", 11) == 0 && seg_end < cf_len);
+            if (!is_well_known_dir) return 0;
+        }
+    }
+
+    struct stat st;
+    if (stat(canon_file, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
+
+    if (out_resolved && out_resolved_cap >= cf_len) {
+        memcpy(out_resolved, canon_file, cf_len);
+    } else {
+        return 0;
+    }
+    if (out_meta && out_meta_len >= 3) {
+        out_meta[0] = (uint64_t)cf_len;
+        out_meta[1] = (uint64_t)st.st_size;
+        out_meta[2] = (uint64_t)st.st_mtime;
+    }
+    return 1;
+}
+
+uint64_t oxide_blood_compress_buf(
+    int32_t enc_flag,
+    const uint8_t *src,
+    size_t src_len,
+    uint8_t *dst,
+    size_t dst_cap
+) {
+    if (!src || src_len == 0 || !dst || dst_cap == 0) return 0;
+    if (enc_flag == OXIDE_ENC_ZSTD) {
+        size_t csz = ZSTD_compress(dst, dst_cap, src, src_len, 1);
+        return (!ZSTD_isError(csz) && csz > 0 && csz < src_len) ? (uint64_t)csz : 0;
+    }
+    if (enc_flag == OXIDE_ENC_GZIP) {
+        z_stream zs;
+        memset(&zs, 0, sizeof(zs));
+        if (deflateInit2(&zs, 1, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) return 0;
+        zs.next_in = (Bytef *)src;
+        zs.avail_in = (uInt)src_len;
+        zs.next_out = (Bytef *)dst;
+        zs.avail_out = (uInt)dst_cap;
+        int rc = deflate(&zs, Z_FINISH);
+        uLong out_len = zs.total_out;
+        deflateEnd(&zs);
+        return (rc == Z_STREAM_END && out_len > 0 && out_len < src_len) ? (uint64_t)out_len : 0;
+    }
+    return 0;
+}
+
+uint64_t oxide_blood_process_rss_bytes(void) {
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (!f) return 0;
+    unsigned long long size_pages = 0, rss_pages = 0;
+    int matched = fscanf(f, "%llu %llu", &size_pages, &rss_pages);
+    fclose(f);
+    if (matched < 2) return 0;
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0) page_size = 4096;
+    return (uint64_t)rss_pages * (uint64_t)page_size;
+}
+
+void oxide_blood_php_begin_shutdown(uint64_t pool_handle) {
+    if (!pool_handle) return;
+    BloodPhpPool *p = (BloodPhpPool *)(uintptr_t)pool_handle;
+
+    atomic_store_explicit(&p->closing, 1, memory_order_release);
+    if (p->amqp_cons) {
+        oxide_amqp_consumer_stop(p->amqp_cons);
+    }
+    for (uint32_t s = 0; s < p->num_shards; s++) {
+        oxide_blood_php_close_shard(pool_handle, s);
+        pthread_mutex_lock(&p->shards[s].sub_mu);
+        pthread_cond_broadcast(&p->shards[s].sub_cv);
+        pthread_mutex_unlock(&p->shards[s].sub_mu);
+    }
+    pthread_mutex_lock(&p->ready_mu);
+    pthread_cond_broadcast(&p->ready_cv);
+    pthread_mutex_unlock(&p->ready_mu);
+}
+
+void oxide_blood_php_destroy(uint64_t pool_handle) {
+    if (!pool_handle) return;
+    BloodPhpPool *p = (BloodPhpPool *)(uintptr_t)pool_handle;
+
+    oxide_blood_php_begin_shutdown(pool_handle);
+    if (p->amqp_cons) { oxide_amqp_consumer_destroy(p->amqp_cons); p->amqp_cons = NULL; }
+    if (p->amqp_pub) { oxide_amqp_publisher_destroy(p->amqp_pub); p->amqp_pub = NULL; }
+    if (p->async_io) { oxide_async_io_destroy(p->async_io); p->async_io = NULL; }
+    runtime_php_shutdown();
+
+    for (uint32_t i = 0; i < p->num_workers; i++) {
+        pthread_mutex_destroy(&p->ctxs[i].io_mu);
+    }
+    for (uint32_t s = 0; s < p->num_shards; s++) {
+        ShardState *st = &p->shards[s];
+        if (st->slab) {
+            for (uint32_t i = 0; i < SHARD_SLAB_JOBS; i++) {
+                free(st->slab[i].req_heap);
+                free(st->slab[i].resp_ct_heap);
+                free(st->slab[i].resp_hdr_heap);
+                free(st->slab[i].resp_body_heap);
+            }
+            free(st->slab);
+        }
+        pthread_cond_destroy(&st->sub_cv);
+        pthread_mutex_destroy(&st->sub_mu);
+    }
+
+    pthread_mutex_destroy(&p->async_io_mu);
+    pthread_cond_destroy(&p->ready_cv);
+    pthread_mutex_destroy(&p->ready_mu);
+    free(p->shards);
+    free(p->ctxs);
+    free(p->threads);
+    free(p->script_path);
+    free(p);
+}

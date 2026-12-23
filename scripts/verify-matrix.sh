@@ -359,7 +359,7 @@ verify_php_version() {
     assert_no_php_errors matrix-test-app "PHP ${php_ver} sync worker"
     docker rm -f matrix-test-app >/dev/null
 
-    # 3. Verify Async Fiber + Tokio I/O Worker
+    # 3. Verify Async Fiber + Non-blocking I/O Worker
     start_mock_upstream "${img}"
     docker run -d --name matrix-test-app --network "${NET_NAME}" \
         -e OXIDE_WORKERS=2 \
@@ -388,7 +388,7 @@ verify_php_version() {
     # 4. Verify Hardening (startup barrier, 413, cache security, static files, 500 hiding, 504 timeout, SIGTERM drain)
     verify_hardening "${php_ver}" "${img}"
 
-    SUMMARY_LINES+=("PASS | PHP ${exact_php} | sync + cache + zstd/gzip + SSE + Fibers/Tokio + hardening | ${img}")
+    SUMMARY_LINES+=("PASS | PHP ${exact_php} | sync + cache + zstd/gzip + SSE + Fibers/AsyncIO + hardening | ${img}")
     echo ">>> PASS: PHP ${exact_php}"
 }
 
@@ -405,7 +405,7 @@ verify_laravel_combo() {
 
     if [ "${SKIP_BUILD}" != "1" ]; then
         docker build \
-            -f "${ROOT_DIR}/docker/Dockerfile.laravel-rust" \
+            -f "${ROOT_DIR}/docker/Dockerfile.laravel" \
             --build-arg "RUNTIME_IMAGE=${runtime_img}" \
             --build-arg "LARAVEL_VERSION=${laravel_ver}" \
             -t "${laravel_img}" \
@@ -444,7 +444,7 @@ verify_laravel_combo() {
     assert_no_php_errors matrix-test-app "Laravel ${laravel_ver} / PHP ${php_ver} sync worker"
     docker rm -f matrix-test-app >/dev/null
 
-    # 2. Verify Async Fiber + Tokio Http::get() Laravel Worker
+    # 2. Verify Async Fiber + Non-blocking Http::get() Laravel Worker
     docker run -d --name matrix-test-app --network "${NET_NAME}" \
         -e OXIDE_WORKERS=2 \
         -e OXIDE_SCRIPT=/app/laravel-async-worker.php \

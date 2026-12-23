@@ -1,0 +1,584 @@
+namespace oxidephp
+
+pub const COMPRESS_MIN_BYTES: u64 = 256u64
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Encoding {
+    None,
+    Gzip,
+    Zstd,
+}
+
+pub struct CachedEntry {
+    pub status: u16,
+    pub content_type: str,
+    pub hit_headers: str,
+    pub hit_gzip_headers: str,
+    pub hit_zstd_headers: str,
+    pub raw_body: Vec<u8>,
+    pub gzip_body: Option<Vec<u8>>,
+    pub zstd_body: Option<Vec<u8>>,
+    /// Pre-serialized complete HTTP/1.1 wire responses with a 37-byte Date slot at `date_off`!
+    /// Enables ZERO-COPY, ZERO-ALLOCATION `send_vectored2()` directly from the cache!
+    pub date_off: u64,
+    pub raw_head_len: u64,
+    pub raw_wire: Vec<u8>,
+    pub gzip_head_len: u64,
+    pub gzip_wire: Option<Vec<u8>>,
+    pub zstd_head_len: u64,
+    pub zstd_wire: Option<Vec<u8>>,
+    pub expires_at_ns: u64,
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Zero-allocation ASCII case-insensitive equality of `s[from..to]` against `lit`.
+priv fn slice_eq_ci(s: str, from: u64, to: u64, lit: str) -> bool {
+    let n: u64 = to - from
+    if n != lit.len() { return false }
+    let i: u64 = 0u64
+    while i < n {
+        if ascii_lower(s.byte(from + i)) != ascii_lower(lit.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Zero-allocation ASCII case-insensitive prefix check of `s[from..to]` against `prefix`.
+priv fn slice_starts_with_ci(s: str, from: u64, to: u64, prefix: str) -> bool {
+    let plen: u64 = prefix.len()
+    if to - from < plen { return false }
+    let i: u64 = 0u64
+    while i < plen {
+        if ascii_lower(s.byte(from + i)) != ascii_lower(prefix.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn starts_with_ci(haystack: str, prefix: str) -> bool {
+    slice_starts_with_ci(haystack, 0u64, haystack.len(), prefix)
+}
+
+/// Parse `Accept-Encoding` header value with zero heap allocations, preferring `zstd` over `gzip`.
+pub fn negotiate_encoding(accept_encoding: Option<str>) -> Encoding {
+    let .Some(raw) = accept_encoding else { return Encoding.None }
+    if raw.len() == 0u64 { return Encoding.None }
+    if contains_token_ci(raw, "zstd") { return Encoding.Zstd }
+    if contains_token_ci(raw, "gzip") { return Encoding.Gzip }
+    Encoding.None
+}
+
+/// Zero-allocation case-insensitive check for a comma-separated token (ignoring `;q=0` rejections).
+pub fn contains_token_ci(header_val: str, token: str) -> bool {
+    let len: u64 = header_val.len()
+    let i: u64 = 0u64
+    while i < len {
+        let start: u64 = i
+        while i < len && header_val.byte(i) != 44u8 {
+            i += 1u64
+        }
+        let end: u64 = i
+        if i < len && header_val.byte(i) == 44u8 {
+            i += 1u64
+        }
+        let s: u64 = start
+        while s < end && (header_val.byte(s) == 32u8 || header_val.byte(s) == 9u8) {
+            s += 1u64
+        }
+        let tok_end: u64 = s
+        while tok_end < end && header_val.byte(tok_end) != 59u8 {
+            tok_end += 1u64
+        }
+        let t_end: u64 = tok_end
+        while t_end > s && (header_val.byte(t_end - 1u64) == 32u8 || header_val.byte(t_end - 1u64) == 9u8) {
+            t_end -= 1u64
+        }
+        if t_end > s && slice_eq_ci(header_val, s, t_end, token) {
+            if tok_end < end && is_q_zero_slice(header_val, tok_end, end) {
+                continue
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_q_zero_slice(s: str, from: u64, to: u64) -> bool {
+    let i: u64 = from
+    while i + 2u64 < to {
+        let c0: u8 = s.byte(i)
+        if (c0 == 113u8 || c0 == 81u8) && s.byte(i + 1u64) == 61u8 {
+            let j: u64 = i + 2u64
+            let saw_digit: bool = false
+            let all_zero: bool = true
+            while j < to {
+                let c: u8 = s.byte(j)
+                if c == 59u8 || c == 32u8 || c == 9u8 { break }
+                if c >= 48u8 && c <= 57u8 {
+                    saw_digit = true
+                    if c != 48u8 { all_zero = false }
+                }
+                j += 1u64
+            }
+            if saw_digit && all_zero { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn is_compressible_content_type(ct: str) -> bool {
+    if ct.len() == 0u64 { return false }
+    if starts_with_ci(ct, "text/event-stream") { return false }
+    if starts_with_ci(ct, "application/json") { return true }
+    if starts_with_ci(ct, "text/") { return true }
+    if starts_with_ci(ct, "application/javascript") { return true }
+    if starts_with_ci(ct, "application/xml") { return true }
+    if starts_with_ci(ct, "image/svg+xml") { return true }
+    false
+}
+
+/// Zero-allocation check if `"Name: Value\r\n"` lines contain `target_name`.
+pub fn headers_contain_name(headers: str, target_name: str) -> bool {
+    let n: u64 = headers.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let line_start: u64 = pos
+        while pos < n && headers.byte(pos) != 10u8 {
+            pos += 1u64
+        }
+        let line_end: u64 = pos
+        if pos < n { pos += 1u64 }
+        let colon: u64 = line_start
+        while colon < line_end && headers.byte(colon) != 58u8 {
+            colon += 1u64
+        }
+        if colon > line_start && colon < line_end && slice_eq_ci(headers, line_start, colon, target_name) {
+            return true
+        }
+    }
+    false
+}
+
+/// Zero-allocation extraction of header value slice bounds from `"Name: Value\r\n"` lines.
+pub fn find_header_value(headers: str, target_name: str) -> Option<str> {
+    let n: u64 = headers.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let line_start: u64 = pos
+        while pos < n && headers.byte(pos) != 10u8 {
+            pos += 1u64
+        }
+        let line_end: u64 = pos
+        if pos < n { pos += 1u64 }
+        let trim_end: u64 = line_end
+        if trim_end > line_start && headers.byte(trim_end - 1u64) == 13u8 {
+            trim_end -= 1u64
+        }
+        let colon: u64 = line_start
+        while colon < trim_end && headers.byte(colon) != 58u8 {
+            colon += 1u64
+        }
+        if colon > line_start && colon < trim_end && slice_eq_ci(headers, line_start, colon, target_name) {
+            let vstart: u64 = colon + 1u64
+            while vstart < trim_end && (headers.byte(vstart) == 32u8 || headers.byte(vstart) == 9u8) {
+                vstart += 1u64
+            }
+            let sub: str = headers[vstart..trim_end]
+            return Option.Some(sub.clone())
+        }
+    }
+    Option.None
+}
+
+pub fn parse_u64_slice(s: str, from: u64, to: u64) -> Option<u64> {
+    if from >= to { return Option.None }
+    let acc: u64 = 0u64
+    let i: u64 = from
+    while i < to {
+        let c: u8 = s.byte(i)
+        if c < 48u8 || c > 57u8 { return Option.None }
+        acc = acc * 10u64 + (c - 48u8).to_u64()
+        i += 1u64
+    }
+    Option.Some(acc)
+}
+
+pub fn parse_u64_simple(s: str) -> Option<u64> {
+    parse_u64_slice(s, 0u64, s.len())
+}
+
+/// Check whether response `Vary` header forbids shared edge caching (anything other than `Accept-Encoding`).
+pub fn headers_have_uncacheable_vary(headers: str) -> bool {
+    let .Some(v) = find_header_value(headers, "vary") else { return false }
+    let t: str = trim_ascii(v)
+    if t.len() == 0u64 { return false }
+    if t == "*" { return true }
+    let parts: Vec<str> = split_csv(t)
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let p: str = trim_ascii(parts[i].clone())
+        i += 1u64
+        if p.len() > 0u64 && !p.eq_ignore_ascii_case("accept-encoding") {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` if `Cache-Control` explicitly forbids shared edge caching (`private`, `no-store`, `no-cache`).
+pub fn cache_control_forbids_store(headers: str) -> bool {
+    let .Some(cc) = find_header_value(headers, "cache-control") else { return false }
+    contains_token_ci(cc, "no-store") || contains_token_ci(cc, "private") || contains_token_ci(cc, "no-cache")
+}
+
+/// Inspect `Cache-Control` response header: returns `Some(ttl_secs)` when publicly cacheable
+/// with explicit `max-age=N` (or `s-maxage=N`), `None` if `private`/`no-store`/`no-cache` or absent.
+pub fn parse_cache_control_ttl(headers: str) -> Option<u64> {
+    if headers.len() == 0u64 { return Option.None }
+    if headers_contain_name(headers, "set-cookie") {
+        return Option.None
+    }
+    let .Some(cc) = find_header_value(headers, "cache-control") else {
+        return Option.None
+    }
+    if contains_token_ci(cc, "no-store") || contains_token_ci(cc, "private") || contains_token_ci(cc, "no-cache") {
+        return Option.None
+    }
+    let n: u64 = cc.len()
+    let i: u64 = 0u64
+    let best: Option<u64> = Option.None
+    while i < n {
+        let start: u64 = i
+        while i < n && cc.byte(i) != 44u8 {
+            i += 1u64
+        }
+        let end: u64 = i
+        if i < n { i += 1u64 }
+        let s: u64 = start
+        while s < end && (cc.byte(s) == 32u8 || cc.byte(s) == 9u8) {
+            s += 1u64
+        }
+        let e: u64 = end
+        while e > s && (cc.byte(e - 1u64) == 32u8 || cc.byte(e - 1u64) == 9u8) {
+            e -= 1u64
+        }
+        if e > s {
+            if slice_starts_with_ci(cc, s, e, "s-maxage=") {
+                let .Some(secs) = parse_u64_slice(cc, s + 9u64, e) else { continue }
+                if secs > 0u64 { return Option.Some(secs) }
+            } else if slice_starts_with_ci(cc, s, e, "max-age=") {
+                let .Some(secs) = parse_u64_slice(cc, s + 8u64, e) else { continue }
+                if secs > 0u64 { best = Option.Some(secs) }
+            }
+        }
+    }
+    best
+}
+
+pub fn path_bytes_match_prefixes(path: [u8], prefixes: Vec<str>) -> bool {
+    let plen: u64 = path.len()
+    let i: u64 = 0u64
+    while i < prefixes.len() {
+        let p: view str = prefixes[i]
+        let klen: u64 = p.len()
+        if klen > 0u64 && plen >= klen {
+            let j: u64 = 0u64
+            let matched: bool = true
+            while j < klen {
+                if path[j] != p.byte(j) {
+                    matched = false
+                    break
+                }
+                j += 1u64
+            }
+            if matched { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Build an `http.Response`, applying dynamic `zstd` or `gzip` compression with reusable zstd scratch.
+pub fn build_http_response(
+    status: u16,
+    move content_type: str,
+    move headers: str,
+    move body: Vec<u8>,
+    enc: Encoding,
+    is_stream: bool,
+    cache_status: str,
+    zstd_scratch: view std.sync.Mutex<std.compress.zstd.CompressScratch>,
+) -> (http.Response, bool) {
+    let extra_headers: str = if cache_status.len() > 0u64 {
+        "${headers}x-oxide-cache: $cache_status\r\n"
+    } else {
+        move headers
+    }
+
+    let can_compress: bool = !is_stream
+        && enc != Encoding.None
+        && body.len() >= COMPRESS_MIN_BYTES
+        && is_compressible_content_type(content_type)
+        && !headers_contain_name(extra_headers, "content-encoding")
+
+    if can_compress {
+        match enc {
+            Encoding.Zstd => {
+                let comp: Vec<u8> = std.Vec.with_capacity_u8(body.len() / 2u64 + 64u64)
+                let _ = std.sync.Mutex.with<std.compress.zstd.CompressScratch, u64>(
+                    zstd_scratch,
+                    |mut sc: std.compress.zstd.CompressScratch| -> u64 {
+                        std.compress.zstd.compress_with_scratch_into(body.view_of(), mut sc, mut comp)
+                    },
+                )
+                if comp.len() < body.len() {
+                    let h: str = "${extra_headers}content-encoding: zstd\r\nvary: Accept-Encoding\r\n"
+                    return (
+                        http.Response {
+                            status,
+                            content_type: move content_type,
+                            headers: h,
+                            body: http.Body.Bytes(move comp),
+                        },
+                        true,
+                    )
+                }
+            },
+            Encoding.Gzip => {
+                let comp: Vec<u8> = std.Vec.with_capacity_u8(body.len() / 2u64 + 64u64)
+                let _ = std.compress.gzip.compress_level_into(body.view_of(), 1u8, mut comp)
+                if comp.len() < body.len() {
+                    let h: str = "${extra_headers}content-encoding: gzip\r\nvary: Accept-Encoding\r\n"
+                    return (
+                        http.Response {
+                            status,
+                            content_type: move content_type,
+                            headers: h,
+                            body: http.Body.Bytes(move comp),
+                        },
+                        true,
+                    )
+                }
+            },
+            Encoding.None => (),
+        }
+    }
+
+    (
+        http.Response {
+            status,
+            content_type: move content_type,
+            headers: move extra_headers,
+            body: http.Body.Bytes(move body),
+        },
+        false,
+    )
+}
+
+/// Zero-waste cache hit response builder: uses pre-formatted headers and ONLY clones the single
+/// requested body variant (raw, gzip, or zstd).
+pub fn build_cached_hit_from_view(entry: view CachedEntry, enc: Encoding) -> http.Response {
+    match enc {
+        Encoding.Zstd => {
+            if entry.zstd_body is .Some(zb) {
+                return http.Response {
+                    status: entry.status,
+                    content_type: entry.content_type.clone(),
+                    headers: entry.hit_zstd_headers.clone(),
+                    body: http.Body.Bytes(zb.clone()),
+                }
+            }
+        },
+        Encoding.Gzip => {
+            if entry.gzip_body is .Some(gb) {
+                return http.Response {
+                    status: entry.status,
+                    content_type: entry.content_type.clone(),
+                    headers: entry.hit_gzip_headers.clone(),
+                    body: http.Body.Bytes(gb.clone()),
+                }
+            }
+        },
+        Encoding.None => (),
+    }
+    http.Response {
+        status: entry.status,
+        content_type: entry.content_type.clone(),
+        headers: entry.hit_headers.clone(),
+        body: http.Body.Bytes(entry.raw_body.clone()),
+    }
+}
+
+/// Format a complete HTTP/1.1 wire response into a `Vec<u8>` with a 37-byte Date slot at `date_off`.
+/// Returns `(wire_bytes, date_off, head_len)`.
+@overflow(wrap)
+pub fn format_wire_response_vec(
+    status: u16,
+    content_type: str,
+    extra_headers: str,
+    body: [u8],
+    date_37: [u8],
+    close: bool,
+    is_head: bool,
+) -> (Vec<u8>, u64, u64) {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(192u64 + extra_headers.len() + body.len())
+    let status_line: str = if status == 200u16 {
+        "HTTP/1.1 200 OK\r\n"
+    } else if status == 204u16 {
+        "HTTP/1.1 204 No Content\r\n"
+    } else if status == 206u16 {
+        "HTTP/1.1 206 Partial Content\r\n"
+    } else if status == 304u16 {
+        "HTTP/1.1 304 Not Modified\r\n"
+    } else if status == 400u16 {
+        "HTTP/1.1 400 Bad Request\r\n"
+    } else if status == 404u16 {
+        "HTTP/1.1 404 Not Found\r\n"
+    } else if status == 413u16 {
+        "HTTP/1.1 413 Content Too Large\r\n"
+    } else if status == 416u16 {
+        "HTTP/1.1 416 Range Not Satisfiable\r\n"
+    } else if status == 500u16 {
+        "HTTP/1.1 500 Internal Server Error\r\n"
+    } else if status == 503u16 {
+        "HTTP/1.1 503 Service Unavailable\r\n"
+    } else if status == 504u16 {
+        "HTTP/1.1 504 Gateway Timeout\r\n"
+    } else {
+        "HTTP/1.1 $status \r\n"
+    }
+    out.push_str(status_line)
+    let date_off: u64 = out.len()
+    out.push_bytes(date_37)
+    out.push_str("content-type: ")
+    if content_type.len() > 0u64 {
+        out.push_str(content_type)
+    } else {
+        out.push_str("text/plain; charset=utf-8")
+    }
+    out.push_str("\r\n")
+    let no_body_status: bool = status == 204u16 || status == 304u16 || (status >= 100u16 && status < 200u16)
+    if !no_body_status {
+        out.push_str("content-length: ")
+        out.push_u64(body.len())
+        out.push_str("\r\n")
+    }
+    if close {
+        out.push_str("connection: close\r\n")
+    }
+    if extra_headers.len() > 0u64 {
+        out.push_str(extra_headers)
+    }
+    out.push_str("\r\n")
+    let head_len: u64 = out.len()
+    if !no_body_status && !is_head && body.len() > 0u64 {
+        out.push_bytes(body)
+    }
+    (out.view_of().to_vec(), date_off, head_len)
+}
+
+/// Patch the 37-byte `Date:` header in-place inside a pre-serialized wire buffer (called <= 1x/sec!).
+@overflow(wrap)
+@inline
+pub fn patch_wire_date(mut wire: Vec<u8>, date_off: u64, date_37: [u8]) {
+    if date_off + 37u64 <= wire.len() && date_37.len() == 37u64 {
+        let i: u64 = 0u64
+        while i < 37u64 {
+            wire[date_off + i] = date_37[i]
+            i += 1u64
+        }
+    }
+}
+
+pub fn make_cached_entry(
+    status: u16,
+    move content_type: str,
+    move headers: str,
+    move raw_body: Vec<u8>,
+    expires_at_ns: u64,
+    date_37: [u8],
+) -> CachedEntry {
+    let compressible: bool = raw_body.len() >= COMPRESS_MIN_BYTES
+        && is_compressible_content_type(content_type)
+        && !headers_contain_name(headers, "content-encoding")
+    let zstd_opt: Option<Vec<u8>> = if compressible {
+        let z: Vec<u8> = std.compress.zstd.compress(raw_body.view_of())
+        if z.len() < raw_body.len() { Option.Some(move z) } else { Option.None }
+    } else {
+        Option.None
+    }
+    let gzip_opt: Option<Vec<u8>> = if compressible {
+        let g: Vec<u8> = std.compress.gzip.compress_level(raw_body.view_of(), 1u8)
+        if g.len() < raw_body.len() { Option.Some(move g) } else { Option.None }
+    } else {
+        Option.None
+    }
+    let hit_headers: str = if headers.len() == 0u64 {
+        "x-oxide-cache: HIT\r\n"
+    } else {
+        "${headers}x-oxide-cache: HIT\r\n"
+    }
+    let hit_gzip_headers: str = if headers.len() == 0u64 {
+        "x-oxide-cache: HIT\r\ncontent-encoding: gzip\r\nvary: Accept-Encoding\r\n"
+    } else {
+        "${headers}x-oxide-cache: HIT\r\ncontent-encoding: gzip\r\nvary: Accept-Encoding\r\n"
+    }
+    let hit_zstd_headers: str = if headers.len() == 0u64 {
+        "x-oxide-cache: HIT\r\ncontent-encoding: zstd\r\nvary: Accept-Encoding\r\n"
+    } else {
+        "${headers}x-oxide-cache: HIT\r\ncontent-encoding: zstd\r\nvary: Accept-Encoding\r\n"
+    }
+
+    let (raw_wire, date_off, raw_head_len) = format_wire_response_vec(
+        status,
+        content_type,
+        hit_headers,
+        raw_body.view_of(),
+        date_37,
+        false,
+        false,
+    )
+    let gzip_head_len: u64 = 0u64
+    let gzip_wire: Option<Vec<u8>> = if gzip_opt is .Some(gb) {
+        let (gw, _, ghl) = format_wire_response_vec(status, content_type, hit_gzip_headers, gb.view_of(), date_37, false, false)
+        gzip_head_len = ghl
+        Option.Some(move gw)
+    } else {
+        Option.None
+    }
+    let zstd_head_len: u64 = 0u64
+    let zstd_wire: Option<Vec<u8>> = if zstd_opt is .Some(zb) {
+        let (zw, _, zhl) = format_wire_response_vec(status, content_type, hit_zstd_headers, zb.view_of(), date_37, false, false)
+        zstd_head_len = zhl
+        Option.Some(move zw)
+    } else {
+        Option.None
+    }
+
+    CachedEntry {
+        status,
+        content_type: move content_type,
+        hit_headers,
+        hit_gzip_headers,
+        hit_zstd_headers,
+        raw_body: move raw_body,
+        gzip_body: move gzip_opt,
+        zstd_body: move zstd_opt,
+        date_off,
+        raw_head_len,
+        raw_wire: move raw_wire,
+        gzip_head_len,
+        gzip_wire: move gzip_wire,
+        zstd_head_len,
+        zstd_wire: move zstd_wire,
+        expires_at_ns,
+    }
+}

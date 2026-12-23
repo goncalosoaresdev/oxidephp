@@ -1,0 +1,76 @@
+namespace oxidephp
+
+test "negotiate_encoding prefers zstd over gzip and respects q=0" {
+    assert negotiate_encoding(Option.None) == Encoding.None
+    assert negotiate_encoding(Option.Some("gzip, deflate, br")) == Encoding.Gzip
+    assert negotiate_encoding(Option.Some("gzip, zstd, br")) == Encoding.Zstd
+    assert negotiate_encoding(Option.Some("zstd;q=0, gzip;q=1")) == Encoding.Gzip
+    assert negotiate_encoding(Option.Some("gzip;q=0")) == Encoding.None
+}
+
+test "parse_cache_control_ttl handles public max-age and rejects private/no-store/set-cookie" {
+    assert parse_cache_control_ttl("Cache-Control: public, max-age=1\r\n") == Option.Some(1u64)
+    assert parse_cache_control_ttl("Cache-Control: public, max-age=10, s-maxage=30\r\n") == Option.Some(30u64)
+    assert parse_cache_control_ttl("Cache-Control: private, max-age=60\r\n") == Option.None
+    assert parse_cache_control_ttl("Cache-Control: no-store, max-age=60\r\n") == Option.None
+    assert parse_cache_control_ttl("Cache-Control: public, max-age=60\r\nSet-Cookie: sid=1\r\n") == Option.None
+}
+
+test "parse_cgroup_v2_cpus computes ceiling" {
+    assert parse_cgroup_v2_cpus("max 100000\n") == Option.None
+    assert parse_cgroup_v2_cpus("200000 100000\n") == Option.Some(2u64)
+    assert parse_cgroup_v2_cpus("150000 100000\n") == Option.Some(2u64)
+}
+
+test "build_http_response compresses large JSON with zstd and gzip" {
+    let sc: std.sync.Mutex<std.compress.zstd.CompressScratch> = std.sync.Mutex.new(std.compress.zstd.CompressScratch.new())
+    let payload: Vec<u8> = std.bytes.of_str("{\"items\":[1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10]}")
+    let (resp_z, comp_z) = build_http_response(200u16, move "application/json", move "", payload.clone(), Encoding.Zstd, false, "", sc)
+    assert comp_z
+    assert headers_contain_name(resp_z.headers, "content-encoding")
+
+    let (resp_g, comp_g) = build_http_response(200u16, move "application/json", move "", payload.clone(), Encoding.Gzip, false, "", sc)
+    assert comp_g
+    assert headers_contain_name(resp_g.headers, "content-encoding")
+
+    // SSE streams are never compressed
+    let (resp_sse, comp_sse) = build_http_response(200u16, move "text/event-stream", move "", move payload, Encoding.Zstd, true, "", sc)
+    assert !comp_sse
+    assert !headers_contain_name(resp_sse.headers, "content-encoding")
+    let _ = std.sync.Mutex.into_inner(move sc)
+}
+
+test "format_wire_response_vec formats GET and HEAD with patchable 37-byte Date header" {
+    let d1: Vec<u8> = std.bytes.of_str("Date: Wed, 23 Dec 2026 08:00:00 GMT\r\n")
+    let d2: Vec<u8> = std.bytes.of_str("Date: Wed, 23 Dec 2026 08:00:01 GMT\r\n")
+    let body: Vec<u8> = std.bytes.of_str("{\"ok\":true}")
+    let (wire_get, date_off, head_len) = format_wire_response_vec(200u16, "application/json", "X-Oxide-Cache: HIT\r\n", body.view_of(), d1.view_of(), false, false)
+    assert date_off == 17u64
+    assert wire_get.len() == head_len + body.len()
+    patch_wire_date(mut wire_get, date_off, d2.view_of())
+    assert wire_get[date_off + 30u64] == 49u8 // '1' in 08:00:01
+
+    // HEAD response includes Content-Length matching body, but transmits 0 body bytes on wire
+    let (wire_head, _, head_len2) = format_wire_response_vec(200u16, "application/json", "", body.view_of(), d1.view_of(), false, true)
+    assert wire_head.len() == head_len2
+}
+
+test "vary and cache-control helpers enforce RFC cache safety" {
+    assert !headers_have_uncacheable_vary("")
+    assert !headers_have_uncacheable_vary("vary: Accept-Encoding\r\n")
+    assert headers_have_uncacheable_vary("vary: Origin\r\n")
+    assert headers_have_uncacheable_vary("vary: *\r\n")
+    assert cache_control_forbids_store("cache-control: private, max-age=60\r\n")
+    assert cache_control_forbids_store("cache-control: no-store\r\n")
+    assert !cache_control_forbids_store("cache-control: public, max-age=30\r\n")
+}
+
+test "byte range and ETag helpers match HTTP semantics" {
+    assert etag_matches_header("\"abc-10\"", "\"abc-10\"")
+    assert etag_matches_header("W/\"abc-10\"", "\"abc-10\"")
+    assert !etag_matches_header("\"other\"", "\"abc-10\"")
+    let (k1, s1, e1) = parse_byte_range("bytes=0-9", 100u64)
+    assert k1 == 1u8 && s1 == 0u64 && e1 == 9u64
+    let (k2, _, _) = parse_byte_range("bytes=200-300", 100u64)
+    assert k2 == 2u8
+}

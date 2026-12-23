@@ -1,0 +1,1186 @@
+namespace oxidephp
+
+priv const ADMIN_ROUTE_HEALTHZ: u32 = 100u32
+priv const ADMIN_ROUTE_STATS: u32 = 101u32
+priv const ADMIN_ROUTE_METRICS: u32 = 102u32
+
+pub const HEALTHZ_STARTING_JSON: str = "{\"status\":\"starting\"}"
+pub const HEALTHZ_OK_JSON: str = "{\"status\":\"ok\"}"
+pub const HEALTHZ_DRAINING_JSON: str = "{\"status\":\"draining\"}"
+
+pub const LIFECYCLE_STARTING: u8 = 0u8
+pub const LIFECYCLE_READY: u8 = 1u8
+pub const LIFECYCLE_DRAINING: u8 = 2u8
+
+pub const METHOD_GET_BYTES: [u8; 3] = [71u8, 69u8, 84u8]
+pub const METHOD_HEAD_BYTES: [u8; 4] = [72u8, 69u8, 65u8, 68u8]
+pub const METHOD_POST_BYTES: [u8; 4] = [80u8, 79u8, 83u8, 84u8]
+pub const METHOD_PUT_BYTES: [u8; 3] = [80u8, 85u8, 84u8]
+pub const METHOD_DELETE_BYTES: [u8; 6] = [68u8, 69u8, 76u8, 69u8, 84u8, 69u8]
+pub const METHOD_PATCH_BYTES: [u8; 5] = [80u8, 65u8, 84u8, 67u8, 72u8]
+pub const METHOD_OPTIONS_BYTES: [u8; 7] = [79u8, 80u8, 84u8, 73u8, 79u8, 78u8, 83u8]
+pub const REMOTE_LOOPBACK_BYTES: [u8; 9] = [49u8, 50u8, 55u8, 46u8, 48u8, 46u8, 48u8, 46u8, 49u8]
+
+/// Per-shard 128-byte cache-line-aligned counters: zero cross-core cache-line bouncing!
+pub struct ShardCounters {
+    pub reqs: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    pub hits: std.sync.CachePadded<std.sync.Atomic<u64>>,
+}
+
+pub struct RuntimeShared {
+    pub pool_handle: u64,
+    pub mode: u8,
+    pub php_version: str,
+    pub cache_prefixes: Vec<str>,
+    pub cache_ttl_secs: u64,
+    pub public_dir: str,
+    pub expose_stats: bool,
+    pub access_log: u8,
+    pub log_format: u8,
+    pub gateway_mode: bool,
+    pub drain_timeout_secs: u64,
+    pub trusted_proxies_raw: Vec<str>,
+    pub boot_req_id_prefix: u32,
+    pub amqp_enabled: bool,
+    pub edge_cache: cache.ShardedCache<str, CachedEntry>,
+    pub cache_populated: std.sync.CachePadded<std.sync.Atomic<bool>>,
+    pub lifecycle: std.sync.CachePadded<std.sync.Atomic<u8>>,
+    pub shard0: ShardCounters,
+    pub shard1: ShardCounters,
+    pub shard2: ShardCounters,
+    pub shard3: ShardCounters,
+    pub cache_misses: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    pub compressed_responses: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    pub php_errors: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    pub edge_hits: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    pub streamed_responses: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    pub timed_out_requests: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    pub rejected_body_too_large: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    pub active_connections: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    pub status_2xx: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    pub status_3xx: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    pub status_4xx: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    pub status_5xx: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    pub latency: LatencyHistogram,
+}
+
+pub fn record_status_class(st: RuntimeShared, status: u16) {
+    if status >= 200u16 && status < 300u16 {
+        let _ = st.status_2xx.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    } else if status >= 300u16 && status < 400u16 {
+        let _ = st.status_3xx.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    } else if status >= 400u16 && status < 500u16 {
+        let _ = st.status_4xx.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    } else if status >= 500u16 {
+        let _ = st.status_5xx.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    }
+}
+
+/// Immutable post-startup table of shard Wakers for zero-relay O(1) wake from PHP workers!
+pub linear struct WakeSlot {
+    pub shard_idx: u32,
+    pub waker: std.sys.Waker,
+}
+
+pub fn release_wake_slot(move sl: WakeSlot) {
+    let WakeSlot { shard_idx: _, waker } = move sl
+    waker.release()
+}
+
+priv linear struct WakeTable {
+    w0: Option<std.sys.Waker>,
+    w1: Option<std.sys.Waker>,
+    w2: Option<std.sys.Waker>,
+    w3: Option<std.sys.Waker>,
+    w4: Option<std.sys.Waker>,
+    w5: Option<std.sys.Waker>,
+    w6: Option<std.sys.Waker>,
+    w7: Option<std.sys.Waker>,
+}
+
+priv fn release_opt_waker(move ow: Option<std.sys.Waker>) {
+    if move ow is .Some(w) { w.release() }
+}
+
+priv fn wake_opt(ow: Option<std.sys.Waker>) {
+    if ow is .Some(w) { w.wake() }
+}
+
+priv fn release_wake_table_val(move wt: WakeTable) {
+    let WakeTable { w0, w1, w2, w3, w4, w5, w6, w7 } = move wt
+    release_opt_waker(move w0)
+    release_opt_waker(move w1)
+    release_opt_waker(move w2)
+    release_opt_waker(move w3)
+    release_opt_waker(move w4)
+    release_opt_waker(move w5)
+    release_opt_waker(move w6)
+    release_opt_waker(move w7)
+}
+
+priv fn new_shard_counters() -> ShardCounters {
+    ShardCounters {
+        reqs: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
+        hits: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn bump_single_writer(a: std.sync.Atomic<u64>) {
+    let v: u64 = a.load(std.sync.Ordering.Relaxed)
+    a.store(v + 1u64, std.sync.Ordering.Relaxed)
+}
+
+@inline
+pub fn bump_shard_req(st: RuntimeShared, shard_idx: u32) {
+    let slot: u32 = shard_idx & 3u32
+    if slot == 0u32 {
+        bump_single_writer(st.shard0.reqs.value)
+    } else if slot == 1u32 {
+        bump_single_writer(st.shard1.reqs.value)
+    } else if slot == 2u32 {
+        bump_single_writer(st.shard2.reqs.value)
+    } else {
+        bump_single_writer(st.shard3.reqs.value)
+    }
+}
+
+@inline
+pub fn bump_shard_hit(st: RuntimeShared, shard_idx: u32) {
+    let slot: u32 = shard_idx & 3u32
+    if slot == 0u32 {
+        bump_single_writer(st.shard0.hits.value)
+        bump_single_writer(st.shard0.reqs.value)
+    } else if slot == 1u32 {
+        bump_single_writer(st.shard1.hits.value)
+        bump_single_writer(st.shard1.reqs.value)
+    } else if slot == 2u32 {
+        bump_single_writer(st.shard2.hits.value)
+        bump_single_writer(st.shard2.reqs.value)
+    } else {
+        bump_single_writer(st.shard3.hits.value)
+        bump_single_writer(st.shard3.reqs.value)
+    }
+}
+
+priv fn sum_shard_reqs(st: RuntimeShared) -> u64 {
+    st.shard0.reqs.value.load(std.sync.Ordering.Relaxed)
+        + st.shard1.reqs.value.load(std.sync.Ordering.Relaxed)
+        + st.shard2.reqs.value.load(std.sync.Ordering.Relaxed)
+        + st.shard3.reqs.value.load(std.sync.Ordering.Relaxed)
+}
+
+priv fn sum_shard_hits(st: RuntimeShared) -> u64 {
+    st.shard0.hits.value.load(std.sync.Ordering.Relaxed)
+        + st.shard1.hits.value.load(std.sync.Ordering.Relaxed)
+        + st.shard2.hits.value.load(std.sync.Ordering.Relaxed)
+        + st.shard3.hits.value.load(std.sync.Ordering.Relaxed)
+}
+
+pub fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => if v.len() > 0u64 { v } else { fallback },
+        .None => fallback,
+    }
+}
+
+pub fn env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => parse_u64_simple(v) ?? fallback,
+        .None => fallback,
+    }
+}
+
+pub fn env_bool(name: str, fallback: bool) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes") {
+                true
+            } else if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no") {
+                false
+            } else {
+                fallback
+            }
+        },
+        .None => fallback,
+    }
+}
+
+pub fn detect_container_cpus() -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
+    let host_cpus: u64 = std.num.max<u64>(std.tasks.Tasks.width(), 1u64)
+
+    let v2: str = std.sys.Fs.read_text("/sys/fs/cgroup/cpu.max") ?? ""
+    if v2.len() > 0u64 {
+        let parsed: Option<u64> = parse_cgroup_v2_cpus(v2)
+        if parsed is .Some(c) {
+            return std.num.min<u64>(std.num.max<u64>(c, 1u64), host_cpus)
+        }
+    }
+
+    let q_str: str = std.sys.Fs.read_text("/sys/fs/cgroup/cpu/cpu.cfs_quota_us") ?? ""
+    let p_str: str = std.sys.Fs.read_text("/sys/fs/cgroup/cpu/cpu.cfs_period_us") ?? ""
+    if q_str.len() > 0u64 && p_str.len() > 0u64 {
+        let qt: str = trim_ascii(q_str)
+        let pt: str = trim_ascii(p_str)
+        if parse_u64_simple(qt) is .Some(quota) {
+            if parse_u64_simple(pt) is .Some(period) {
+                if quota > 0u64 && period > 0u64 {
+                    let cpus: u64 = (quota + period - 1u64) / period
+                    return std.num.min<u64>(std.num.max<u64>(cpus, 1u64), host_cpus)
+                }
+            }
+        }
+    }
+
+    host_cpus
+}
+
+pub fn parse_cgroup_v2_cpus(content: str) -> Option<u64> {
+    let trimmed: str = trim_ascii(content)
+    let n: u64 = trimmed.len()
+    let i: u64 = 0u64
+    while i < n && trimmed.byte(i) != 32u8 && trimmed.byte(i) != 9u8 {
+        i += 1u64
+    }
+    if i == 0u64 || i >= n { return Option.None }
+    let q_s: str = trimmed[0u64..i]
+    if q_s == "max" { return Option.None }
+    while i < n && (trimmed.byte(i) == 32u8 || trimmed.byte(i) == 9u8) {
+        i += 1u64
+    }
+    if i >= n { return Option.None }
+    let .Some(quota) = parse_u64_slice(trimmed, 0u64, q_s.len()) else { return Option.None }
+    let .Some(period) = parse_u64_slice(trimmed, i, n) else { return Option.None }
+    if quota == 0u64 || period == 0u64 { return Option.None }
+    Option.Some((quota + period - 1u64) / period)
+}
+
+pub fn trim_ascii(s: str) -> str {
+    let n: u64 = s.len()
+    let start: u64 = 0u64
+    while start < n && is_ascii_ws(s.byte(start)) {
+        start += 1u64
+    }
+    let end: u64 = n
+    while end > start && is_ascii_ws(s.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    let sub: str = s[start..end]
+    sub.clone()
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+pub fn parse_host_port(spec: str, default_addr: u32, default_port: u16) -> (u32, u16) {
+    let n: u64 = spec.len()
+    let colon: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        if spec.byte(i) == 58u8 { colon = i }
+        i += 1u64
+    }
+    if colon >= n {
+        return (default_addr, default_port)
+    }
+    let host_s: str = spec[0u64..colon]
+    let port: u16 = (parse_u64_slice(spec, colon + 1u64, n) ?? default_port.to_u64()).to_u16()
+    let addr: u32 = if host_s == "0.0.0.0" || host_s == "" || host_s == "*" {
+        http.ANY_ADDR
+    } else if host_s == "127.0.0.1" || host_s == "localhost" {
+        http.LOOPBACK
+    } else {
+        parse_ipv4(host_s) ?? default_addr
+    }
+    (addr, port)
+}
+
+priv fn parse_ipv4(s: str) -> Option<u32> {
+    let n: u64 = s.len()
+    let parts: Vec<u32> = Vec.new()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || s.byte(i) == 46u8 {
+            if i == start { return Option.None }
+            let .Some(v) = parse_u64_slice(s, start, i) else { return Option.None }
+            if v > 255u64 { return Option.None }
+            parts.push(v.to_u32())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if parts.len() != 4u64 { return Option.None }
+    Option.Some((parts[0u64] << 24u32) | (parts[1u64] << 16u32) | (parts[2u64] << 8u32) | parts[3u64])
+}
+
+pub fn split_csv(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let n: u64 = raw.len()
+    if n == 0u64 { return out }
+    let i: u64 = 0u64
+    while i < n {
+        let start: u64 = i
+        while i < n && raw.byte(i) != 44u8 {
+            i += 1u64
+        }
+        let end: u64 = i
+        if i < n { i += 1u64 }
+        let seg: str = raw[start..end]
+        let part: str = trim_ascii(seg.clone())
+        if part.len() > 0u64 {
+            out.push(part)
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+@inline
+pub fn span_slice(rx: [u8], sp: std.bytes.Span) -> [u8] from { rx } {
+    let start: u64 = sp.off.to_u64()
+    let end: u64 = start + sp.len.to_u64()
+    if start <= end && end <= rx.len() {
+        rx[start..end]
+    } else {
+        rx[0u64..0u64]
+    }
+}
+
+priv fn set_lifecycle(shared: std.sync.Shared<RuntimeShared>, state: u8) {
+    std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| {
+        st.lifecycle.value.store(state, std.sync.Ordering.Release)
+    })
+}
+
+priv fn release_shared(move s: std.sync.Shared<RuntimeShared>) {
+    std.sync.Shared.release_with<RuntimeShared>(move s, |move st: RuntimeShared| {
+        st.edge_cache.close()
+    })
+}
+
+priv fn close_signals_quiet(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    try {
+        std.sys.Signals.close(move w)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+pub fn shard_put_entry(st: RuntimeShared, key: str, entry: CachedEntry, ttl_ns: u64, now_ns: u64) {
+    let shard: view std.sync.Mutex<cache.Cache<str, CachedEntry>> = st.edge_cache.shard_for_str(key)
+    let k: str = key.clone()
+    let e: CachedEntry = entry.clone()
+    std.sync.Mutex.with<cache.Cache<str, CachedEntry>, ()>(
+        shard,
+        |mut c: cache.Cache<str, CachedEntry>| {
+            let _ = c.put_with_ttl(move k, move e, ttl_ns, now_ns)
+        },
+    )
+    st.cache_populated.value.store(true, std.sync.Ordering.Release)
+}
+
+@inline
+pub fn is_cache_populated(shared: std.sync.Shared<RuntimeShared>) -> bool {
+    std.sync.Shared.with<RuntimeShared, bool>(shared, |st: RuntimeShared| -> bool {
+        st.cache_populated.value.load(std.sync.Ordering.Relaxed)
+    })
+}
+
+pub fn shard_get_entry(
+    st: RuntimeShared,
+    shard_idx: u32,
+    key: str,
+    now_ns: u64,
+) -> Option<CachedEntry> {
+    let shard: view std.sync.Mutex<cache.Cache<str, CachedEntry>> = st.edge_cache.shard_for_str(key)
+    let got: Option<CachedEntry> = std.sync.Mutex.with<cache.Cache<str, CachedEntry>, Option<CachedEntry>>(
+        shard,
+        |mut c: cache.Cache<str, CachedEntry>| -> Option<CachedEntry> {
+            match c.peek_view_at(key, now_ns) {
+                .Some(ev) => Option.Some(ev.to_owned()),
+                .None => Option.None,
+            }
+        },
+    )
+    if got is .Some(_) {
+        bump_shard_hit(st, shard_idx)
+    }
+    move got
+}
+
+pub fn build_stats_json_body(st: RuntimeShared) -> str needs { PhpHost } {
+    let ps: PhpPoolStats = php_read_stats(st.pool_handle)
+    let tot: u64 = sum_shard_reqs(st)
+    let hits: u64 = sum_shard_hits(st)
+    let misses: u64 = st.cache_misses.value.load(std.sync.Ordering.Relaxed)
+    let comp: u64 = st.compressed_responses.value.load(std.sync.Ordering.Relaxed) + ps.compressed_responses
+    let errs: u64 = st.php_errors.value.load(std.sync.Ordering.Relaxed)
+    let cache_len: u64 = st.edge_cache.len()
+    let edge_h: u64 = st.edge_hits.value.load(std.sync.Ordering.Relaxed)
+    let stream_r: u64 = st.streamed_responses.value.load(std.sync.Ordering.Relaxed)
+    let timed_o: u64 = st.timed_out_requests.value.load(std.sync.Ordering.Relaxed)
+    let rej_413: u64 = st.rejected_body_too_large.value.load(std.sync.Ordering.Relaxed)
+    let active_c: u64 = st.active_connections.value.load(std.sync.Ordering.Relaxed)
+    let s2: u64 = st.status_2xx.value.load(std.sync.Ordering.Relaxed)
+    let s3: u64 = st.status_3xx.value.load(std.sync.Ordering.Relaxed)
+    let s4: u64 = st.status_4xx.value.load(std.sync.Ordering.Relaxed)
+    let s5: u64 = st.status_5xx.value.load(std.sync.Ordering.Relaxed)
+    let infl: u64 = PhpHost.in_flight(st.pool_handle)
+    let rss: u64 = PhpHost.process_rss_bytes()
+    let lc: u8 = st.lifecycle.value.load(std.sync.Ordering.Relaxed)
+    let status_s: str = if lc == LIFECYCLE_DRAINING { "draining" } else if ps.active_workers == 0u64 { "unhealthy" } else { "ok" }
+    let ver: str = st.php_version.clone()
+
+    if st.mode == MODE_AMQP {
+        let aq: AmqpStatsSnapshot = php_read_amqp_stats(st.pool_handle)
+        let conn_b: str = if aq.connected != 0u64 { "true" } else { "false" }
+        let rurl: str = php_amqp_redacted_url(st.pool_handle)
+        return "{\"runtime\":\"oxidephp\",\"mode\":\"amqp\",\"status\":\"$status_s\",\"php_version\":\"$ver\",\"url\":\"$rurl\",\"connected\":$conn_b,\"received\":${aq.received},\"acked\":${aq.acked},\"nacked\":${aq.nacked},\"requeued\":${aq.requeued},\"rejected\":${aq.rejected},\"errors\":${aq.errors},\"timeouts\":${aq.timeouts},\"poison_pills\":${aq.poison_pills},\"reconnects\":${aq.reconnects},\"ack_errors\":${aq.ack_errors},\"in_flight\":${aq.in_flight},\"published\":${aq.published},\"publish_errors\":${aq.publish_errors},\"php_requests\":${ps.php_requests},\"active_workers\":${ps.active_workers},\"worker_recycles\":${ps.worker_recycles},\"worker_restarts\":${ps.worker_restarts},\"gc_runs\":${ps.gc_runs},\"current_php_memory_bytes\":${ps.current_php_memory_bytes},\"peak_php_memory_bytes\":${ps.peak_php_memory_bytes},\"process_rss_bytes\":$rss}"
+    }
+
+    let aq_pub: str = if st.amqp_enabled {
+        let aq: AmqpStatsSnapshot = php_read_amqp_stats(st.pool_handle)
+        ",\"amqp_published\":${aq.published},\"amqp_publish_errors\":${aq.publish_errors}"
+    } else {
+        ""
+    }
+    "{\"runtime\":\"oxidephp\",\"status\":\"$status_s\",\"php_version\":\"$ver\",\"total_requests\":$tot,\"edge_hits\":$edge_h,\"cache_hits\":$hits,\"cache_misses\":$misses,\"cache_entries\":$cache_len,\"compressed_responses\":$comp,\"streamed_responses\":$stream_r,\"timed_out_requests\":$timed_o,\"rejected_body_too_large\":$rej_413,\"status_2xx\":$s2,\"status_3xx\":$s3,\"status_4xx\":$s4,\"status_5xx\":$s5,\"php_requests\":${ps.php_requests},\"async_io_ops\":${ps.async_io_ops},\"active_workers\":${ps.active_workers},\"active_connections\":$active_c,\"worker_recycles\":${ps.worker_recycles},\"worker_restarts\":${ps.worker_restarts},\"gc_runs\":${ps.gc_runs},\"php_errors\":$errs,\"in_flight\":$infl,\"current_php_memory_bytes\":${ps.current_php_memory_bytes},\"worker_max_php_memory_bytes\":${ps.worker_max_php_memory_bytes},\"peak_php_memory_bytes\":${ps.peak_php_memory_bytes},\"process_rss_bytes\":$rss$aq_pub}"
+}
+
+pub fn build_prometheus_metrics_body(st: RuntimeShared) -> str needs { PhpHost } {
+    let ps: PhpPoolStats = php_read_stats(st.pool_handle)
+    let tot: u64 = sum_shard_reqs(st)
+    let hits: u64 = sum_shard_hits(st)
+    let misses: u64 = st.cache_misses.value.load(std.sync.Ordering.Relaxed)
+    let comp: u64 = st.compressed_responses.value.load(std.sync.Ordering.Relaxed) + ps.compressed_responses
+    let edge_h: u64 = st.edge_hits.value.load(std.sync.Ordering.Relaxed)
+    let stream_r: u64 = st.streamed_responses.value.load(std.sync.Ordering.Relaxed)
+    let timed_o: u64 = st.timed_out_requests.value.load(std.sync.Ordering.Relaxed)
+    let rej_413: u64 = st.rejected_body_too_large.value.load(std.sync.Ordering.Relaxed)
+    let active_c: u64 = st.active_connections.value.load(std.sync.Ordering.Relaxed)
+    let s2: u64 = st.status_2xx.value.load(std.sync.Ordering.Relaxed)
+    let s3: u64 = st.status_3xx.value.load(std.sync.Ordering.Relaxed)
+    let s4: u64 = st.status_4xx.value.load(std.sync.Ordering.Relaxed)
+    let s5: u64 = st.status_5xx.value.load(std.sync.Ordering.Relaxed)
+    let infl: u64 = PhpHost.in_flight(st.pool_handle)
+    let rss: u64 = PhpHost.process_rss_bytes()
+    let lc: u8 = st.lifecycle.value.load(std.sync.Ordering.Relaxed)
+    let up: u64 = if lc == LIFECYCLE_READY && ps.active_workers > 0u64 { 1u64 } else { 0u64 }
+    let ver: str = st.php_version.clone()
+
+    // Cumulative latency histogram buckets
+    let c0: u64 = st.latency.b0.load(std.sync.Ordering.Relaxed)
+    let c1: u64 = c0 + st.latency.b1.load(std.sync.Ordering.Relaxed)
+    let c2: u64 = c1 + st.latency.b2.load(std.sync.Ordering.Relaxed)
+    let c3: u64 = c2 + st.latency.b3.load(std.sync.Ordering.Relaxed)
+    let c4: u64 = c3 + st.latency.b4.load(std.sync.Ordering.Relaxed)
+    let c5: u64 = c4 + st.latency.b5.load(std.sync.Ordering.Relaxed)
+    let c6: u64 = c5 + st.latency.b6.load(std.sync.Ordering.Relaxed)
+    let c7: u64 = c6 + st.latency.b7.load(std.sync.Ordering.Relaxed)
+    let c8: u64 = c7 + st.latency.b8.load(std.sync.Ordering.Relaxed)
+    let c9: u64 = c8 + st.latency.b9.load(std.sync.Ordering.Relaxed)
+    let c10: u64 = c9 + st.latency.b10.load(std.sync.Ordering.Relaxed)
+    let c11: u64 = c10 + st.latency.b11.load(std.sync.Ordering.Relaxed)
+    let hcnt: u64 = st.latency.count.load(std.sync.Ordering.Relaxed)
+    let hsum_us: u64 = st.latency.sum_us.load(std.sync.Ordering.Relaxed)
+    let hsum_s: u64 = hsum_us / 1_000_000u64
+    let hsum_rem: u64 = hsum_us % 1_000_000u64
+
+    let amqp_sec: str = if st.mode == MODE_AMQP || st.amqp_enabled {
+        let aq: AmqpStatsSnapshot = php_read_amqp_stats(st.pool_handle)
+        "# TYPE oxide_amqp_connected gauge\noxide_amqp_connected ${aq.connected}\n# TYPE oxide_amqp_messages_received_total counter\noxide_amqp_messages_received_total ${aq.received}\n# TYPE oxide_amqp_messages_handled_total counter\noxide_amqp_messages_handled_total{outcome=\"ack\"} ${aq.acked}\noxide_amqp_messages_handled_total{outcome=\"nack\"} ${aq.nacked}\noxide_amqp_messages_handled_total{outcome=\"requeue\"} ${aq.requeued}\noxide_amqp_messages_handled_total{outcome=\"reject\"} ${aq.rejected}\noxide_amqp_messages_handled_total{outcome=\"error\"} ${aq.errors}\noxide_amqp_messages_handled_total{outcome=\"timeout\"} ${aq.timeouts}\noxide_amqp_messages_handled_total{outcome=\"poison_pill\"} ${aq.poison_pills}\n# TYPE oxide_amqp_reconnects_total counter\noxide_amqp_reconnects_total ${aq.reconnects}\n# TYPE oxide_amqp_ack_errors_total counter\noxide_amqp_ack_errors_total ${aq.ack_errors}\n# TYPE oxide_amqp_in_flight gauge\noxide_amqp_in_flight ${aq.in_flight}\n# TYPE oxide_amqp_published_total counter\noxide_amqp_published_total ${aq.published}\n# TYPE oxide_amqp_publish_errors_total counter\noxide_amqp_publish_errors_total ${aq.publish_errors}\n"
+    } else {
+        ""
+    }
+
+    "# TYPE oxide_info gauge\noxide_info{php_version=\"$ver\"} 1\n# TYPE oxide_up gauge\noxide_up $up\n# TYPE oxide_requests_total counter\noxide_requests_total $tot\n# TYPE oxide_http_responses_total counter\noxide_http_responses_total{status_class=\"2xx\"} $s2\noxide_http_responses_total{status_class=\"3xx\"} $s3\noxide_http_responses_total{status_class=\"4xx\"} $s4\noxide_http_responses_total{status_class=\"5xx\"} $s5\n# TYPE oxide_request_duration_seconds histogram\noxide_request_duration_seconds_bucket{le=\"0.001\"} $c0\noxide_request_duration_seconds_bucket{le=\"0.005\"} $c1\noxide_request_duration_seconds_bucket{le=\"0.01\"} $c2\noxide_request_duration_seconds_bucket{le=\"0.025\"} $c3\noxide_request_duration_seconds_bucket{le=\"0.05\"} $c4\noxide_request_duration_seconds_bucket{le=\"0.1\"} $c5\noxide_request_duration_seconds_bucket{le=\"0.25\"} $c6\noxide_request_duration_seconds_bucket{le=\"0.5\"} $c7\noxide_request_duration_seconds_bucket{le=\"1\"} $c8\noxide_request_duration_seconds_bucket{le=\"2.5\"} $c9\noxide_request_duration_seconds_bucket{le=\"5\"} $c10\noxide_request_duration_seconds_bucket{le=\"10\"} $c11\noxide_request_duration_seconds_bucket{le=\"+Inf\"} $hcnt\noxide_request_duration_seconds_sum $hsum_s.$hsum_rem\noxide_request_duration_seconds_count $hcnt\n# TYPE oxide_in_flight_requests gauge\noxide_in_flight_requests $infl\n# TYPE oxide_active_connections gauge\noxide_active_connections $active_c\n# TYPE oxide_edge_hits_total counter\noxide_edge_hits_total $edge_h\n# TYPE oxide_cache_hits_total counter\noxide_cache_hits_total $hits\n# TYPE oxide_cache_misses_total counter\noxide_cache_misses_total $misses\n# TYPE oxide_compressed_responses_total counter\noxide_compressed_responses_total $comp\n# TYPE oxide_streamed_responses_total counter\noxide_streamed_responses_total $stream_r\n# TYPE oxide_timed_out_requests_total counter\noxide_timed_out_requests_total $timed_o\n# TYPE oxide_rejected_body_too_large_total counter\noxide_rejected_body_too_large_total $rej_413\n# TYPE oxide_php_workers_active gauge\noxide_php_workers_active ${ps.active_workers}\n# TYPE oxide_php_requests_total counter\noxide_php_requests_total ${ps.php_requests}\n# TYPE oxide_php_async_io_ops_total counter\noxide_php_async_io_ops_total ${ps.async_io_ops}\n# TYPE oxide_php_worker_recycles_total counter\noxide_php_worker_recycles_total ${ps.worker_recycles}\n# TYPE oxide_php_worker_restarts_total counter\noxide_php_worker_restarts_total ${ps.worker_restarts}\n# TYPE oxide_php_gc_runs_total counter\noxide_php_gc_runs_total ${ps.gc_runs}\n# TYPE oxide_php_memory_bytes gauge\noxide_php_memory_bytes ${ps.current_php_memory_bytes}\n# TYPE oxide_php_worker_max_memory_bytes gauge\noxide_php_worker_max_memory_bytes ${ps.worker_max_php_memory_bytes}\n# TYPE oxide_php_peak_memory_bytes gauge\noxide_php_peak_memory_bytes ${ps.peak_php_memory_bytes}\n# TYPE oxide_process_resident_memory_bytes gauge\noxide_process_resident_memory_bytes $rss\n# TYPE oxide_process_rss_bytes gauge\noxide_process_rss_bytes $rss\n$amqp_sec"
+}
+
+priv layer AdminExchange(shared: std.sync.Shared<RuntimeShared>): http.Exchange needs { PhpHost } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(http.Method.Get, "/healthz", ADMIN_ROUTE_HEALTHZ, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Get, "/_oxide/stats", ADMIN_ROUTE_STATS, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Get, "/metrics", ADMIN_ROUTE_METRICS, http.BodyPlan.Discard)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == ADMIN_ROUTE_HEALTHZ {
+            let (lc, mode, pool_h) = std.sync.Shared.with<RuntimeShared, (u8, u8, u64)>(shared, |st: RuntimeShared| -> (u8, u8, u64) {
+                (st.lifecycle.value.load(std.sync.Ordering.Relaxed), st.mode, st.pool_handle)
+            })
+            let healthy: bool = if lc != LIFECYCLE_READY {
+                false
+            } else if mode == MODE_AMQP {
+                let aq: AmqpStatsSnapshot = php_read_amqp_stats(pool_h)
+                aq.connected != 0u64
+            } else {
+                true
+            }
+            let (st_c, body_s) = if healthy {
+                (200u16, HEALTHZ_OK_JSON)
+            } else if lc == LIFECYCLE_DRAINING {
+                (503u16, HEALTHZ_DRAINING_JSON)
+            } else {
+                (503u16, HEALTHZ_STARTING_JSON)
+            }
+            return http.Outcome.Reply(http.Response {
+                status: st_c,
+                content_type: "application/json",
+                headers: "",
+                body: http.Body.Text(body_s),
+            })
+        }
+
+        if meta.route_id == ADMIN_ROUTE_STATS {
+            let json: str = std.sync.Shared.with<RuntimeShared, str>(shared, |st: RuntimeShared| -> str {
+                build_stats_json_body(st)
+            })
+            return http.Outcome.Reply(http.Response {
+                status: 200u16,
+                content_type: "application/json",
+                headers: "",
+                body: http.Body.Text(json),
+            })
+        }
+
+        if meta.route_id == ADMIN_ROUTE_METRICS {
+            let prom: str = std.sync.Shared.with<RuntimeShared, str>(shared, |st: RuntimeShared| -> str {
+                build_prometheus_metrics_body(st)
+            })
+            return http.Outcome.Reply(http.Response {
+                status: 200u16,
+                content_type: "text/plain; version=0.0.4; charset=utf-8",
+                headers: "",
+                body: http.Body.Text(prom),
+            })
+        }
+
+        http.Outcome.Reply(http.Response.status(404u16))
+    }
+}
+
+priv fn run_php_pool(
+    pool_handle: u64,
+    wt: WakeTable,
+) needs { PhpHost } {
+    let _ = PhpHost.run_pool(
+        pool_handle,
+        |_ctx: std.ffi.Ctx, sidx: u32| {
+            if sidx == 0u32 { wake_opt(wt.w0) }
+            else if sidx == 1u32 { wake_opt(wt.w1) }
+            else if sidx == 2u32 { wake_opt(wt.w2) }
+            else if sidx == 3u32 { wake_opt(wt.w3) }
+            else if sidx == 4u32 { wake_opt(wt.w4) }
+            else if sidx == 5u32 { wake_opt(wt.w5) }
+            else if sidx == 6u32 { wake_opt(wt.w6) }
+            else if sidx == 7u32 { wake_opt(wt.w7) }
+        },
+        std.ffi.Ctx.null(),
+    )
+}
+
+priv fn run_admin_server(
+    move srv: http.BoundServer,
+    shared: std.sync.Shared<RuntimeShared>,
+) needs { PhpHost, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    provide { AdminExchange(shared), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        try {
+            srv.run()?
+        } catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("admin server io error"),
+            _ => std.sys.Stdio.eprintln("admin server route conflict"),
+        }
+    }
+}
+
+priv fn join_csv(items: Vec<str>) -> str {
+    if items.len() == 0u64 { return "" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(items[i].clone())
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { PhpHost, std.tasks.PoolTasks } {
+        let cfg: RuntimeConfig = load_config_full()
+        if cfg.exit_immediately {
+            return cfg.exit_code
+        }
+        if cfg.mock_upstream_enabled {
+            return run_mock_upstream_server(cfg.listen_addr, cfg.listen_port, cfg.mock_upstream_delay_ms)
+        }
+
+        // Fail-fast AMQP validation before booting libphp workers
+        if cfg.mode == MODE_AMQP {
+            if cfg.amqp.url.len() == 0u64 {
+                std.sys.Stdio.eprintln("AMQP mode requires --amqp-url / OXIDE_AMQP_URL")
+                return 1u8
+            }
+            if !cfg.amqp.url.starts_with("amqp://") && !cfg.amqp.url.starts_with("amqps://") {
+                std.sys.Stdio.eprintln("Invalid AMQP URL scheme: expected amqp:// or amqps://")
+                return 1u8
+            }
+            if cfg.amqp.queues.len() == 0u64 {
+                std.sys.Stdio.eprintln("AMQP mode requires at least one queue via --amqp-queue / OXIDE_AMQP_QUEUE")
+                return 1u8
+            }
+        }
+
+        let php_ver: str = php_version_str()
+
+        let sig_watcher_opt: Option<std.sys.SignalWatcher> = try {
+            Option.Some(std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+
+        let shards: u64 = std.num.min<u64>(std.num.max<u64>(cfg.http_threads, 1u64), 8u64)
+        let script_b: Vec<u8> = std.bytes.of_str(cfg.script_path.clone())
+        let ini_b: Vec<u8> = std.bytes.of_str("")
+
+        let pool_handle: u64 = PhpHost.pool_create(
+            script_b.view_of(),
+            ini_b.view_of(),
+            cfg.php_workers,
+            shards.to_u32(),
+            cfg.max_requests,
+            cfg.max_memory_mb,
+            cfg.gc_interval,
+            cfg.request_timeout_secs,
+            if cfg.expose_errors { 1i32 } else { 0i32 },
+        )
+        if pool_handle == 0u64 {
+            std.sys.Stdio.eprintln("Failed to initialize embedded ZTS libphp runtime for ${cfg.script_path}")
+            if move sig_watcher_opt is .Some(w) { close_signals_quiet(move w) }
+            return 1u8
+        }
+        defer PhpHost.destroy(pool_handle)
+
+        if cfg.gateway_mode {
+            PhpHost.set_gateway_mode(pool_handle, 1i32)
+        }
+
+        // Dedicated AMQP publisher pool (works in BOTH HTTP and AMQP modes whenever OXIDE_AMQP_URL is set)
+        let amqp_pub_ok: bool = false
+        if cfg.amqp.url.len() > 0u64 {
+            let amqp_url_b: Vec<u8> = std.bytes.of_str(cfg.amqp.url.clone())
+            if PhpHost.init_amqp_publisher(
+                pool_handle,
+                amqp_url_b.view_of(),
+                cfg.amqp.heartbeat_secs,
+                cfg.amqp.connection_timeout_secs,
+                cfg.amqp.publish_timeout_secs,
+            ) == 0i32 {
+                amqp_pub_ok = true
+            }
+        }
+
+        if cfg.mode == MODE_AMQP {
+            let url_b: Vec<u8> = std.bytes.of_str(cfg.amqp.url.clone())
+            let q_b: Vec<u8> = std.bytes.of_str(join_csv(cfg.amqp.queues.clone()))
+            let ct_b: Vec<u8> = std.bytes.of_str(cfg.amqp.consumer_tag.clone())
+            let ex_b: Vec<u8> = std.bytes.of_str(cfg.amqp.exchange.clone())
+            let rk_b: Vec<u8> = std.bytes.of_str(join_csv(cfg.amqp.routing_keys.clone()))
+            let dlx_b: Vec<u8> = std.bytes.of_str(cfg.amqp.dlx.clone())
+            if PhpHost.init_amqp_consumer(
+                pool_handle,
+                url_b.view_of(),
+                q_b.view_of(),
+                ct_b.view_of(),
+                ex_b.view_of(),
+                rk_b.view_of(),
+                dlx_b.view_of(),
+                cfg.amqp.prefetch,
+                cfg.amqp.heartbeat_secs,
+                cfg.amqp.connection_timeout_secs,
+                if cfg.amqp.declare_queue { 1i32 } else { 0i32 },
+                cfg.amqp.queue_type.to_i32(),
+                cfg.amqp.exchange_type.to_i32(),
+                cfg.amqp.on_error.to_i32(),
+                cfg.amqp.on_timeout.to_i32(),
+                cfg.amqp.max_redeliveries,
+                cfg.amqp.reconnect_min_ms,
+                cfg.amqp.reconnect_max_ms,
+                cfg.drain_timeout_secs,
+            ) != 0i32 {
+                std.sys.Stdio.eprintln("Failed to initialize AMQP consumer")
+                if move sig_watcher_opt is .Some(w) { close_signals_quiet(move w) }
+                return 1u8
+            }
+        }
+
+        let cache_cfg: cache.Config = cache.Config {
+            max_entries: 16384u64,
+            ttl_ns: cfg.cache_ttl_secs * 1_000_000_000u64,
+            policy: cache.Policy.TinyLfu,
+        }
+        let edge_cache: cache.ShardedCache<str, CachedEntry> = cache.ShardedCache.new<str, CachedEntry>(cache_cfg, 16u64) catch {
+            _ => {
+                std.sys.Stdio.eprintln("Failed to initialize ShardedCache")
+                if move sig_watcher_opt is .Some(w) { close_signals_quiet(move w) }
+                return 1u8
+            },
+        }
+
+        let boot_prefix: u32 = (std.sys.Clock.now() ^ 0xA5A5_5A5Au64).to_u32()
+
+        let shared: std.sync.Shared<RuntimeShared> = std.sync.Shared.new(RuntimeShared {
+            pool_handle,
+            mode: cfg.mode,
+            php_version: php_ver.clone(),
+            cache_prefixes: cfg.cache_prefixes,
+            cache_ttl_secs: cfg.cache_ttl_secs,
+            public_dir: cfg.public_dir,
+            expose_stats: cfg.expose_stats,
+            access_log: cfg.access_log,
+            log_format: cfg.log_format,
+            gateway_mode: cfg.gateway_mode,
+            drain_timeout_secs: cfg.drain_timeout_secs,
+            trusted_proxies_raw: cfg.trusted_proxies,
+            boot_req_id_prefix: boot_prefix,
+            amqp_enabled: amqp_pub_ok || cfg.mode == MODE_AMQP,
+            edge_cache: move edge_cache,
+            cache_populated: std.sync.CachePadded { value: std.sync.Atomic.new<bool>(false) },
+            lifecycle: std.sync.CachePadded { value: std.sync.Atomic.new<u8>(LIFECYCLE_STARTING) },
+            shard0: new_shard_counters(),
+            shard1: new_shard_counters(),
+            shard2: new_shard_counters(),
+            shard3: new_shard_counters(),
+            cache_misses: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
+            compressed_responses: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
+            php_errors: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
+            edge_hits: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
+            streamed_responses: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
+            timed_out_requests: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
+            rejected_body_too_large: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
+            active_connections: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
+            status_2xx: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
+            status_3xx: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
+            status_4xx: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
+            status_5xx: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
+            latency: new_latency_histogram(),
+        })
+        defer release_shared(move shared)
+
+        // ==================== AMQP Consumer Mode ====================
+        if cfg.mode == MODE_AMQP {
+            let admin_ch: std.sync.Channel<http.BoundServer> = std.sync.Channel.new<http.BoundServer>(1u64)
+            let sig_ch: std.sync.Channel<std.sys.SignalWatcher> = std.sync.Channel.new<std.sys.SignalWatcher>(1u64)
+            let handle_ch: std.sync.Channel<http.ServerHandle> = std.sync.Channel.new<http.ServerHandle>(2u64)
+            let has_admin: bool = false
+            if cfg.admin_enabled {
+                let abind: Option<(http.BoundServer, http.ServerHandle)> = try {
+                    Option.Some(http.BoundServer.bind(http.ServerConfig {
+                        addr: cfg.admin_addr,
+                        port: cfg.admin_port,
+                        reuseport: false,
+                        max_conns: 128u64,
+                        drain_ms: 2000u64,
+                    })?)
+                } catch {
+                    std.sys.IoError { .. } => Option.None,
+                }
+                if move abind is .Some((asrv, ah)) {
+                    if handle_ch.try_send(move ah) is .Err(e) {
+                        match move e { .Full { item } => item.release(), .Closed { item } => item.release() }
+                    }
+                    if admin_ch.try_send(move asrv) is .Err(e) {
+                        match move e { .Full { item } => item.close(), .Closed { item } => item.close() }
+                    }
+                    has_admin = true
+                }
+            }
+            let has_sig: bool = false
+            if move sig_watcher_opt is .Some(w) {
+                if sig_ch.try_send(move w) is .Err(e) {
+                    match move e { .Full { item } => close_signals_quiet(move item), .Closed { item } => close_signals_quiet(move item) }
+                }
+                has_sig = true
+            }
+
+            let exit_code_amqp: u8 = 0u8
+            scope {
+                let bg_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                if has_admin {
+                    bg_tasks.push_linear(fork {
+                        let s_ref: std.sync.Shared<RuntimeShared> = shared.share()
+                        defer release_shared(move s_ref)
+                        if admin_ch.try_recv() is .Ok(asrv) {
+                            run_admin_server(move asrv, s_ref)
+                        }
+                    })
+                }
+                let pool_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    let wt_empty: WakeTable = WakeTable {
+                        w0: Option.None, w1: Option.None, w2: Option.None, w3: Option.None,
+                        w4: Option.None, w5: Option.None, w6: Option.None, w7: Option.None,
+                    }
+                    run_php_pool(pool_handle, wt_empty)
+                    release_wake_table_val(move wt_empty)
+                }
+
+                let ready_rc: i32 = PhpHost.wait_ready(pool_handle, cfg.startup_timeout_secs)
+                if ready_rc != 0i32 {
+                    std.sys.Stdio.eprintln("Failed to boot embedded ZTS libphp AMQP workers for ${cfg.script_path}")
+                    exit_code_amqp = 1u8
+                } else if PhpHost.start_amqp_consumer(pool_handle) != 0i32 {
+                    std.sys.Stdio.eprintln("Failed to start AMQP consumer thread")
+                    exit_code_amqp = 1u8
+                } else {
+                    set_lifecycle(shared, LIFECYCLE_READY)
+                    let _ = std.sys.Stdio.write_out(
+                        "OxidePHP AMQP consumer ready | php=${php_ver} | php_workers=${cfg.php_workers} | queues=${join_csv(cfg.amqp.queues.clone())} | prefetch=${cfg.amqp.prefetch}\n"
+                    ) ?? ()
+                    if has_sig {
+                        if sig_ch.try_recv() is .Ok(w) {
+                            let _ = try { let _ = std.sys.Signals.wait(w, Option.None)?; () } catch { std.sys.IoError { .. } => () }
+                            close_signals_quiet(move w)
+                        }
+                    }
+                }
+
+                set_lifecycle(shared, LIFECYCLE_DRAINING)
+                PhpHost.stop_amqp_consumer(pool_handle)
+                PhpHost.begin_shutdown(pool_handle)
+                loop {
+                    match handle_ch.try_recv() {
+                        .Ok(h) => { h.shutdown(); h.release() },
+                        .Err(_) => break,
+                    }
+                }
+                let _ = std.tasks.Task.join_ok(move pool_task)
+                Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move bg_tasks, |move t: std.tasks.Task<(), std.tasks.NoError>| {
+                    let _ = std.tasks.Task.join_ok(move t)
+                })
+            }
+            admin_ch.close_drain(|move s: http.BoundServer| { s.close() })
+            sig_ch.close_drain(|move w: std.sys.SignalWatcher| { close_signals_quiet(move w) })
+            handle_ch.close_drain(|move h: http.ServerHandle| { h.release() })
+            return exit_code_amqp
+        }
+
+        // ==================== HTTP Mode ====================
+        let unix_fd_shard0: i32 = -1i32
+        if cfg.unix_socket.len() > 0u64 {
+            let ub: Vec<u8> = std.bytes.of_str(cfg.unix_socket.clone())
+            unix_fd_shard0 = PhpHost.unix_listen(ub.view_of(), 4096i32)
+            if unix_fd_shard0 < 0i32 {
+                std.sys.Stdio.eprintln("Failed to bind Unix domain socket at ${cfg.unix_socket}")
+                if move sig_watcher_opt is .Some(w) { close_signals_quiet(move w) }
+                return 1u8
+            }
+        }
+
+        let per_shard_conns: u64 = std.num.max<u64>(cfg.max_connections / shards, 256u64)
+
+        let fd_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(shards + 1u64)
+        let admin_ch: std.sync.Channel<http.BoundServer> = std.sync.Channel.new<http.BoundServer>(1u64)
+        let sig_ch: std.sync.Channel<std.sys.SignalWatcher> = std.sync.Channel.new<std.sys.SignalWatcher>(1u64)
+        let handles: Vec<http.ServerHandle> = Vec.new_linear<http.ServerHandle>()
+        let use_reuseport: bool = shards > 1u64
+        let listen_sock_addr: std.sys.SocketAddr = std.sys.SocketAddr.V4 {
+            ip: std.sys.Ipv4Addr { addr: cfg.listen_addr },
+            port: cfg.listen_port,
+        }
+        let listen_opts: std.sys.ListenOptions = std.sys.ListenOptions {
+            reuse_addr: true,
+            reuse_port: use_reuseport,
+            backlog: 4096i32,
+        }
+
+        let i: u64 = 0u64
+        while i < shards {
+            let bind_res: Option<std.os.Fd> = try {
+                let lfd: std.os.Fd = std.sys.Net.listen(listen_sock_addr, listen_opts)?
+                let nb_ok: bool = try {
+                    std.sys.Net.set_nonblocking(lfd, true)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !nb_ok {
+                    std.sys.Net.close_quiet(move lfd)
+                    Option.None
+                } else {
+                    Option.Some(move lfd)
+                }
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+            }
+            match move bind_res {
+                .Some(lfd) => {
+                    if fd_ch.try_send(move lfd) is .Err(e) {
+                        match move e {
+                            .Full { item } => std.sys.Net.close_quiet(move item),
+                            .Closed { item } => std.sys.Net.close_quiet(move item),
+                        }
+                    }
+                },
+                .None => {
+                    std.sys.Stdio.eprintln("Failed to bind HTTP shard $i on port ${cfg.listen_port}")
+                    fd_ch.close_drain(|move f: std.os.Fd| { std.sys.Net.close_quiet(move f) })
+                    admin_ch.close_drain(|move s: http.BoundServer| { s.close() })
+                    sig_ch.close_drain(|move w: std.sys.SignalWatcher| { close_signals_quiet(move w) })
+                    Vec.drain_with<http.ServerHandle>(move handles, |move h: http.ServerHandle| { h.release() })
+                    if move sig_watcher_opt is .Some(w) { close_signals_quiet(move w) }
+                    return 1u8
+                },
+            }
+            i += 1u64
+        }
+
+        let has_admin: bool = false
+        if cfg.admin_enabled {
+            let abind: Option<(http.BoundServer, http.ServerHandle)> = try {
+                Option.Some(http.BoundServer.bind(http.ServerConfig {
+                    addr: cfg.admin_addr,
+                    port: cfg.admin_port,
+                    reuseport: false,
+                    max_conns: 128u64,
+                    drain_ms: 2000u64,
+                })?)
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+            }
+            if move abind is .Some((asrv, ah)) {
+                if admin_ch.try_send(move asrv) is .Err(e) {
+                    match move e {
+                        .Full { item } => item.close(),
+                        .Closed { item } => item.close(),
+                    }
+                } else {
+                    has_admin = true
+                }
+                handles.push_linear(move ah)
+            }
+        }
+
+        let has_sig: bool = false
+        if move sig_watcher_opt is .Some(w) {
+            if sig_ch.try_send(move w) is .Err(e) {
+                match move e {
+                    .Full { item } => close_signals_quiet(move item),
+                    .Closed { item } => close_signals_quiet(move item),
+                }
+            } else {
+                has_sig = true
+            }
+        }
+
+        let handle_ch: std.sync.Channel<http.ServerHandle> = std.sync.Channel.new<http.ServerHandle>(handles.len() + 2u64)
+        let hi: u64 = 0u64
+        while hi < handles.len() {
+            if handle_ch.try_send(handles[hi].share()) is .Err(e) {
+                match move e {
+                    .Full { item } => item.release(),
+                    .Closed { item } => item.release(),
+                }
+            }
+            hi += 1u64
+        }
+
+        let wake_reg_ch: std.sync.Channel<WakeSlot> = std.sync.Channel.new<WakeSlot>(shards + 2u64)
+        let wake_reg_sink: std.sync.Sink<WakeSlot> = wake_reg_ch.sink()
+        let shut_wake_ch: std.sync.Channel<std.sys.Waker> = std.sync.Channel.new<std.sys.Waker>(shards + 2u64)
+        let shut_wake_sink: std.sync.Sink<std.sys.Waker> = shut_wake_ch.sink()
+        let exit_code: u8 = 0u8
+        let max_body_bytes: u64 = cfg.max_body_bytes
+        let req_timeout_secs: u64 = cfg.request_timeout_secs
+
+        scope {
+            let http_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+
+            if has_sig {
+                http_tasks.push_linear(fork {
+                    let s_ref: std.sync.Shared<RuntimeShared> = shared.share()
+                    defer release_shared(move s_ref)
+                    if sig_ch.try_recv() is .Ok(w) {
+                        loop {
+                            let lc_now: u8 = std.sync.Shared.with<RuntimeShared, u8>(s_ref, |st: RuntimeShared| -> u8 {
+                                st.lifecycle.value.load(std.sync.Ordering.Acquire)
+                            })
+                            if lc_now == LIFECYCLE_DRAINING { break }
+                            let got_sig: bool = try {
+                                match std.sys.Signals.wait(w, Option.Some(200_000_000u64))? {
+                                    .Some(_) => true,
+                                    .None => false,
+                                }
+                            } catch {
+                                std.sys.IoError { .. } => false,
+                            }
+                            if got_sig { break }
+                        }
+                        close_signals_quiet(move w)
+                        set_lifecycle(s_ref, LIFECYCLE_DRAINING)
+                        loop {
+                            match shut_wake_ch.try_recv() {
+                                .Ok(sw) => {
+                                    sw.wake()
+                                    sw.release()
+                                },
+                                .Err(_) => break,
+                            }
+                        }
+                        loop {
+                            match handle_ch.try_recv() {
+                                .Ok(h) => {
+                                    h.shutdown()
+                                    h.release()
+                                },
+                                .Err(_) => break,
+                            }
+                        }
+                    }
+                })
+            }
+
+            if has_admin {
+                http_tasks.push_linear(fork {
+                    let s_ref: std.sync.Shared<RuntimeShared> = shared.share()
+                    defer release_shared(move s_ref)
+                    if admin_ch.try_recv() is .Ok(asrv) {
+                        run_admin_server(move asrv, s_ref)
+                    }
+                })
+            }
+
+            let shard_idx: u64 = 0u64
+            while shard_idx < shards {
+                let idx: u32 = shard_idx.to_u32()
+                shard_idx += 1u64
+                http_tasks.push_linear(fork {
+                    let s_ref: std.sync.Shared<RuntimeShared> = shared.share()
+                    defer release_shared(move s_ref)
+                    let ws_ref: std.sync.Sink<WakeSlot> = wake_reg_sink.share()
+                    defer ws_ref.release()
+                    let sw_ref: std.sync.Sink<std.sys.Waker> = shut_wake_sink.share()
+                    defer sw_ref.release()
+                    if fd_ch.try_recv() is .Ok(lfd) {
+                        let ufd: i32 = if idx == 0u32 { unix_fd_shard0 } else { -1i32 }
+                        run_fast_http_shard(
+                            idx,
+                            pool_handle,
+                            move lfd,
+                            ufd,
+                            per_shard_conns,
+                            max_body_bytes,
+                            req_timeout_secs,
+                            ws_ref,
+                            sw_ref,
+                            s_ref,
+                        )
+                    }
+                })
+            }
+
+            // Collect all HTTP shards' direct Wakers once (takes <0.2ms) for O(1) zero-relay wake!
+            let w0: Option<std.sys.Waker> = Option.None
+            let w1: Option<std.sys.Waker> = Option.None
+            let w2: Option<std.sys.Waker> = Option.None
+            let w3: Option<std.sys.Waker> = Option.None
+            let w4: Option<std.sys.Waker> = Option.None
+            let w5: Option<std.sys.Waker> = Option.None
+            let w6: Option<std.sys.Waker> = Option.None
+            let w7: Option<std.sys.Waker> = Option.None
+            let wi: u64 = 0u64
+            while wi < shards {
+                let slot_opt: Option<WakeSlot> = try {
+                    Option.Some(wake_reg_ch.recv()?)
+                } catch {
+                    std.sync.ChannelClosed { .. } => Option.None,
+                }
+                match move slot_opt {
+                    .Some(sl) => {
+                        let WakeSlot { shard_idx: sidx, waker } = move sl
+                        if sidx == 0u32 { release_opt_waker(move w0); w0 = Option.Some(move waker) }
+                        else if sidx == 1u32 { release_opt_waker(move w1); w1 = Option.Some(move waker) }
+                        else if sidx == 2u32 { release_opt_waker(move w2); w2 = Option.Some(move waker) }
+                        else if sidx == 3u32 { release_opt_waker(move w3); w3 = Option.Some(move waker) }
+                        else if sidx == 4u32 { release_opt_waker(move w4); w4 = Option.Some(move waker) }
+                        else if sidx == 5u32 { release_opt_waker(move w5); w5 = Option.Some(move waker) }
+                        else if sidx == 6u32 { release_opt_waker(move w6); w6 = Option.Some(move waker) }
+                        else if sidx == 7u32 { release_opt_waker(move w7); w7 = Option.Some(move waker) }
+                        else { waker.release() }
+                    },
+                    .None => break,
+                }
+                wi += 1u64
+            }
+
+            let wt_ch: std.sync.Channel<WakeTable> = std.sync.Channel.new<WakeTable>(1u64)
+            let wt_init: WakeTable = WakeTable {
+                w0: move w0,
+                w1: move w1,
+                w2: move w2,
+                w3: move w3,
+                w4: move w4,
+                w5: move w5,
+                w6: move w6,
+                w7: move w7,
+            }
+            if wt_ch.try_send(move wt_init) is .Err(e) {
+                match move e {
+                    .Full { item } => release_wake_table_val(move item),
+                    .Closed { item } => release_wake_table_val(move item),
+                }
+            }
+
+            let pool_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                if wt_ch.try_recv() is .Ok(wt) {
+                    run_php_pool(pool_handle, wt)
+                    release_wake_table_val(move wt)
+                }
+            }
+
+            let ready_rc: i32 = PhpHost.wait_ready(pool_handle, cfg.startup_timeout_secs)
+
+            if ready_rc != 0i32 {
+                std.sys.Stdio.eprintln("Failed to boot embedded ZTS libphp workers for ${cfg.script_path}")
+                exit_code = 1u8
+                set_lifecycle(shared, LIFECYCLE_DRAINING)
+                loop {
+                    match shut_wake_ch.try_recv() {
+                        .Ok(sw) => { sw.wake(); sw.release() },
+                        .Err(_) => break,
+                    }
+                }
+                let hi2: u64 = 0u64
+                while hi2 < handles.len() {
+                    handles[hi2].shutdown()
+                    hi2 += 1u64
+                }
+            } else {
+                set_lifecycle(shared, LIFECYCLE_READY)
+                let _ = std.sys.Stdio.write_out(
+                    "OxidePHP ready (Blood + embedded ZTS libphp) | php=${php_ver} | php_workers=${cfg.php_workers} | http_shards=$shards | listen_port=${cfg.listen_port}\n"
+                ) ?? ()
+            }
+
+            Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move http_tasks, |move t: std.tasks.Task<(), std.tasks.NoError>| {
+                let _ = std.tasks.Task.join_ok(move t)
+            })
+            PhpHost.begin_shutdown(pool_handle)
+            let _ = std.tasks.Task.join_ok(move pool_task)
+            wt_ch.close_drain(|move wt: WakeTable| { release_wake_table_val(move wt) })
+        }
+
+        wake_reg_sink.release()
+        wake_reg_ch.close_drain(|move sl: WakeSlot| { release_wake_slot(move sl) })
+        shut_wake_sink.release()
+        shut_wake_ch.close_drain(|move sw: std.sys.Waker| { sw.release() })
+        fd_ch.close_drain(|move f: std.os.Fd| { std.sys.Net.close_quiet(move f) })
+        admin_ch.close_drain(|move s: http.BoundServer| { s.close() })
+        sig_ch.close_drain(|move w: std.sys.SignalWatcher| { close_signals_quiet(move w) })
+        handle_ch.close_drain(|move h: http.ServerHandle| { h.release() })
+        Vec.drain_with<http.ServerHandle>(move handles, |move h: http.ServerHandle| { h.release() })
+        exit_code
+    }
+}
