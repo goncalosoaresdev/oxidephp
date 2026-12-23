@@ -6,7 +6,7 @@ pub shareable extern service PhpHost {
         script_path: [u8],
         ini_entries: [u8],
         workers: u32,
-        queue_cap: u32,
+        num_shards: u32,
         max_requests: u64,
         max_memory_mb: u64,
         gc_interval: u64,
@@ -21,23 +21,21 @@ pub shareable extern service PhpHost {
         req_id: u64,
         method: [u8],
         uri: [u8],
-        path: [u8],
-        query: [u8],
-        remote_addr: [u8],
+        path_len: u64,
         raw_headers: [u8],
         body: [u8],
-        enc_flag: i32,
+        has_accept_enc: i32,
     ) -> i32 = "oxide_blood_php_submit_async";
+    fn has_done(pool_handle: u64, shard_idx: u32) -> i32 = "oxide_blood_php_has_done";
     fn wait_shard(pool_handle: u64, shard_idx: u32) -> i32 = "oxide_blood_php_wait_shard";
     fn close_shard(pool_handle: u64, shard_idx: u32) = "oxide_blood_php_close_shard";
-    fn poll_done(
+    fn poll_batch(
         pool_handle: u64,
         shard_idx: u32,
+        max_items: u64,
         mut out_meta: [u64],
-        mut out_ct: [u8],
-        mut out_headers: [u8],
-        mut out_body: [u8],
-    ) -> i32 = "oxide_blood_php_poll_done";
+        mut out_blob: [u8],
+    ) -> u64 = "oxide_blood_php_poll_batch";
     fn take_async_job(
         pool_handle: u64,
         job_handle: u64,
@@ -121,7 +119,6 @@ pub fn php_read_stats(pool_handle: u64) -> PhpPoolStats needs { PhpHost } {
 pub fn ct_from_bytes(bytes: [u8]) -> str {
     let n: u64 = bytes.len()
     if n == 0u64 { return "text/plain; charset=utf-8" }
-    // Fast static-literal match for "application/json" (16 bytes) -> zero heap allocation
     if n == 16u64 && bytes[0u64] == 97u8 && bytes[12u64] == 106u8 && bytes[15u64] == 110u8 {
         return "application/json"
     }

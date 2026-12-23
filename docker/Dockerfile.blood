@@ -41,7 +41,7 @@ COPY blood/oxide_blood/src ./src
 
 RUN blood check \
     && blood test \
-    && blood build oxide_blood.main -o /usr/local/bin/oxidephp-blood \
+    && blood build oxide_blood.main --release --opt 3 --lto full -o /usr/local/bin/oxidephp-blood \
     && (strip /usr/local/bin/oxidephp-blood 2>/dev/null || true)
 
 # Stage 2: Identical runtime environment to oxidephp:php8.3, swapping only the entrypoint binary
