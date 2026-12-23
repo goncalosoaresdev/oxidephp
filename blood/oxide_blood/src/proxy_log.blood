@@ -1,0 +1,243 @@
+namespace oxide_blood
+
+pub struct Cidr4 {
+    pub network: u32,
+    pub mask: u32,
+}
+
+pub struct TrustedProxies {
+    pub trust_all: bool,
+    pub cidrs: Vec<Cidr4>,
+}
+
+pub fn parse_trusted_proxies(specs: Vec<str>) -> TrustedProxies {
+    let trust_all: bool = false
+    let cidrs: Vec<Cidr4> = Vec.new()
+    let i: u64 = 0u64
+    while i < specs.len() {
+        let s: str = trim_ascii(specs[i].clone())
+        i += 1u64
+        if s.len() == 0u64 { continue }
+        if s == "*" || s.eq_ignore_ascii_case("all") {
+            trust_all = true
+            continue
+        }
+        if s.eq_ignore_ascii_case("private") {
+            // 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8
+            cidrs.push(Cidr4 { network: 0x0A00_0000u32, mask: 0xFF00_0000u32 })
+            cidrs.push(Cidr4 { network: 0xAC10_0000u32, mask: 0xFFF0_0000u32 })
+            cidrs.push(Cidr4 { network: 0xC0A8_0000u32, mask: 0xFFFF_0000u32 })
+            cidrs.push(Cidr4 { network: 0x7F00_0000u32, mask: 0xFF00_0000u32 })
+            continue
+        }
+        if parse_cidr4(s) is .Some(c) {
+            cidrs.push(c)
+        }
+    }
+    TrustedProxies { trust_all, cidrs }
+}
+
+priv fn parse_cidr4(s: str) -> Option<Cidr4> {
+    let n: u64 = s.len()
+    let slash: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        if s.byte(i) == 47u8 { slash = i; break }
+        i += 1u64
+    }
+    let ip_part: str = s[0u64..slash]
+    let .Some(ip) = parse_ipv4_pub(ip_part.clone()) else { return Option.None }
+    let prefix: u64 = if slash < n {
+        let .Some(p) = parse_u64_slice(s, slash + 1u64, n) else { return Option.None }
+        if p > 32u64 { return Option.None }
+        p
+    } else {
+        32u64
+    }
+    let mask: u32 = if prefix == 0u64 {
+        0u32
+    } else if prefix == 32u64 {
+        0xFFFF_FFFFu32
+    } else {
+        let shift: u32 = (32u64 - prefix).to_u32()
+        0xFFFF_FFFFu32 << shift
+    }
+    Option.Some(Cidr4 { network: ip & mask, mask })
+}
+
+pub fn parse_ipv4_pub(s: str) -> Option<u32> {
+    let n: u64 = s.len()
+    let parts: Vec<u32> = Vec.new()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || s.byte(i) == 46u8 {
+            if i == start { return Option.None }
+            let .Some(v) = parse_u64_slice(s, start, i) else { return Option.None }
+            if v > 255u64 { return Option.None }
+            parts.push(v.to_u32())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if parts.len() != 4u64 { return Option.None }
+    Option.Some((parts[0u64] << 24u32) | (parts[1u64] << 16u32) | (parts[2u64] << 8u32) | parts[3u64])
+}
+
+pub fn trusted_proxies_empty(tp: TrustedProxies) -> bool {
+    !tp.trust_all && tp.cidrs.len() == 0u64
+}
+
+pub fn is_ip_trusted(tp: TrustedProxies, ip_str: str) -> bool {
+    if tp.trust_all { return true }
+    if tp.cidrs.len() == 0u64 { return false }
+    if parse_ipv4_pub(trim_ascii(ip_str)) is .Some(ip) {
+        let i: u64 = 0u64
+        while i < tp.cidrs.len() {
+            let c: Cidr4 = tp.cidrs[i]
+            if (ip & c.mask) == c.network { return true }
+            i += 1u64
+        }
+    }
+    false
+}
+
+/// Resolve client IP using right-to-left X-Forwarded-For traversal when peer_ip is trusted.
+pub fn resolve_client_ip(tp: TrustedProxies, peer_ip: str, xff_header: str) -> str {
+    if trusted_proxies_empty(tp) || xff_header.len() == 0u64 {
+        return peer_ip.clone()
+    }
+    if !is_ip_trusted(tp, peer_ip.clone()) {
+        return peer_ip.clone()
+    }
+    let hops: Vec<str> = split_csv(xff_header)
+    if hops.len() == 0u64 { return peer_ip.clone() }
+    let idx: u64 = hops.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let candidate: str = trim_ascii(hops[idx].clone())
+        if candidate.len() == 0u64 { continue }
+        if !is_ip_trusted(tp, candidate.clone()) {
+            return candidate
+        }
+    }
+    trim_ascii(hops[0u64].clone())
+}
+
+/// Validate client-supplied X-Request-Id (`[A-Za-z0-9._-]{1..128}`).
+@overflow(wrap)
+pub fn is_valid_request_id_bytes(b: [u8]) -> bool {
+    let n: u64 = b.len()
+    if n == 0u64 || n > 128u64 { return false }
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = b[i]
+        let ok: bool = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || c == 45u8 || c == 95u8 || c == 46u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Format monotonic request ID `<boot_hex>-<seq>` into `out`.
+@overflow(wrap)
+pub fn format_generated_request_id(boot_prefix: u32, seq: u64, mut out: std.bytes.Bytes) {
+    out.clear()
+    let hex: [u8; 16] = [
+        48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+        56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+    ]
+    let shift: u32 = 28u32
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let nib: u64 = ((boot_prefix >> shift) & 0xFu32).to_u64()
+        out.push_byte(hex[nib])
+        if shift >= 4u32 { shift -= 4u32 }
+        i += 1u64
+    }
+    out.push_byte(45u8) // '-'
+    out.push_u64(seq)
+}
+
+/// Emit structured HTTP access log line (pretty or JSON). Zero work when `access_log == ACCESS_LOG_OFF`.
+pub fn emit_access_log(
+    access_log: u8,
+    log_format: u8,
+    method: str,
+    path: str,
+    status: u16,
+    latency_us: u64,
+    client_ip: str,
+    req_id: str,
+) needs { std.sys.Stdio } {
+    if access_log == ACCESS_LOG_OFF { return }
+    if access_log == ACCESS_LOG_ERRORS && status < 500u16 { return }
+    let ms_whole: u64 = latency_us / 1000u64
+    let ms_frac: u64 = (latency_us % 1000u64) / 10u64
+    if log_format == LOG_FMT_JSON {
+        std.sys.Stdio.eprintln(
+            "{\"level\":\"INFO\",\"event\":\"http_access\",\"method\":\"$method\",\"path\":\"$path\",\"status\":$status,\"latency_ms\":$ms_whole.$ms_frac,\"client_ip\":\"$client_ip\",\"request_id\":\"$req_id\"}"
+        )
+    } else {
+        std.sys.Stdio.eprintln(
+            "[access] $method $path -> $status (${ms_whole}.${ms_frac}ms) ip=$client_ip req_id=$req_id"
+        )
+    }
+}
+
+/// 12-bucket atomic latency histogram matching Rust oxide-http Prometheus buckets.
+pub struct LatencyHistogram {
+    pub b0: std.sync.Atomic<u64>,  // <= 0.001s (1ms)
+    pub b1: std.sync.Atomic<u64>,  // <= 0.005s
+    pub b2: std.sync.Atomic<u64>,  // <= 0.01s
+    pub b3: std.sync.Atomic<u64>,  // <= 0.025s
+    pub b4: std.sync.Atomic<u64>,  // <= 0.05s
+    pub b5: std.sync.Atomic<u64>,  // <= 0.1s
+    pub b6: std.sync.Atomic<u64>,  // <= 0.25s
+    pub b7: std.sync.Atomic<u64>,  // <= 0.5s
+    pub b8: std.sync.Atomic<u64>,  // <= 1s
+    pub b9: std.sync.Atomic<u64>,  // <= 2.5s
+    pub b10: std.sync.Atomic<u64>, // <= 5s
+    pub b11: std.sync.Atomic<u64>, // <= 10s
+    pub count: std.sync.Atomic<u64>,
+    pub sum_us: std.sync.Atomic<u64>,
+}
+
+pub fn new_latency_histogram() -> LatencyHistogram {
+    LatencyHistogram {
+        b0: std.sync.Atomic.new<u64>(0u64),
+        b1: std.sync.Atomic.new<u64>(0u64),
+        b2: std.sync.Atomic.new<u64>(0u64),
+        b3: std.sync.Atomic.new<u64>(0u64),
+        b4: std.sync.Atomic.new<u64>(0u64),
+        b5: std.sync.Atomic.new<u64>(0u64),
+        b6: std.sync.Atomic.new<u64>(0u64),
+        b7: std.sync.Atomic.new<u64>(0u64),
+        b8: std.sync.Atomic.new<u64>(0u64),
+        b9: std.sync.Atomic.new<u64>(0u64),
+        b10: std.sync.Atomic.new<u64>(0u64),
+        b11: std.sync.Atomic.new<u64>(0u64),
+        count: std.sync.Atomic.new<u64>(0u64),
+        sum_us: std.sync.Atomic.new<u64>(0u64),
+    }
+}
+
+pub fn histogram_observe_us(h: LatencyHistogram, us: u64) {
+    let _ = h.count.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    let _ = h.sum_us.fetch_add(us, std.sync.Ordering.Relaxed)
+    if us <= 1_000u64 { let _ = h.b0.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+    else if us <= 5_000u64 { let _ = h.b1.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+    else if us <= 10_000u64 { let _ = h.b2.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+    else if us <= 25_000u64 { let _ = h.b3.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+    else if us <= 50_000u64 { let _ = h.b4.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+    else if us <= 100_000u64 { let _ = h.b5.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+    else if us <= 250_000u64 { let _ = h.b6.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+    else if us <= 500_000u64 { let _ = h.b7.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+    else if us <= 1_000_000u64 { let _ = h.b8.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+    else if us <= 2_500_000u64 { let _ = h.b9.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+    else if us <= 5_000_000u64 { let _ = h.b10.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+    else if us <= 10_000_000u64 { let _ = h.b11.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+}

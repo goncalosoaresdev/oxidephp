@@ -13,6 +13,7 @@ pub shareable extern service PhpHost {
         request_timeout_secs: u64,
         expose_errors: i32,
     ) -> u64 = "oxide_blood_php_pool_create";
+    fn set_gateway_mode(pool_handle: u64, enabled: i32) = "oxide_blood_php_set_gateway_mode";
     fn run_pool(
         pool_handle: u64,
         wake_cb: |std.ffi.Ctx, u32| -> (),
@@ -28,6 +29,8 @@ pub shareable extern service PhpHost {
         method: [u8],
         uri: [u8],
         path_len: u64,
+        remote_addr: [u8],
+        x_request_id: [u8],
         raw_headers: [u8],
         body: [u8],
         req_flags: i32,
@@ -74,6 +77,55 @@ pub shareable extern service PhpHost {
         mut out_body: [u8],
     ) -> i32 = "oxide_blood_php_take_result";
     fn stats(pool_handle: u64, mut out_stats: [u64]) = "oxide_blood_php_stats";
+    fn init_amqp_publisher(
+        pool_handle: u64,
+        url: [u8],
+        heartbeat_secs: u16,
+        conn_timeout_secs: u64,
+        pub_timeout_secs: u64,
+    ) -> i32 = "oxide_blood_php_init_amqp_publisher";
+    fn init_amqp_consumer(
+        pool_handle: u64,
+        url: [u8],
+        queues_csv: [u8],
+        consumer_tag: [u8],
+        exchange: [u8],
+        routing_keys_csv: [u8],
+        dlx: [u8],
+        prefetch: u16,
+        heartbeat_secs: u16,
+        conn_timeout_secs: u64,
+        declare_queue: i32,
+        queue_type: i32,
+        exchange_type: i32,
+        on_error: i32,
+        on_timeout: i32,
+        max_redeliveries: u64,
+        reconnect_min_ms: u64,
+        reconnect_max_ms: u64,
+        drain_timeout_secs: u64,
+    ) -> i32 = "oxide_blood_php_init_amqp_consumer";
+    fn start_amqp_consumer(pool_handle: u64) -> i32 = "oxide_blood_php_start_amqp_consumer";
+    fn stop_amqp_consumer(pool_handle: u64) = "oxide_blood_php_stop_amqp_consumer";
+    fn amqp_stats(pool_handle: u64, mut out_stats: [u64]) = "oxide_blood_php_amqp_stats";
+    fn unix_listen(path: [u8], backlog: i32) -> i32 = "oxide_blood_unix_listen";
+    fn accept_fd(
+        listen_fd: i32,
+        is_unix: i32,
+        mut out_ip: [u8],
+        mut out_meta: [u64],
+    ) -> i32 = "oxide_blood_accept_fd";
+    fn static_resolve(
+        root: [u8],
+        req_path: [u8],
+        mut out_resolved: [u8],
+        mut out_meta: [u64],
+    ) -> i32 = "oxide_blood_static_resolve";
+    fn compress_buf(
+        enc_flag: i32,
+        src: [u8],
+        mut dst: [u8],
+    ) -> u64 = "oxide_blood_compress_buf";
     fn process_rss_bytes() -> u64 = "oxide_blood_process_rss_bytes";
     fn begin_shutdown(pool_handle: u64) = "oxide_blood_php_begin_shutdown";
     fn destroy(pool_handle: u64) = "oxide_blood_php_destroy";
@@ -96,6 +148,26 @@ pub struct PhpPoolStats {
     pub current_php_memory_bytes: u64,
     pub peak_php_memory_bytes: u64,
     pub compressed_responses: u64,
+    pub async_io_ops: u64,
+    pub worker_restarts: u64,
+    pub worker_max_php_memory_bytes: u64,
+}
+
+@derive(Copy)
+pub struct AmqpStatsSnapshot {
+    pub connected: u64,
+    pub received: u64,
+    pub acked: u64,
+    pub nacked: u64,
+    pub requeued: u64,
+    pub rejected: u64,
+    pub errors: u64,
+    pub timeouts: u64,
+    pub poison_pills: u64,
+    pub reconnects: u64,
+    pub in_flight: u64,
+    pub published: u64,
+    pub publish_errors: u64,
 }
 
 pub struct PhpError {
@@ -113,7 +185,7 @@ pub fn php_version_str() -> str needs { PhpHost } {
 }
 
 pub fn php_read_stats(pool_handle: u64) -> PhpPoolStats needs { PhpHost } {
-    let raw: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let raw: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
     PhpHost.stats(pool_handle, mut raw.view_of_mut())
     PhpPoolStats {
         php_requests: raw[0u64],
@@ -123,6 +195,29 @@ pub fn php_read_stats(pool_handle: u64) -> PhpPoolStats needs { PhpHost } {
         current_php_memory_bytes: raw[4u64],
         peak_php_memory_bytes: raw[5u64],
         compressed_responses: raw[6u64],
+        async_io_ops: raw[7u64],
+        worker_restarts: raw[8u64],
+        worker_max_php_memory_bytes: raw[9u64],
+    }
+}
+
+pub fn php_read_amqp_stats(pool_handle: u64) -> AmqpStatsSnapshot needs { PhpHost } {
+    let raw: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    PhpHost.amqp_stats(pool_handle, mut raw.view_of_mut())
+    AmqpStatsSnapshot {
+        connected: raw[0u64],
+        received: raw[1u64],
+        acked: raw[2u64],
+        nacked: raw[3u64],
+        requeued: raw[4u64],
+        rejected: raw[5u64],
+        errors: raw[6u64],
+        timeouts: raw[7u64],
+        poison_pills: raw[8u64],
+        reconnects: raw[9u64],
+        in_flight: raw[10u64],
+        published: raw[11u64],
+        publish_errors: raw[12u64],
     }
 }
 

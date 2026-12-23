@@ -1,0 +1,215 @@
+namespace oxide_blood
+
+pub fn guess_mime_type(path: str) -> str {
+    let n: u64 = path.len()
+    let dot: u64 = n
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        let c: u8 = path.byte(i)
+        if c == 47u8 { break }
+        if c == 46u8 { dot = i + 1u64; break }
+    }
+    if dot >= n { return "application/octet-stream" }
+    let ext: str = path[dot..n]
+    if ext.eq_ignore_ascii_case("css") { "text/css; charset=utf-8" }
+    else if ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs") { "application/javascript; charset=utf-8" }
+    else if ext.eq_ignore_ascii_case("json") { "application/json" }
+    else if ext.eq_ignore_ascii_case("svg") { "image/svg+xml" }
+    else if ext.eq_ignore_ascii_case("png") { "image/png" }
+    else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") { "image/jpeg" }
+    else if ext.eq_ignore_ascii_case("webp") { "image/webp" }
+    else if ext.eq_ignore_ascii_case("ico") { "image/x-icon" }
+    else if ext.eq_ignore_ascii_case("txt") { "text/plain; charset=utf-8" }
+    else if ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm") { "text/html; charset=utf-8" }
+    else if ext.eq_ignore_ascii_case("woff2") { "font/woff2" }
+    else if ext.eq_ignore_ascii_case("xml") { "application/xml" }
+    else { "application/octet-stream" }
+}
+
+priv fn is_compressible_static_mime(ct: str) -> bool {
+    ct.starts_with("text/") || ct.starts_with("application/javascript") || ct.starts_with("application/json") || ct.starts_with("image/svg+xml") || ct.starts_with("application/xml")
+}
+
+priv fn format_hex_u64(v: u64) -> str {
+    let hex: [u8; 16] = [
+        48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+        56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+    ]
+    if v == 0u64 { return "0" }
+    let tmp: Vec<u8> = Vec.with_capacity<u8>(16u64)
+    let x: u64 = v
+    while x > 0u64 {
+        tmp.push(hex[x & 15u64])
+        x = x >> 4u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(tmp.len())
+    let k: u64 = tmp.len()
+    while k > 0u64 {
+        k -= 1u64
+        out.push_byte(tmp[k])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Check if an If-None-Match header matches the given ETag (handles weak W/ and comma lists).
+pub fn etag_matches_header(if_none_match: str, etag: str) -> bool {
+    let t: str = trim_ascii(if_none_match)
+    if t.len() == 0u64 { return false }
+    if t == "*" { return true }
+    let parts: Vec<str> = split_csv(t)
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let p: str = trim_ascii(parts[i].clone())
+        i += 1u64
+        let stripped: str = if p.starts_with("W/") || p.starts_with("w/") {
+            let sub: str = p[2u64..p.len()]
+            sub.clone()
+        } else {
+            p
+        }
+        if stripped == etag { return true }
+    }
+    false
+}
+
+/// Parse single byte range (`bytes=start-end`, `bytes=start-`, `bytes=-suffix`).
+/// Returns: (kind: 0=none, 1=valid, 2=unsatisfiable, start, end_inclusive)
+pub fn parse_byte_range(raw: str, total_len: u64) -> (u8, u64, u64) {
+    let t: str = trim_ascii(raw)
+    if t.len() < 7u64 { return (0u8, 0u64, 0u64) }
+    let pref: str = t[0u64..6u64]
+    if !pref.eq_ignore_ascii_case("bytes=") { return (0u8, 0u64, 0u64) }
+    let spec: str = trim_ascii(t[6u64..t.len()].clone())
+    // Multi-range not supported -> ignore Range header (RFC 9110)
+    if spec.contains(",") { return (0u8, 0u64, 0u64) }
+    if total_len == 0u64 { return (2u8, 0u64, 0u64) }
+
+    let dash: u64 = spec.len()
+    let i: u64 = 0u64
+    while i < spec.len() {
+        if spec.byte(i) == 45u8 { dash = i; break }
+        i += 1u64
+    }
+    if dash >= spec.len() { return (0u8, 0u64, 0u64) }
+
+    if dash == 0u64 {
+        // Suffix range: bytes=-N
+        let .Some(suffix) = parse_u64_slice(spec, 1u64, spec.len()) else { return (0u8, 0u64, 0u64) }
+        if suffix == 0u64 { return (2u8, 0u64, 0u64) }
+        let start: u64 = if suffix >= total_len { 0u64 } else { total_len - suffix }
+        return (1u8, start, total_len - 1u64)
+    }
+
+    let .Some(start) = parse_u64_slice(spec, 0u64, dash) else { return (0u8, 0u64, 0u64) }
+    if start >= total_len { return (2u8, 0u64, 0u64) }
+
+    if dash + 1u64 == spec.len() {
+        return (1u8, start, total_len - 1u64)
+    }
+    let .Some(end_req) = parse_u64_slice(spec, dash + 1u64, spec.len()) else { return (0u8, 0u64, 0u64) }
+    if end_req < start { return (2u8, 0u64, 0u64) }
+    let end_clamped: u64 = if end_req >= total_len { total_len - 1u64 } else { end_req }
+    (1u8, start, end_clamped)
+}
+
+/// Try to serve a static file from `public_dir` directly into a formatted HTTP/1.1 wire Vec.
+/// Returns `Some((status, wire_bytes))` if served, or `None` to fall through to PHP.
+pub fn try_build_static_wire(
+    public_dir: str,
+    path_b: [u8],
+    if_none_match_b: [u8],
+    range_b: [u8],
+    accept_enc_b: [u8],
+    date_37: [u8],
+    keep_alive: bool,
+    is_head: bool,
+) -> Option<(u16, Vec<u8>)> needs { PhpHost, std.sys.Fs } {
+    if public_dir.len() == 0u64 || path_b.len() <= 1u64 {
+        return Option.None
+    }
+    let root_b: Vec<u8> = std.bytes.of_str(public_dir)
+    let resolved_buf: Vec<u8> = std.Vec.with_capacity_u8(4096u64)
+    std.Vec.resize_u8(mut resolved_buf, 4096u64, 0u8)
+    let meta: Vec<u64> = [0u64, 0u64, 0u64]
+
+    let ok: i32 = PhpHost.static_resolve(
+        root_b.view_of(),
+        path_b,
+        mut resolved_buf.view_of_mut(),
+        mut meta.view_of_mut(),
+    )
+    if ok != 1i32 {
+        return Option.None
+    }
+
+    let rlen: u64 = meta[0u64]
+    let fsize: u64 = meta[1u64]
+    let fmtime: u64 = meta[2u64]
+    let resolved_path: str = std.text.from_utf8_lossy(resolved_buf.view_of()[0u64..rlen])
+    let ct: str = guess_mime_type(resolved_path.clone())
+    let etag: str = "\"${format_hex_u64(fmtime)}-${format_hex_u64(fsize)}\""
+
+    // 1. Conditional GET (If-None-Match -> 304 Not Modified)
+    if if_none_match_b.len() > 0u64 {
+        let inm: str = std.text.from_utf8_lossy(if_none_match_b)
+        if etag_matches_header(inm, etag.clone()) {
+            let extra: str = "ETag: $etag\r\nCache-Control: public, max-age=3600\r\nAccept-Ranges: bytes\r\n"
+            let empty_v: Vec<u8> = Vec.new()
+            let (w, _, _) = format_wire_response_vec(304u16, ct, extra, empty_v.view_of(), date_37, !keep_alive, true)
+            return Option.Some((304u16, move w))
+        }
+    }
+
+    // 2. Byte Range check (206 Partial Content / 416 Range Not Satisfiable)
+    if range_b.len() > 0u64 {
+        let rstr: str = std.text.from_utf8_lossy(range_b)
+        let (rkind, rstart, rend) = parse_byte_range(rstr, fsize)
+        if rkind == 2u8 {
+            let extra416: str = "Content-Range: bytes */$fsize\r\nAccept-Ranges: bytes\r\n"
+            let empty_v: Vec<u8> = Vec.new()
+            let (w, _, _) = format_wire_response_vec(416u16, "text/plain", extra416, empty_v.view_of(), date_37, !keep_alive, true)
+            return Option.Some((416u16, move w))
+        }
+        if rkind == 1u8 {
+            let data: Vec<u8> = try { std.sys.Fs.read(resolved_path)? } catch { std.sys.IoError { .. } => return Option.None }
+            let end_excl: u64 = rend + 1u64
+            if end_excl > data.len() { return Option.None }
+            let slice_v: [u8] = data.view_of()[rstart..end_excl]
+            let extra206: str = "ETag: $etag\r\nAccept-Ranges: bytes\r\nContent-Range: bytes $rstart-$rend/$fsize\r\nCache-Control: public, max-age=3600\r\n"
+            let (w, _, _) = format_wire_response_vec(206u16, ct, extra206, slice_v, date_37, !keep_alive, is_head)
+            return Option.Some((206u16, move w))
+        }
+    }
+
+    // 3. Full file read (+ optional on-the-fly zstd/gzip compression for text/js/css/svg/json >= 256B)
+    let data: Vec<u8> = try { std.sys.Fs.read(resolved_path)? } catch { std.sys.IoError { .. } => return Option.None }
+    let base_extra: str = "ETag: $etag\r\nAccept-Ranges: bytes\r\nCache-Control: public, max-age=3600\r\n"
+
+    if !is_head && data.len() >= 256u64 && accept_enc_b.len() > 0u64 && is_compressible_static_mime(ct.clone()) {
+        let enc: Encoding = negotiate_encoding(Option.Some(std.text.from_utf8_lossy(accept_enc_b)))
+        let enc_flag: i32 = match enc {
+            Encoding.Zstd => 2i32,
+            Encoding.Gzip => 1i32,
+            Encoding.None => 0i32,
+        }
+        if enc_flag != 0i32 {
+            let ccap: u64 = data.len() + 256u64
+            let cbuf: Vec<u8> = std.Vec.with_capacity_u8(ccap)
+            std.Vec.resize_u8(mut cbuf, ccap, 0u8)
+            let csz: u64 = PhpHost.compress_buf(enc_flag, data.view_of(), mut cbuf.view_of_mut())
+            if csz > 0u64 && csz < data.len() {
+                let ce_hdr: str = if enc_flag == 2i32 {
+                    "${base_extra}Content-Encoding: zstd\r\nVary: Accept-Encoding\r\n"
+                } else {
+                    "${base_extra}Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n"
+                }
+                let (w, _, _) = format_wire_response_vec(200u16, ct, ce_hdr, cbuf.view_of()[0u64..csz], date_37, !keep_alive, false)
+                return Option.Some((200u16, move w))
+            }
+        }
+    }
+
+    let (w, _, _) = format_wire_response_vec(200u16, ct, base_extra, data.view_of(), date_37, !keep_alive, is_head)
+    Option.Some((200u16, move w))
+}

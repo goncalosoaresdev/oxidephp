@@ -16,6 +16,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     git \
     libclang-rt-19-dev \
+    libcurl4-openssl-dev \
+    librabbitmq-dev \
     libzstd-dev \
     lld-19 \
     llvm-19 \
@@ -77,8 +79,12 @@ RUN set -eu; \
     fi; \
     strip /usr/local/bin/oxidephp-blood 2>/dev/null || true
 
-# Stage 2: Identical runtime environment to oxidephp:php8.3, swapping only the entrypoint binary
+# Stage 2: Identical runtime environment to oxidephp:php8.3, adding librabbitmq4 (~41KB) & swapping entrypoint
 FROM ${BASE_IMAGE} AS runtime
+
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends librabbitmq4 \
+    && rm -rf /var/lib/apt/lists/*
 
 COPY --from=blood-builder /usr/local/bin/oxidephp-blood /usr/local/bin/oxidephp-blood
 

@@ -37,6 +37,9 @@ uint64_t oxide_blood_php_pool_create(
     int32_t expose_errors
 );
 
+/* Toggle gateway mode (emits X-Oxide-Load/Draining, preserves X-Oxide-Cache/Purge-Tags). */
+void oxide_blood_php_set_gateway_mode(uint64_t pool_handle, int32_t enabled);
+
 /* Spawn all `workers` ZTS libphp worker pthreads and block until shutdown + join. */
 int32_t oxide_blood_php_run_pool(
     uint64_t pool_handle,
@@ -49,6 +52,8 @@ int32_t oxide_blood_php_wait_ready(uint64_t pool_handle, uint64_t timeout_secs);
 
 /* Non-blocking lock-free submit directly into shard_idx's Vyukov MPMC ring.
  * `req_flags`: bitmask of OXIDE_REQ_FLAG_*.
+ * `remote_addr` may be empty (falls back to 127.0.0.1).
+ * `x_request_id` may be empty (if non-empty, echoed as `X-Request-Id` on response).
  * Returns 0 on success, -2 if overloaded/full, -1 if closing/invalid.
  */
 int32_t oxide_blood_php_submit_async(
@@ -62,6 +67,10 @@ int32_t oxide_blood_php_submit_async(
     const uint8_t *uri,
     size_t uri_len,
     size_t path_len,
+    const uint8_t *remote_addr,
+    size_t remote_addr_len,
+    const uint8_t *x_request_id,
+    size_t x_request_id_len,
     const uint8_t *raw_headers,
     size_t raw_headers_len,
     const uint8_t *body,
@@ -72,25 +81,22 @@ int32_t oxide_blood_php_submit_async(
 /* Fast lock-free check whether shard_idx has completed responses waiting. */
 int32_t oxide_blood_php_has_done(uint64_t pool_handle, uint32_t shard_idx);
 
-/* Dekker-safe sleep arm: sets reactor_armed = 1 iff done ring is empty.
- * Returns 1 if truly empty & armed (safe to sleep in epoll_wait/io_uring),
- * returns 0 if new completions arrived (caller must drain immediately without sleeping!).
- */
+/* Dekker-safe sleep arm: returns 1 if truly empty & armed, 0 if completions arrived. */
 int32_t oxide_blood_php_arm_if_empty(uint64_t pool_handle, uint32_t shard_idx);
 
-/* Disarm reactor_armed immediately on wakeup so PHP workers skip eventfd writes while reactor is awake. */
+/* Disarm reactor_armed immediately on wakeup. */
 void oxide_blood_php_disarm(uint64_t pool_handle, uint32_t shard_idx);
 
-/* Mark shard_idx as closed so late completions drop cleanly without waking a dead reactor. */
+/* Mark shard_idx as closed. */
 void oxide_blood_php_close_shard(uint64_t pool_handle, uint32_t shard_idx);
 
 /* Lock-free batch pop + ZERO-COPY HTTP/1.1 wire response formatter!
- * Pops up to `max_items` completed jobs from shard_idx and writes complete, RFC-9112-sanitized
- * HTTP/1.1 wire responses straight into `out_wire`, recycling all inline-packed jobs immediately.
- *
  * Writes 4 u64 words per popped item into `out_meta[i*4 .. i*4+3]`:
  *   [0] = (uint64_t)conn_slot | ((uint64_t)conn_gen << 32)
- *   [1] = wire_off | ((uint64_t)(close_after ? 1ULL : 0ULL) << 63)
+ *   [1] = (wire_off & 0xFFFFFFFF) | ((uint64_t)resp_status << 32)
+ *       | ((uint64_t)(is_stream ? 1 : 0) << 48)
+ *       | ((uint64_t)(did_compress ? 1 : 0) << 49)
+ *       | ((uint64_t)(close_after ? 1 : 0) << 63)
  *   [2] = wire_len (actual wire bytes in out_wire, or exact needed bytes if overflow)
  *   [3] = overflow_job_handle (0 if formatted inline into out_wire and recycled!)
  */
@@ -107,9 +113,7 @@ uint64_t oxide_blood_php_poll_wire_batch(
     size_t out_wire_cap
 );
 
-/* Format an overflow async job into an exact-sized wire buffer and recycle the job slot.
- * Returns actual wire length written (or 0 on error).
- */
+/* Format an overflow async job into an exact-sized wire buffer and recycle the job slot. */
 uint64_t oxide_blood_php_format_overflow_wire(
     uint64_t pool_handle,
     uint64_t job_handle,
@@ -160,8 +164,85 @@ int32_t oxide_blood_php_take_result(
     size_t out_body_cap
 );
 
-/* Read aggregated pool stats into out_stats (len >= 7) */
+/* Read aggregated pool stats into out_stats (len >= 10):
+ * [0]=php_reqs, [1]=active_workers, [2]=recycles, [3]=gc_runs,
+ * [4]=cur_mem, [5]=peak_mem, [6]=compressed, [7]=async_io_ops,
+ * [8]=worker_restarts, [9]=worker_max_mem
+ */
 void oxide_blood_php_stats(uint64_t pool_handle, uint64_t *out_stats, size_t out_stats_len);
+
+/* ---------------- AMQP Consumer & Publisher Pool FFI ---------------- */
+
+int32_t oxide_blood_php_init_amqp_publisher(
+    uint64_t pool_handle,
+    const uint8_t *url,
+    size_t url_len,
+    uint16_t heartbeat_secs,
+    uint64_t conn_timeout_secs,
+    uint64_t pub_timeout_secs
+);
+
+int32_t oxide_blood_php_init_amqp_consumer(
+    uint64_t pool_handle,
+    const uint8_t *url,
+    size_t url_len,
+    const uint8_t *queues_csv,
+    size_t queues_csv_len,
+    const uint8_t *consumer_tag,
+    size_t consumer_tag_len,
+    const uint8_t *exchange,
+    size_t exchange_len,
+    const uint8_t *routing_keys_csv,
+    size_t routing_keys_csv_len,
+    const uint8_t *dlx,
+    size_t dlx_len,
+    uint16_t prefetch,
+    uint16_t heartbeat_secs,
+    uint64_t conn_timeout_secs,
+    int32_t declare_queue,
+    int32_t queue_type,
+    int32_t exchange_type,
+    int32_t on_error,
+    int32_t on_timeout,
+    uint64_t max_redeliveries,
+    uint64_t reconnect_min_ms,
+    uint64_t reconnect_max_ms,
+    uint64_t drain_timeout_secs
+);
+
+int32_t oxide_blood_php_start_amqp_consumer(uint64_t pool_handle);
+void oxide_blood_php_stop_amqp_consumer(uint64_t pool_handle);
+void oxide_blood_php_amqp_stats(uint64_t pool_handle, uint64_t *out_stats, size_t out_stats_len);
+
+/* ---------------- OS Helpers (UDS, peer IP, safe static realpath, compression) ---------------- */
+
+int32_t oxide_blood_unix_listen(const uint8_t *path, size_t path_len, int32_t backlog);
+int32_t oxide_blood_accept_fd(
+    int32_t listen_fd,
+    int32_t is_unix,
+    uint8_t *out_ip,
+    size_t out_ip_cap,
+    uint64_t *out_meta,
+    size_t out_meta_len
+);
+/* Returns 1 if safe regular file inside root (writes out_meta[0]=resolved_len, [1]=size, [2]=mtime_sec), 0 otherwise. */
+int32_t oxide_blood_static_resolve(
+    const uint8_t *root,
+    size_t root_len,
+    const uint8_t *req_path,
+    size_t req_path_len,
+    uint8_t *out_resolved,
+    size_t out_resolved_cap,
+    uint64_t *out_meta,
+    size_t out_meta_len
+);
+uint64_t oxide_blood_compress_buf(
+    int32_t enc_flag,
+    const uint8_t *src,
+    size_t src_len,
+    uint8_t *dst,
+    size_t dst_cap
+);
 
 /* Read current process RSS in bytes from /proc/self/statm */
 uint64_t oxide_blood_process_rss_bytes(void);

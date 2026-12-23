@@ -15,11 +15,16 @@ Package {
     ]
     ffi: Ffi {
         symbols: [
-            "oxide_blood_php_*",
-            "oxide_blood_process_rss_bytes",
+            "oxide_blood_*",
         ]
         linux: Link {
-            c_sources: ["csrc/sapi_bridge.c", "csrc/blood_php_host.c"]
+            c_sources: [
+                "csrc/sapi_bridge.c",
+                "csrc/blood_php_host.c",
+                "csrc/php_hydration.c",
+                "csrc/async_io.c",
+                "csrc/amqp_host.c",
+            ]
             include_dirs: ["csrc"]
             c_flags: [
                 "-O3",
@@ -33,7 +38,7 @@ Package {
                 "-I/usr/local/include/php/ext",
                 "-I/usr/local/include/php/ext/date/lib",
             ]
-            libs: ["php", "pthread", "zstd", "z"]
+            libs: ["php", "pthread", "zstd", "z", "curl", "rabbitmq"]
             ld_flags: ["-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib"]
         }
     }
