@@ -1,4 +1,4 @@
-namespace oxide_blood
+namespace oxidephp
 
 priv const TOKEN_LISTENER: u64 = 0u64
 priv const TOKEN_UNIX_LISTENER: u64 = 18446744073709551613u64
@@ -613,6 +613,8 @@ priv fn handle_fast_cached_route(
     let extra_hdrs: str = php_resp.headers.clone()
     if eligible && php_resp.status == 200u16 && !php_resp.is_stream && default_ttl > 0u64
         && !headers_contain_name(php_resp.headers, "set-cookie")
+        && !headers_have_uncacheable_vary(php_resp.headers)
+        && !cache_control_forbids_store(php_resp.headers)
     {
         let ttl_s: u64 = parse_cache_control_ttl(php_resp.headers) ?? default_ttl
         let expires_at_ns: u64 = now_ns + ttl_s * 1_000_000_000u64
@@ -638,7 +640,7 @@ priv fn handle_fast_cached_route(
             l1.date_ms_sec = now_ms / 1000u64
             l1.entry = Option.Some(move entry)
         }
-        extra_hdrs = "${php_resp.headers}X-Oxide-Cache: MISS\r\n"
+        extra_hdrs = "${php_resp.headers}x-oxide-cache: MISS\r\n"
     }
 
     let (miss_wire, _, _) = format_wire_response_vec(
@@ -893,7 +895,8 @@ priv fn dispatch_parsed_request(
     if rc == 0i32 {
         slot.state = CONN_WAITING_PHP
         slot.keep_alive = keep_alive
-        slot.deadline_ms = now_ms + eff_timeout_ms
+        // Give SAPI's in-worker watchdog 2s grace to cleanly abort PHP and return a 504 response
+        slot.deadline_ms = now_ms + eff_timeout_ms + 2000u64
         return false
     }
 
@@ -1207,6 +1210,7 @@ priv fn drain_fast_php_completions(
                         record_status_class(st, resp_status)
                         histogram_observe_us(st.latency, lat_us)
                         if is_stream { let _ = st.streamed_responses.value.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+                        if resp_status == 504u16 { let _ = st.timed_out_requests.value.fetch_add(1u64, std.sync.Ordering.Relaxed) }
                     })
                     if opts.access_log != ACCESS_LOG_OFF {
                         emit_access_log(opts.access_log, opts.log_format, slots[sidx_u64].req_method.clone(), slots[sidx_u64].req_path.clone(), resp_status, lat_us, slots[sidx_u64].req_client_ip.clone(), slots[sidx_u64].req_id.clone())
@@ -1242,6 +1246,7 @@ priv fn drain_fast_php_completions(
                     record_status_class(st, resp_status)
                     histogram_observe_us(st.latency, lat_us)
                     if is_stream { let _ = st.streamed_responses.value.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+                    if resp_status == 504u16 { let _ = st.timed_out_requests.value.fetch_add(1u64, std.sync.Ordering.Relaxed) }
                 })
                 if opts.access_log != ACCESS_LOG_OFF {
                     emit_access_log(opts.access_log, opts.log_format, slots[sidx_u64].req_method.clone(), slots[sidx_u64].req_path.clone(), resp_status, lat_us, slots[sidx_u64].req_client_ip.clone(), slots[sidx_u64].req_id.clone())
@@ -1482,11 +1487,16 @@ pub fn run_fast_http_shard(
                     let idle_drain: bool = draining && slots[si].state == CONN_READING && slots[si].rx_at >= slots[si].rx.len()
                     if timed_out || idle_drain {
                         let was_php: bool = slots[si].state == CONN_WAITING_PHP
+                        if timed_out && was_php {
+                            let w504: Vec<u8> = format_simple_error_wire(504u16, "Gateway Timeout", "{\"error\":\"gateway_timeout\"}", "", date_37)
+                            let _ = send_wire_direct(mut poller, mut slots[si], si.to_u32(), w504.view_of(), true, now_ms, idle_ms, write_ms)
+                        }
                         close_fast_slot(mut poller, mut slots[si], si.to_u32(), mut free_slots, mut open_count)
                         std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| {
                             let _ = st.active_connections.value.fetch_sub(1u64, std.sync.Ordering.Relaxed)
                             if timed_out && was_php {
                                 let _ = st.timed_out_requests.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                                record_status_class(st, 504u16)
                             }
                         })
                     }

@@ -85,12 +85,10 @@ jobs:
           build-args: |
             PHP_VERSION=${{ matrix.php }}
             ENABLE_PGO=1
-            CARGO_LTO=fat
-            CARGO_CGU=1
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.description=OxidePHP — High-performance Rust + embedded ZTS libphp ${{ matrix.php }} runtime
+            org.opencontainers.image.description=OxidePHP — High-performance Blood + embedded ZTS libphp ${{ matrix.php }} runtime
           outputs: type=image,name=${{ needs.prepare.outputs.image_name }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=registry,ref=${{ needs.prepare.outputs.image_name }}:buildcache-release-php${{ matrix.php }}-${{ matrix.arch }}
           cache-to: type=registry,ref=${{ needs.prepare.outputs.image_name }}:buildcache-release-php${{ matrix.php }}-${{ matrix.arch }},mode=max,compression=zstd

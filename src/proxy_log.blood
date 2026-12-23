@@ -1,4 +1,4 @@
-namespace oxide_blood
+namespace oxidephp
 
 pub struct Cidr4 {
     pub network: u32,

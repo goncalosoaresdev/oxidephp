@@ -213,6 +213,7 @@ int32_t oxide_blood_php_init_amqp_consumer(
 int32_t oxide_blood_php_start_amqp_consumer(uint64_t pool_handle);
 void oxide_blood_php_stop_amqp_consumer(uint64_t pool_handle);
 void oxide_blood_php_amqp_stats(uint64_t pool_handle, uint64_t *out_stats, size_t out_stats_len);
+uint64_t oxide_blood_php_amqp_redacted_url(uint64_t pool_handle, uint8_t *out_buf, size_t out_cap);
 
 /* ---------------- OS Helpers (UDS, peer IP, safe static realpath, compression) ---------------- */
 

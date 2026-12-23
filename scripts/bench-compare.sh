@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-RUST_IMAGE="${RUST_IMAGE:-oxidephp:php8.3}"
-BLOOD_IMAGE="${BLOOD_IMAGE:-oxidephp-blood:php8.3}"
+RUST_IMAGE="${RUST_IMAGE:-oxidephp-rust:php8.3}"
+BLOOD_IMAGE="${BLOOD_IMAGE:-oxidephp:php8.3}"
 OHA_IMAGE="${OHA_IMAGE:-ghcr.io/hatoo/oha:latest}"
 
 SERVER_CPUS="${SERVER_CPUS:-4}"
@@ -112,8 +112,8 @@ OUT_BASE="${1:-/tmp/oxide-bench-results}"
 rm -rf "$OUT_BASE"
 mkdir -p "$OUT_BASE/rust" "$OUT_BASE/blood"
 
-bench_runtime "Rust (Hyper+Tokio)" "$RUST_IMAGE" "oxide-bench-rust" "$OUT_BASE/rust"
-bench_runtime "Blood (pkg/http)" "$BLOOD_IMAGE" "oxide-bench-blood" "$OUT_BASE/blood"
+bench_runtime "Rust (legacy/rust-runtime)" "$RUST_IMAGE" "oxide-bench-rust" "$OUT_BASE/rust"
+bench_runtime "Blood (OxidePHP main)" "$BLOOD_IMAGE" "oxide-bench-blood" "$OUT_BASE/blood"
 
 python3 - "$OUT_BASE" <<'PY'
 import json, sys, os

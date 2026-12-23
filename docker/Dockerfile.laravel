@@ -74,7 +74,7 @@ EOF
 RUN cd /src/app && php artisan config:cache && php artisan route:cache
 
 # Final minimal Laravel image on OxidePHP (Zero Octane, runs as non-root `oxide`)
-FROM ${RUNTIME_IMAGE} AS laravel-rust
+FROM ${RUNTIME_IMAGE} AS laravel
 
 COPY --chown=oxide:oxide --from=laravel-app /src/app /var/www/laravel
 COPY --chown=oxide:oxide php/laravel-worker.php /app/laravel-worker.php

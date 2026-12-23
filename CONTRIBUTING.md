@@ -8,7 +8,7 @@ By participating in this project, you agree to abide by our [Code of Conduct](CO
 
 ## Development Setup
 
-All builds, Rust unit tests, and PHP/Laravel integration checks run inside Docker so contributors do not need to compile ZTS `libphp` locally.
+All builds, Blood unit tests, and PHP/Laravel integration checks run inside Docker so contributors do not need to compile ZTS `libphp` or install the Blood toolchain locally.
 
 ### Prerequisites
 
@@ -18,11 +18,14 @@ All builds, Rust unit tests, and PHP/Laravel integration checks run inside Docke
 ### Running Tests Locally
 
 ```bash
-# 1. Run Rust workspace unit tests against PHP 8.3
+# 1. Run Blood type/effect checks & unit tests against PHP 8.3
 docker build -f docker/Dockerfile.runtime --build-arg PHP_VERSION=8.3 --build-arg ENABLE_PGO=0 --target test .
 
 # 2. Verify PHP 8.3 (sync, SSE, Fiber, hardening) & Laravel 13 integration
 PHP_VERSIONS="8.3" LARAVEL_MATRIX="13:8.3" ENABLE_PGO=0 ./scripts/verify-matrix.sh
+
+# 3. Verify live RabbitMQ / AMQP consumer & publisher integration
+ENABLE_PGO=0 ./scripts/verify-amqp.sh
 ```
 
 ### Checking Syntax Before Opening a PR
@@ -41,17 +44,16 @@ docker run --rm -v "$(pwd):/src:ro" php:8.3-cli-alpine sh -c \
 1. Fork the repository and create a feature branch from `main` (e.g. `feat/my-feature` or `fix/my-bug`).
 2. Keep pull requests focused and small when possible.
 3. Add unit or integration tests covering your change:
-   - Rust tests belong in the relevant crate under `crates/*/src/`.
+   - Blood unit tests belong in `src/runtime_tests.blood`.
    - End-to-end runtime security, stability, and Laravel checks belong in `scripts/verify-matrix.sh`.
+   - RabbitMQ/AMQP checks belong in `scripts/verify-amqp.sh`.
 4. Ensure CI passes on your PR (`Lint` + `Build, Unit Tests & Integration` across PHP 8.2, 8.3, and 8.4).
 
 ## Architecture Overview
 
-- `crates/oxide-php-sys`: C SAPI bridge (`csrc/sapi_bridge.c`) embedding ZTS `libphp`, pre-interned Zend strings, atomic per-request timeout watchdog, and `oxide_*` PHP extension functions.
-- `crates/oxide-php`: Lock-free ZTS worker pool, `multipart/form-data` upload parser, lazy Laravel hydration, and shared Tokio async I/O bridge.
-- `crates/oxide-http`: Hyper HTTP/1.1 & HTTP/2 server, edge cache with singleflight coalescing, compression (`zstd`/`gzip`), hardened static file server, admin stats server, and graceful `SIGTERM` drain.
-- `crates/oxide-cli`: CLI binary (`oxidephp`), argument/env parsing, cgroup CPU detection, structured tracing, and `mimalloc` allocator setup.
-- `php/`: Persistent PHP and zero-Octane Laravel workers (sync and Fiber async modes).
+- `src/`: Blood runtime sources — direct zero-copy RFC-9112 HTTP/1.1 epoll shards (`fast_http.blood`), sharded edge cache + pre-serialized wire buffers (`edge_cache.blood`), hardened static files (`static_files.blood`), CLI/env config (`cli.blood`), trusted proxy & structured logging (`proxy_log.blood`), FFI bindings (`php_ffi.blood`), and orchestration/admin server (`main.blood`).
+- `csrc/`: Embedded ZTS `libphp` C SAPI bridge (`sapi_bridge.c`), lock-free Vyukov ring pool & wire formatter (`blood_php_host.c`), lazy zero-copy Laravel/multipart hydration (`php_hydration.c`), non-blocking epoll Fiber async I/O (`async_io.c`), and `librabbitmq` AMQP publisher/consumer host (`amqp_host.c`).
+- `php/`: Persistent PHP and zero-Octane Laravel workers (sync, Fiber async, and AMQP modes).
 
 ## Reporting Security Issues
 

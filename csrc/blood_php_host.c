@@ -612,7 +612,7 @@ static inline bool job_set_headers(PhpJob *j, const RuntimeHeader *headers, size
         }
     }
     if (__builtin_expect(!has_request_id && j->x_req_id_len > 0, 0)) {
-        job_append_hdr_raw(j, "X-Request-Id: ", 14);
+        job_append_hdr_raw(j, "x-request-id: ", 14);
         job_append_hdr_raw(j, (const char *)j->x_req_id, j->x_req_id_len);
         job_append_hdr_raw(j, "\r\n", 2);
     }
@@ -903,7 +903,7 @@ static inline size_t job_write_wire(
         p += date_hdr_len;
     }
 
-    memcpy(p, "Content-Type: ", 14); p += 14;
+    memcpy(p, "content-type: ", 14); p += 14;
     if (job->resp_ct_len > 0) {
         const char *ct_src = job->resp_ct_heap ? job->resp_ct_heap : job->resp_ct_inline;
         memcpy(p, ct_src, job->resp_ct_len);
@@ -916,13 +916,13 @@ static inline size_t job_write_wire(
 
     bool no_body_status = (st == 204 || st == 304 || (st >= 100 && st < 200));
     if (!no_body_status) {
-        memcpy(p, "Content-Length: ", 16); p += 16;
+        memcpy(p, "content-length: ", 16); p += 16;
         p += fmt_u64_dec((char *)p, (uint64_t)job->resp_body_len);
         p[0] = '\r'; p[1] = '\n'; p += 2;
     }
 
     if (__builtin_expect(close_after != 0, 0)) {
-        memcpy(p, "Connection: close\r\n", 19);
+        memcpy(p, "connection: close\r\n", 19);
         p += 19;
     }
 
@@ -1229,10 +1229,10 @@ static void cb_send_response(
                 if (csz > 0) {
                     job_append_body_raw(job, w->comp_scratch, csz);
                     if (job->enc_flag == OXIDE_ENC_ZSTD) {
-                        static const char h[] = "Content-Encoding: zstd\r\nVary: Accept-Encoding\r\n";
+                        static const char h[] = "content-encoding: zstd\r\nvary: Accept-Encoding\r\n";
                         job_append_hdr_raw(job, h, sizeof(h) - 1);
                     } else {
-                        static const char h[] = "Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n";
+                        static const char h[] = "content-encoding: gzip\r\nvary: Accept-Encoding\r\n";
                         job_append_hdr_raw(job, h, sizeof(h) - 1);
                     }
                     job->resp_did_compress = (uint8_t)job->enc_flag;
@@ -1621,10 +1621,10 @@ static int cb_finish_request(
                     if (csz > 0) {
                         job_append_body_raw(job, w->comp_scratch, csz);
                         if (job->enc_flag == OXIDE_ENC_ZSTD) {
-                            static const char h[] = "Content-Encoding: zstd\r\nVary: Accept-Encoding\r\n";
+                            static const char h[] = "content-encoding: zstd\r\nvary: Accept-Encoding\r\n";
                             job_append_hdr_raw(job, h, sizeof(h) - 1);
                         } else {
-                            static const char h[] = "Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n";
+                            static const char h[] = "content-encoding: gzip\r\nvary: Accept-Encoding\r\n";
                             job_append_hdr_raw(job, h, sizeof(h) - 1);
                         }
                         job->resp_did_compress = (uint8_t)job->enc_flag;
@@ -2645,7 +2645,7 @@ void oxide_blood_php_stop_amqp_consumer(uint64_t pool_handle) {
 }
 
 void oxide_blood_php_amqp_stats(uint64_t pool_handle, uint64_t *out_stats, size_t out_stats_len) {
-    if (!out_stats || out_stats_len < 13) return;
+    if (!out_stats || out_stats_len < 14) return;
     memset(out_stats, 0, out_stats_len * sizeof(uint64_t));
     if (!pool_handle) return;
     BloodPhpPool *p = (BloodPhpPool *)(uintptr_t)pool_handle;
@@ -2666,6 +2666,21 @@ void oxide_blood_php_amqp_stats(uint64_t pool_handle, uint64_t *out_stats, size_
     out_stats[10] = st.in_flight;
     out_stats[11] = pub_ok;
     out_stats[12] = pub_err;
+    out_stats[13] = st.ack_errors;
+}
+
+uint64_t oxide_blood_php_amqp_redacted_url(uint64_t pool_handle, uint8_t *out_buf, size_t out_cap) {
+    if (!pool_handle) return 0;
+    BloodPhpPool *p = (BloodPhpPool *)(uintptr_t)pool_handle;
+    const char *u = oxide_amqp_consumer_redacted_url(p->amqp_cons);
+    if (!u || !u[0]) return 0;
+    size_t n = strlen(u);
+    if (out_buf && out_cap > 0) {
+        size_t cp = n < out_cap ? n : out_cap;
+        memcpy(out_buf, u, cp);
+        return (uint64_t)cp;
+    }
+    return (uint64_t)n;
 }
 
 /* ---------------- OS Helpers (UDS, Peer IP, Safe Static Resolve, Compression) ---------------- */
@@ -2762,7 +2777,7 @@ int32_t oxide_blood_static_resolve(
     if (!root || root_len == 0 || !req_path || req_path_len == 0) return 0;
     if (req_path[0] != '/' || req_path_len > 2048 || root_len > 1024) return 0;
 
-    /* Reject NUL, backslash, dotfile segments, and ".." segments upfront */
+    /* Reject NUL, backslash, dotfile segments (except /.well-known/), and ".." segments upfront */
     size_t i = 1;
     while (i < req_path_len) {
         size_t seg_start = i;
@@ -2771,7 +2786,10 @@ int32_t oxide_blood_static_resolve(
             i++;
         }
         size_t seg_len = i - seg_start;
-        if (seg_len > 0 && req_path[seg_start] == '.') return 0; /* blocks dotfiles, ".", ".." */
+        if (seg_len > 0 && req_path[seg_start] == '.') {
+            int is_well_known_dir = (seg_len == 11 && memcmp(req_path + seg_start, ".well-known", 11) == 0 && i < req_path_len);
+            if (!is_well_known_dir) return 0;
+        }
         if (i < req_path_len) i++;
     }
     if (req_path_len == 1 || req_path[req_path_len - 1] == '/') return 0;
@@ -2801,9 +2819,15 @@ int32_t oxide_blood_static_resolve(
     /* Block PHP source files even via symlink */
     if (has_blocked_php_ext(canon_file, cf_len)) return 0;
 
-    /* Also block dotfiles in resolved path */
+    /* Also block dotfiles in resolved path (except /.well-known/) */
     for (size_t k = cr_len; k < cf_len; k++) {
-        if (canon_file[k] == '/' && k + 1 < cf_len && canon_file[k + 1] == '.') return 0;
+        if (canon_file[k] == '/' && k + 1 < cf_len && canon_file[k + 1] == '.') {
+            size_t seg_start = k + 1;
+            size_t seg_end = seg_start;
+            while (seg_end < cf_len && canon_file[seg_end] != '/') seg_end++;
+            int is_well_known_dir = ((seg_end - seg_start) == 11 && memcmp(canon_file + seg_start, ".well-known", 11) == 0 && seg_end < cf_len);
+            if (!is_well_known_dir) return 0;
+        }
     }
 
     struct stat st;

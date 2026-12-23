@@ -57,6 +57,7 @@ typedef struct {
     uint64_t in_flight;
     uint64_t published;
     uint64_t publish_errors;
+    uint64_t ack_errors;
 } OxideAmqpStats;
 
 typedef struct OxideAmqpJob OxideAmqpJob;
@@ -86,6 +87,7 @@ int oxide_amqp_consumer_start(OxideAmqpConsumer *cons);
 void oxide_amqp_consumer_stop(OxideAmqpConsumer *cons);
 void oxide_amqp_consumer_destroy(OxideAmqpConsumer *cons);
 void oxide_amqp_consumer_stats(OxideAmqpConsumer *cons, OxideAmqpStats *out);
+const char *oxide_amqp_consumer_redacted_url(OxideAmqpConsumer *cons);
 
 /* Called by ZTS PHP worker threads via cb_next_amqp_delivery / cb_finish_amqp_delivery */
 OxideAmqpJob *oxide_amqp_consumer_pop_job(OxideAmqpConsumer *cons, RuntimeCAmqpDelivery *out_delivery);

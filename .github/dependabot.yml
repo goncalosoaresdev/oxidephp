@@ -12,23 +12,6 @@ updates:
         patterns:
           - "*"
 
-  - package-ecosystem: "cargo"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 3
-    labels:
-      - "dependencies"
-    ignore:
-      # reqwest 0.13 removes rustls-tls-webpki-roots and defaults rustls to aws-lc-rs (requires cmake)
-      - dependency-name: "reqwest"
-        versions: [">= 0.13.0"]
-    groups:
-      cargo-minor-patch:
-        update-types:
-          - "minor"
-          - "patch"
-
   - package-ecosystem: "docker"
     directory: "/docker"
     schedule:

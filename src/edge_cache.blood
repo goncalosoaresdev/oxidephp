@@ -1,4 +1,4 @@
-namespace oxide_blood
+namespace oxidephp
 
 pub const COMPRESS_MIN_BYTES: u64 = 256u64
 
@@ -215,6 +215,30 @@ pub fn parse_u64_simple(s: str) -> Option<u64> {
     parse_u64_slice(s, 0u64, s.len())
 }
 
+/// Check whether response `Vary` header forbids shared edge caching (anything other than `Accept-Encoding`).
+pub fn headers_have_uncacheable_vary(headers: str) -> bool {
+    let .Some(v) = find_header_value(headers, "vary") else { return false }
+    let t: str = trim_ascii(v)
+    if t.len() == 0u64 { return false }
+    if t == "*" { return true }
+    let parts: Vec<str> = split_csv(t)
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let p: str = trim_ascii(parts[i].clone())
+        i += 1u64
+        if p.len() > 0u64 && !p.eq_ignore_ascii_case("accept-encoding") {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` if `Cache-Control` explicitly forbids shared edge caching (`private`, `no-store`, `no-cache`).
+pub fn cache_control_forbids_store(headers: str) -> bool {
+    let .Some(cc) = find_header_value(headers, "cache-control") else { return false }
+    contains_token_ci(cc, "no-store") || contains_token_ci(cc, "private") || contains_token_ci(cc, "no-cache")
+}
+
 /// Inspect `Cache-Control` response header: returns `Some(ttl_secs)` when publicly cacheable
 /// with explicit `max-age=N` (or `s-maxage=N`), `None` if `private`/`no-store`/`no-cache` or absent.
 pub fn parse_cache_control_ttl(headers: str) -> Option<u64> {
@@ -294,7 +318,7 @@ pub fn build_http_response(
     zstd_scratch: view std.sync.Mutex<std.compress.zstd.CompressScratch>,
 ) -> (http.Response, bool) {
     let extra_headers: str = if cache_status.len() > 0u64 {
-        "${headers}X-Oxide-Cache: $cache_status\r\n"
+        "${headers}x-oxide-cache: $cache_status\r\n"
     } else {
         move headers
     }
@@ -316,7 +340,7 @@ pub fn build_http_response(
                     },
                 )
                 if comp.len() < body.len() {
-                    let h: str = "${extra_headers}Content-Encoding: zstd\r\nVary: Accept-Encoding\r\n"
+                    let h: str = "${extra_headers}content-encoding: zstd\r\nvary: Accept-Encoding\r\n"
                     return (
                         http.Response {
                             status,
@@ -332,7 +356,7 @@ pub fn build_http_response(
                 let comp: Vec<u8> = std.Vec.with_capacity_u8(body.len() / 2u64 + 64u64)
                 let _ = std.compress.gzip.compress_level_into(body.view_of(), 1u8, mut comp)
                 if comp.len() < body.len() {
-                    let h: str = "${extra_headers}Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n"
+                    let h: str = "${extra_headers}content-encoding: gzip\r\nvary: Accept-Encoding\r\n"
                     return (
                         http.Response {
                             status,
@@ -410,19 +434,31 @@ pub fn format_wire_response_vec(
         "HTTP/1.1 200 OK\r\n"
     } else if status == 204u16 {
         "HTTP/1.1 204 No Content\r\n"
+    } else if status == 206u16 {
+        "HTTP/1.1 206 Partial Content\r\n"
     } else if status == 304u16 {
         "HTTP/1.1 304 Not Modified\r\n"
+    } else if status == 400u16 {
+        "HTTP/1.1 400 Bad Request\r\n"
     } else if status == 404u16 {
         "HTTP/1.1 404 Not Found\r\n"
+    } else if status == 413u16 {
+        "HTTP/1.1 413 Content Too Large\r\n"
+    } else if status == 416u16 {
+        "HTTP/1.1 416 Range Not Satisfiable\r\n"
+    } else if status == 500u16 {
+        "HTTP/1.1 500 Internal Server Error\r\n"
     } else if status == 503u16 {
         "HTTP/1.1 503 Service Unavailable\r\n"
+    } else if status == 504u16 {
+        "HTTP/1.1 504 Gateway Timeout\r\n"
     } else {
         "HTTP/1.1 $status \r\n"
     }
     out.push_str(status_line)
     let date_off: u64 = out.len()
     out.push_bytes(date_37)
-    out.push_str("Content-Type: ")
+    out.push_str("content-type: ")
     if content_type.len() > 0u64 {
         out.push_str(content_type)
     } else {
@@ -431,12 +467,12 @@ pub fn format_wire_response_vec(
     out.push_str("\r\n")
     let no_body_status: bool = status == 204u16 || status == 304u16 || (status >= 100u16 && status < 200u16)
     if !no_body_status {
-        out.push_str("Content-Length: ")
+        out.push_str("content-length: ")
         out.push_u64(body.len())
         out.push_str("\r\n")
     }
     if close {
-        out.push_str("Connection: close\r\n")
+        out.push_str("connection: close\r\n")
     }
     if extra_headers.len() > 0u64 {
         out.push_str(extra_headers)
@@ -486,19 +522,19 @@ pub fn make_cached_entry(
         Option.None
     }
     let hit_headers: str = if headers.len() == 0u64 {
-        "X-Oxide-Cache: HIT\r\n"
+        "x-oxide-cache: HIT\r\n"
     } else {
-        "${headers}X-Oxide-Cache: HIT\r\n"
+        "${headers}x-oxide-cache: HIT\r\n"
     }
     let hit_gzip_headers: str = if headers.len() == 0u64 {
-        "X-Oxide-Cache: HIT\r\nContent-Encoding: gzip\r\nVary: Accept-Encoding\r\n"
+        "x-oxide-cache: HIT\r\ncontent-encoding: gzip\r\nvary: Accept-Encoding\r\n"
     } else {
-        "${headers}X-Oxide-Cache: HIT\r\nContent-Encoding: gzip\r\nVary: Accept-Encoding\r\n"
+        "${headers}x-oxide-cache: HIT\r\ncontent-encoding: gzip\r\nvary: Accept-Encoding\r\n"
     }
     let hit_zstd_headers: str = if headers.len() == 0u64 {
-        "X-Oxide-Cache: HIT\r\nContent-Encoding: zstd\r\nVary: Accept-Encoding\r\n"
+        "x-oxide-cache: HIT\r\ncontent-encoding: zstd\r\nvary: Accept-Encoding\r\n"
     } else {
-        "${headers}X-Oxide-Cache: HIT\r\nContent-Encoding: zstd\r\nVary: Accept-Encoding\r\n"
+        "${headers}x-oxide-cache: HIT\r\ncontent-encoding: zstd\r\nvary: Accept-Encoding\r\n"
     }
 
     let (raw_wire, date_off, raw_head_len) = format_wire_response_vec(

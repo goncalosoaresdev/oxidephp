@@ -1,4 +1,4 @@
-namespace oxide_blood
+namespace oxidephp
 
 pub fn guess_mime_type(path: str) -> str {
     let n: u64 = path.len()
@@ -154,7 +154,7 @@ pub fn try_build_static_wire(
     if if_none_match_b.len() > 0u64 {
         let inm: str = std.text.from_utf8_lossy(if_none_match_b)
         if etag_matches_header(inm, etag.clone()) {
-            let extra: str = "ETag: $etag\r\nCache-Control: public, max-age=3600\r\nAccept-Ranges: bytes\r\n"
+            let extra: str = "etag: $etag\r\ncache-control: public, max-age=3600\r\naccept-ranges: bytes\r\n"
             let empty_v: Vec<u8> = Vec.new()
             let (w, _, _) = format_wire_response_vec(304u16, ct, extra, empty_v.view_of(), date_37, !keep_alive, true)
             return Option.Some((304u16, move w))
@@ -166,7 +166,7 @@ pub fn try_build_static_wire(
         let rstr: str = std.text.from_utf8_lossy(range_b)
         let (rkind, rstart, rend) = parse_byte_range(rstr, fsize)
         if rkind == 2u8 {
-            let extra416: str = "Content-Range: bytes */$fsize\r\nAccept-Ranges: bytes\r\n"
+            let extra416: str = "content-range: bytes */$fsize\r\naccept-ranges: bytes\r\n"
             let empty_v: Vec<u8> = Vec.new()
             let (w, _, _) = format_wire_response_vec(416u16, "text/plain", extra416, empty_v.view_of(), date_37, !keep_alive, true)
             return Option.Some((416u16, move w))
@@ -176,7 +176,7 @@ pub fn try_build_static_wire(
             let end_excl: u64 = rend + 1u64
             if end_excl > data.len() { return Option.None }
             let slice_v: [u8] = data.view_of()[rstart..end_excl]
-            let extra206: str = "ETag: $etag\r\nAccept-Ranges: bytes\r\nContent-Range: bytes $rstart-$rend/$fsize\r\nCache-Control: public, max-age=3600\r\n"
+            let extra206: str = "etag: $etag\r\naccept-ranges: bytes\r\ncontent-range: bytes $rstart-$rend/$fsize\r\ncache-control: public, max-age=3600\r\n"
             let (w, _, _) = format_wire_response_vec(206u16, ct, extra206, slice_v, date_37, !keep_alive, is_head)
             return Option.Some((206u16, move w))
         }
@@ -184,7 +184,7 @@ pub fn try_build_static_wire(
 
     // 3. Full file read (+ optional on-the-fly zstd/gzip compression for text/js/css/svg/json >= 256B)
     let data: Vec<u8> = try { std.sys.Fs.read(resolved_path)? } catch { std.sys.IoError { .. } => return Option.None }
-    let base_extra: str = "ETag: $etag\r\nAccept-Ranges: bytes\r\nCache-Control: public, max-age=3600\r\n"
+    let base_extra: str = "etag: $etag\r\naccept-ranges: bytes\r\ncache-control: public, max-age=3600\r\n"
 
     if !is_head && data.len() >= 256u64 && accept_enc_b.len() > 0u64 && is_compressible_static_mime(ct.clone()) {
         let enc: Encoding = negotiate_encoding(Option.Some(std.text.from_utf8_lossy(accept_enc_b)))
@@ -200,9 +200,9 @@ pub fn try_build_static_wire(
             let csz: u64 = PhpHost.compress_buf(enc_flag, data.view_of(), mut cbuf.view_of_mut())
             if csz > 0u64 && csz < data.len() {
                 let ce_hdr: str = if enc_flag == 2i32 {
-                    "${base_extra}Content-Encoding: zstd\r\nVary: Accept-Encoding\r\n"
+                    "${base_extra}content-encoding: zstd\r\nvary: Accept-Encoding\r\n"
                 } else {
-                    "${base_extra}Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n"
+                    "${base_extra}content-encoding: gzip\r\nvary: Accept-Encoding\r\n"
                 }
                 let (w, _, _) = format_wire_response_vec(200u16, ct, ce_hdr, cbuf.view_of()[0u64..csz], date_37, !keep_alive, false)
                 return Option.Some((200u16, move w))

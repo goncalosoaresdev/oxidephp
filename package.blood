@@ -1,8 +1,8 @@
 Package {
-    name: "oxide_blood"
+    name: "oxidephp"
     version: "0.1.0"
     src: "src"
-    entry: "oxide_blood.main"
+    entry: "oxidephp.main"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "cache", source: .Blood }

@@ -1,4 +1,4 @@
-namespace oxide_blood
+namespace oxidephp
 
 pub shareable extern service PhpHost {
     fn version(mut out_buf: [u8]) -> u64 = "oxide_blood_php_version";
@@ -108,6 +108,7 @@ pub shareable extern service PhpHost {
     fn start_amqp_consumer(pool_handle: u64) -> i32 = "oxide_blood_php_start_amqp_consumer";
     fn stop_amqp_consumer(pool_handle: u64) = "oxide_blood_php_stop_amqp_consumer";
     fn amqp_stats(pool_handle: u64, mut out_stats: [u64]) = "oxide_blood_php_amqp_stats";
+    fn amqp_redacted_url(pool_handle: u64, mut out_buf: [u8]) -> u64 = "oxide_blood_php_amqp_redacted_url";
     fn unix_listen(path: [u8], backlog: i32) -> i32 = "oxide_blood_unix_listen";
     fn accept_fd(
         listen_fd: i32,
@@ -168,6 +169,7 @@ pub struct AmqpStatsSnapshot {
     pub in_flight: u64,
     pub published: u64,
     pub publish_errors: u64,
+    pub ack_errors: u64,
 }
 
 pub struct PhpError {
@@ -202,7 +204,7 @@ pub fn php_read_stats(pool_handle: u64) -> PhpPoolStats needs { PhpHost } {
 }
 
 pub fn php_read_amqp_stats(pool_handle: u64) -> AmqpStatsSnapshot needs { PhpHost } {
-    let raw: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let raw: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
     PhpHost.amqp_stats(pool_handle, mut raw.view_of_mut())
     AmqpStatsSnapshot {
         connected: raw[0u64],
@@ -218,7 +220,17 @@ pub fn php_read_amqp_stats(pool_handle: u64) -> AmqpStatsSnapshot needs { PhpHos
         in_flight: raw[10u64],
         published: raw[11u64],
         publish_errors: raw[12u64],
+        ack_errors: raw[13u64],
     }
+}
+
+pub fn php_amqp_redacted_url(pool_handle: u64) -> str needs { PhpHost } {
+    let buf: Vec<u8> = std.Vec.with_capacity_u8(512u64)
+    std.Vec.resize_u8(mut buf, 512u64, 0u8)
+    let n: u64 = PhpHost.amqp_redacted_url(pool_handle, mut buf.view_of_mut())
+    if n == 0u64 { return "" }
+    let capped: u64 = std.num.min<u64>(n, 512u64)
+    std.text.from_utf8_lossy(buf.view_of()[0u64..capped])
 }
 
 pub fn ct_from_bytes(bytes: [u8]) -> str {

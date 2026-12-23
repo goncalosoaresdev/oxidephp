@@ -46,8 +46,6 @@ if [[ "${SKIP_BUILD}" != "1" ]]; then
         -f "${ROOT_DIR}/docker/Dockerfile.runtime" \
         --build-arg PHP_VERSION="${PHP_VERSION}" \
         --build-arg ENABLE_PGO="${ENABLE_PGO}" \
-        --build-arg CARGO_LTO=thin \
-        --build-arg CARGO_CGU=16 \
         -t "${IMG_NAME}" \
         "${ROOT_DIR}"
 fi
@@ -185,7 +183,7 @@ $handler = static function (array $delivery): string {
     }
 
     if ($cmd === 'slow_heartbeat') {
-        // Sleeps 3.2s while OXIDE_AMQP_HEARTBEAT=2s -> proves Tokio keeps heartbeats alive
+        // Sleeps 3.2s while OXIDE_AMQP_HEARTBEAT=2s -> proves consumer thread keeps heartbeats alive
         usleep(3_200_000);
         oxide_amqp_publish('domain.events', 'processed.slow', json_encode([
             'id' => $data['id'] ?? null,

@@ -7,7 +7,7 @@ set -euo pipefail
 # query/cookie parsing, static Range requests, 500 exceptions, and forced
 # worker recycles) against an OxidePHP container, then asserts:
 #   - 100% expected HTTP status codes
-#   - Bounded container RSS (no C-bridge / Zend / Rust memory leak)
+#   - Bounded container RSS (no C-bridge / Zend / Blood memory leak)
 #   - Zero leaked temporary upload files in /tmp
 #   - Accurate Prometheus /metrics counters
 #   - Clean SIGTERM exit (code 0)
