@@ -10,6 +10,7 @@ on:
     paths:
       - docker/Dockerfile.runtime
       - docker/pgo-train.php
+      - docker/php-cli-shared.c
       - package.blood
       - package.lock
       - scripts/ci-toolchain-key.sh

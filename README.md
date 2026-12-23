@@ -35,13 +35,13 @@ Raw PHP 8.4 throughput and p99 latency comparing **OxidePHP** against modern PHP
 
 | Runtime | `GET /api/json` (Dynamic JSON) | `GET /api/compute` (5k Loop) | `GET /api/large` (~8 KB JSON) | `GET /api/large` (`gzip`) | Post-Bench RSS | Image Size |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **OxidePHP** (`PHP 8.4.29 ZTS + PGO`) | **353,566 req/s** (`0.47 ms`) | **314,180 req/s** (`0.50 ms`) | **244,254 req/s** (`0.63 ms`) | **182,944 req/s** (`0.84 ms`) | 42.5 MiB | **284 MB** |
+| **OxidePHP** (`PHP 8.4.29 ZTS + PGO`) | **353,566 req/s** (`0.47 ms`) | **314,180 req/s** (`0.50 ms`) | **244,254 req/s** (`0.63 ms`) | **182,944 req/s** (`0.84 ms`) | 42.5 MiB | **259 MB** |
 | **Swoole 6.3.2** (`PHP 8.4.29`) | 444,224 req/s (`0.68 ms`) | 359,821 req/s (`0.56 ms`) | 343,494 req/s (`0.74 ms`) | 80,015 req/s (`2.62 ms`) | 35.4 MiB | 841 MB |
 | **RoadRunner 3.5.1** (`PHP 8.4`) | 26,484 req/s (`4.30 ms`) | 25,815 req/s (`4.34 ms`) | 20,298 req/s (`7.98 ms`) | 21,778 req/s (`5.75 ms`) | 137.2 MiB | 883 MB |
 | **FrankenPHP 1.14.2** (`Worker, PHP 8.4.29`) | 16,568 req/s (`11.68 ms`) | 16,583 req/s (`11.30 ms`) | 13,002 req/s (`15.61 ms`) | 16,437 req/s (`11.49 ms`) | 103.3 MiB | 834 MB |
 | **Nginx 1.30 + PHP-FPM** (`PHP 8.4.25`) | 6,721 req/s (`1.01 ms`) | 5,226 req/s (`1.21 ms`) | 6,676 req/s (`1.00 ms`) | 6,637 req/s (`0.90 ms`) | 18.6 MiB | 794 MB |
 
-*Values show throughput (`req/s`) and `p99` latency in parentheses. Measured on Apple M4 (Docker Desktop Linux `arm64`, server pinned to 4 CPUs). OxidePHP delivers **52–60x** PHP-FPM, **18–21x** FrankenPHP, **12–13x** RoadRunner, and the lowest `p99` tail latency of the persistent-worker runtimes in a **284 MB** container image. Swoole is faster on uncompressed responses.*
+*Values show throughput (`req/s`) and `p99` latency in parentheses. Measured on Apple M4 (Docker Desktop Linux `arm64`, server pinned to 4 CPUs). OxidePHP delivers **52–60x** PHP-FPM, **18–21x** FrankenPHP, **12–13x** RoadRunner, and the lowest `p99` tail latency of the persistent-worker runtimes in a **259 MB** container image. Swoole is faster on uncompressed responses.*
 
 How to read these numbers:
 

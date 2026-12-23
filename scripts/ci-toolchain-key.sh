@@ -25,6 +25,6 @@ php_src="$(base_image "php:${php}-zts-${suite}")"
 hash="$({
     printf '%s\n' "${php}" "${pgo}" "${arch}" "${debian}" "${php_src}"
     sed '/^# END OF TOOLCHAIN/,$d' docker/Dockerfile.runtime
-    cat docker/pgo-train.php package.blood package.lock
+    cat docker/pgo-train.php docker/php-cli-shared.c package.blood package.lock
 } | sha256sum | cut -c1-16)"
 echo "toolchain-php${php}-pgo${pgo}-${arch}-${hash}"

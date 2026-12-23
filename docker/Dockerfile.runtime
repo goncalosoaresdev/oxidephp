@@ -51,11 +51,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=php-src /usr/src/php.tar.xz /usr/src/php.tar.xz
 COPY docker/pgo-train.php /tmp/pgo-train.php
+COPY docker/php-cli-shared.c /tmp/php-cli-shared.c
 
 # Layer 1: Build & install ZTS libphp (cached independently of phpredis & Blood code)
 RUN mkdir -p /usr/src/php \
     && tar -xf /usr/src/php.tar.xz -C /usr/src/php --strip-components=1 \
     && cd /usr/src/php \
+    && sed -i 's/^void zend_signal_init(void)/ZEND_API void zend_signal_init(void)/' Zend/zend_signal.c Zend/zend_signal.h \
     && OPCACHE_FLAG="" \
     && if ./configure --help | grep -q -- '--enable-opcache'; then OPCACHE_FLAG="--enable-opcache"; fi \
     && MAX_EXEC_TIMERS_FLAG="" \
@@ -111,7 +113,11 @@ RUN mkdir -p /usr/src/php \
     && make install \
     && mkdir -p /usr/local/lib/php/extensions \
     && ldconfig \
-    && rm -rf /usr/src/php /usr/src/php.tar.xz /tmp/pgo-train.php
+    && : "Relink the CLI against libphp.so: it otherwise contains a second 20 MB copy of the engine" \
+    && cc -O2 $(/usr/local/bin/php-config --includes) -o /usr/local/bin/php /tmp/php-cli-shared.c sapi/cli/*.o \
+        -L/usr/local/lib -lphp -Wl,-rpath,/usr/local/lib -Wl,--wrap=php_tsrm_startup \
+    && php -r 'exit(PHP_ZTS && PHP_SAPI === "cli" ? 0 : 1);' \
+    && rm -rf /usr/src/php /usr/src/php.tar.xz /tmp/pgo-train.php /tmp/php-cli-shared.c
 
 # Layer 2: Build phpredis separately (PHP 8.6 requires 6.4.0RC3+; 8.2-8.5 use stable 6.3.0)
 RUN REDIS_VER="${PHPREDIS_VERSION}" \
