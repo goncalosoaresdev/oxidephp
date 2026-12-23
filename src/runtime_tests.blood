@@ -22,22 +22,20 @@ test "parse_cgroup_v2_cpus computes ceiling" {
     assert parse_cgroup_v2_cpus("150000 100000\n") == Option.Some(2u64)
 }
 
-test "build_http_response compresses large JSON with zstd and gzip" {
-    let sc: std.sync.Mutex<std.compress.zstd.CompressScratch> = std.sync.Mutex.new(std.compress.zstd.CompressScratch.new())
-    let payload: Vec<u8> = std.bytes.of_str("{\"items\":[1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10,1,2,3,4,5,6,7,8,9,10]}")
-    let (resp_z, comp_z) = build_http_response(200u16, move "application/json", move "", payload.clone(), Encoding.Zstd, false, "", sc)
-    assert comp_z
-    assert headers_contain_name(resp_z.headers, "content-encoding")
+test "format_fixed and escape_json_str prevent formatting and log injection bugs" {
+    assert format_fixed_2(1u64, 5u64) == "1.05"
+    assert format_fixed_2(0u64, 0u64) == "0.00"
+    assert format_fixed_2(12u64, 34u64) == "12.34"
+    assert format_fixed_6(1u64, 5u64) == "1.000005"
+    assert format_fixed_6(0u64, 123456u64) == "0.123456"
+    assert escape_json_str("/api/users") == "/api/users"
+    assert escape_json_str("/a\"b\\c\nd") == "/a\\\"b\\\\c\\nd"
+}
 
-    let (resp_g, comp_g) = build_http_response(200u16, move "application/json", move "", payload.clone(), Encoding.Gzip, false, "", sc)
-    assert comp_g
-    assert headers_contain_name(resp_g.headers, "content-encoding")
-
-    // SSE streams are never compressed
-    let (resp_sse, comp_sse) = build_http_response(200u16, move "text/event-stream", move "", move payload, Encoding.Zstd, true, "", sc)
-    assert !comp_sse
-    assert !headers_contain_name(resp_sse.headers, "content-encoding")
-    let _ = std.sync.Mutex.into_inner(move sc)
+test "trusted proxies resolves right-to-left client IP and blocks spoofing" {
+    let tp: TrustedProxies = parse_trusted_proxies(["private"])
+    assert resolve_client_ip(tp, "10.0.0.1", "1.2.3.4, 203.0.113.77, 10.0.0.5") == "203.0.113.77"
+    assert resolve_client_ip(tp, "198.51.100.9", "1.2.3.4") == "198.51.100.9"
 }
 
 test "format_wire_response_vec formats GET and HEAD with patchable 37-byte Date header" {

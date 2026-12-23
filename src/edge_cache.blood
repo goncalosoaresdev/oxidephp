@@ -9,17 +9,9 @@ pub enum Encoding {
     Zstd,
 }
 
+/// Compact wire-only edge cache entry: stores ONLY pre-serialized HTTP/1.1 wire responses
+/// with a 37-byte patchable Date slot at `date_off` (zero-copy `send_vectored2` on hit!).
 pub struct CachedEntry {
-    pub status: u16,
-    pub content_type: str,
-    pub hit_headers: str,
-    pub hit_gzip_headers: str,
-    pub hit_zstd_headers: str,
-    pub raw_body: Vec<u8>,
-    pub gzip_body: Option<Vec<u8>>,
-    pub zstd_body: Option<Vec<u8>>,
-    /// Pre-serialized complete HTTP/1.1 wire responses with a 37-byte Date slot at `date_off`!
-    /// Enables ZERO-COPY, ZERO-ALLOCATION `send_vectored2()` directly from the cache!
     pub date_off: u64,
     pub raw_head_len: u64,
     pub raw_wire: Vec<u8>,
@@ -306,130 +298,22 @@ pub fn path_bytes_match_prefixes(path: [u8], prefixes: Vec<str>) -> bool {
     false
 }
 
-/// Build an `http.Response`, applying dynamic `zstd` or `gzip` compression with reusable zstd scratch.
-pub fn build_http_response(
-    status: u16,
-    move content_type: str,
-    move headers: str,
-    move body: Vec<u8>,
-    enc: Encoding,
-    is_stream: bool,
-    cache_status: str,
-    zstd_scratch: view std.sync.Mutex<std.compress.zstd.CompressScratch>,
-) -> (http.Response, bool) {
-    let extra_headers: str = if cache_status.len() > 0u64 {
-        "${headers}x-oxide-cache: $cache_status\r\n"
-    } else {
-        move headers
-    }
-
-    let can_compress: bool = !is_stream
-        && enc != Encoding.None
-        && body.len() >= COMPRESS_MIN_BYTES
-        && is_compressible_content_type(content_type)
-        && !headers_contain_name(extra_headers, "content-encoding")
-
-    if can_compress {
-        match enc {
-            Encoding.Zstd => {
-                let comp: Vec<u8> = std.Vec.with_capacity_u8(body.len() / 2u64 + 64u64)
-                let _ = std.sync.Mutex.with<std.compress.zstd.CompressScratch, u64>(
-                    zstd_scratch,
-                    |mut sc: std.compress.zstd.CompressScratch| -> u64 {
-                        std.compress.zstd.compress_with_scratch_into(body.view_of(), mut sc, mut comp)
-                    },
-                )
-                if comp.len() < body.len() {
-                    let h: str = "${extra_headers}content-encoding: zstd\r\nvary: Accept-Encoding\r\n"
-                    return (
-                        http.Response {
-                            status,
-                            content_type: move content_type,
-                            headers: h,
-                            body: http.Body.Bytes(move comp),
-                        },
-                        true,
-                    )
-                }
-            },
-            Encoding.Gzip => {
-                let comp: Vec<u8> = std.Vec.with_capacity_u8(body.len() / 2u64 + 64u64)
-                let _ = std.compress.gzip.compress_level_into(body.view_of(), 1u8, mut comp)
-                if comp.len() < body.len() {
-                    let h: str = "${extra_headers}content-encoding: gzip\r\nvary: Accept-Encoding\r\n"
-                    return (
-                        http.Response {
-                            status,
-                            content_type: move content_type,
-                            headers: h,
-                            body: http.Body.Bytes(move comp),
-                        },
-                        true,
-                    )
-                }
-            },
-            Encoding.None => (),
-        }
-    }
-
-    (
-        http.Response {
-            status,
-            content_type: move content_type,
-            headers: move extra_headers,
-            body: http.Body.Bytes(move body),
-        },
-        false,
-    )
-}
-
-/// Zero-waste cache hit response builder: uses pre-formatted headers and ONLY clones the single
-/// requested body variant (raw, gzip, or zstd).
-pub fn build_cached_hit_from_view(entry: view CachedEntry, enc: Encoding) -> http.Response {
-    match enc {
-        Encoding.Zstd => {
-            if entry.zstd_body is .Some(zb) {
-                return http.Response {
-                    status: entry.status,
-                    content_type: entry.content_type.clone(),
-                    headers: entry.hit_zstd_headers.clone(),
-                    body: http.Body.Bytes(zb.clone()),
-                }
-            }
-        },
-        Encoding.Gzip => {
-            if entry.gzip_body is .Some(gb) {
-                return http.Response {
-                    status: entry.status,
-                    content_type: entry.content_type.clone(),
-                    headers: entry.hit_gzip_headers.clone(),
-                    body: http.Body.Bytes(gb.clone()),
-                }
-            }
-        },
-        Encoding.None => (),
-    }
-    http.Response {
-        status: entry.status,
-        content_type: entry.content_type.clone(),
-        headers: entry.hit_headers.clone(),
-        body: http.Body.Bytes(entry.raw_body.clone()),
-    }
-}
-
 /// Format a complete HTTP/1.1 wire response into a `Vec<u8>` with a 37-byte Date slot at `date_off`.
 /// Returns `(wire_bytes, date_off, head_len)`.
+/// When `body` is empty and `is_head` is true, `content_len_override` lets callers emit the
+/// exact `Content-Length` without reading the body from disk.
 @overflow(wrap)
-pub fn format_wire_response_vec(
+pub fn format_wire_response_vec_len(
     status: u16,
     content_type: str,
     extra_headers: str,
     body: [u8],
+    content_len_override: u64,
     date_37: [u8],
     close: bool,
     is_head: bool,
 ) -> (Vec<u8>, u64, u64) {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(192u64 + extra_headers.len() + body.len())
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(192u64 + extra_headers.len() + (if is_head { 0u64 } else { body.len() }))
     let status_line: str = if status == 200u16 {
         "HTTP/1.1 200 OK\r\n"
     } else if status == 204u16 {
@@ -442,6 +326,8 @@ pub fn format_wire_response_vec(
         "HTTP/1.1 400 Bad Request\r\n"
     } else if status == 404u16 {
         "HTTP/1.1 404 Not Found\r\n"
+    } else if status == 408u16 {
+        "HTTP/1.1 408 Request Timeout\r\n"
     } else if status == 413u16 {
         "HTTP/1.1 413 Content Too Large\r\n"
     } else if status == 416u16 {
@@ -468,7 +354,7 @@ pub fn format_wire_response_vec(
     let no_body_status: bool = status == 204u16 || status == 304u16 || (status >= 100u16 && status < 200u16)
     if !no_body_status {
         out.push_str("content-length: ")
-        out.push_u64(body.len())
+        out.push_u64(content_len_override)
         out.push_str("\r\n")
     }
     if close {
@@ -485,6 +371,19 @@ pub fn format_wire_response_vec(
     (out.view_of().to_vec(), date_off, head_len)
 }
 
+@overflow(wrap)
+pub fn format_wire_response_vec(
+    status: u16,
+    content_type: str,
+    extra_headers: str,
+    body: [u8],
+    date_37: [u8],
+    close: bool,
+    is_head: bool,
+) -> (Vec<u8>, u64, u64) {
+    format_wire_response_vec_len(status, content_type, extra_headers, body, body.len(), date_37, close, is_head)
+}
+
 /// Patch the 37-byte `Date:` header in-place inside a pre-serialized wire buffer (called <= 1x/sec!).
 @overflow(wrap)
 @inline
@@ -498,57 +397,72 @@ pub fn patch_wire_date(mut wire: Vec<u8>, date_off: u64, date_37: [u8]) {
     }
 }
 
-pub fn make_cached_entry(
+/// Build a compact wire-only `CachedEntry` and matching MISS wire response in one pass using native C libzstd/zlib.
+pub fn build_cache_entry_and_miss_wire(
     status: u16,
-    move content_type: str,
-    move headers: str,
-    move raw_body: Vec<u8>,
+    content_type: str,
+    headers: str,
+    raw_body: [u8],
     expires_at_ns: u64,
     date_37: [u8],
-) -> CachedEntry {
+    req_enc: Encoding,
+    req_close: bool,
+    req_is_head: bool,
+) -> (CachedEntry, Vec<u8>, bool) needs { PhpHost } {
     let compressible: bool = raw_body.len() >= COMPRESS_MIN_BYTES
-        && is_compressible_content_type(content_type)
-        && !headers_contain_name(headers, "content-encoding")
+        && is_compressible_content_type(content_type.clone())
+        && !headers_contain_name(headers.clone(), "content-encoding")
+
     let zstd_opt: Option<Vec<u8>> = if compressible {
-        let z: Vec<u8> = std.compress.zstd.compress(raw_body.view_of())
-        if z.len() < raw_body.len() { Option.Some(move z) } else { Option.None }
+        let cap: u64 = raw_body.len() + 256u64
+        let zb: Vec<u8> = std.Vec.with_capacity_u8(cap)
+        std.Vec.resize_u8(mut zb, cap, 0u8)
+        let n: u64 = PhpHost.compress_buf(2i32, raw_body, mut zb.view_of_mut())
+        if n > 0u64 && n < raw_body.len() {
+            zb.truncate(n)
+            Option.Some(move zb)
+        } else {
+            Option.None
+        }
     } else {
         Option.None
     }
+
     let gzip_opt: Option<Vec<u8>> = if compressible {
-        let g: Vec<u8> = std.compress.gzip.compress_level(raw_body.view_of(), 1u8)
-        if g.len() < raw_body.len() { Option.Some(move g) } else { Option.None }
+        let cap: u64 = raw_body.len() + 256u64
+        let gb: Vec<u8> = std.Vec.with_capacity_u8(cap)
+        std.Vec.resize_u8(mut gb, cap, 0u8)
+        let n: u64 = PhpHost.compress_buf(1i32, raw_body, mut gb.view_of_mut())
+        if n > 0u64 && n < raw_body.len() {
+            gb.truncate(n)
+            Option.Some(move gb)
+        } else {
+            Option.None
+        }
     } else {
         Option.None
     }
+
     let hit_headers: str = if headers.len() == 0u64 {
         "x-oxide-cache: HIT\r\n"
     } else {
         "${headers}x-oxide-cache: HIT\r\n"
     }
-    let hit_gzip_headers: str = if headers.len() == 0u64 {
-        "x-oxide-cache: HIT\r\ncontent-encoding: gzip\r\nvary: Accept-Encoding\r\n"
-    } else {
-        "${headers}x-oxide-cache: HIT\r\ncontent-encoding: gzip\r\nvary: Accept-Encoding\r\n"
-    }
-    let hit_zstd_headers: str = if headers.len() == 0u64 {
-        "x-oxide-cache: HIT\r\ncontent-encoding: zstd\r\nvary: Accept-Encoding\r\n"
-    } else {
-        "${headers}x-oxide-cache: HIT\r\ncontent-encoding: zstd\r\nvary: Accept-Encoding\r\n"
-    }
+    let hit_gzip_headers: str = "${hit_headers}content-encoding: gzip\r\nvary: Accept-Encoding\r\n"
+    let hit_zstd_headers: str = "${hit_headers}content-encoding: zstd\r\nvary: Accept-Encoding\r\n"
 
     let (raw_wire, date_off, raw_head_len) = format_wire_response_vec(
         status,
-        content_type,
+        content_type.clone(),
         hit_headers,
-        raw_body.view_of(),
+        raw_body,
         date_37,
         false,
         false,
     )
     let gzip_head_len: u64 = 0u64
     let gzip_wire: Option<Vec<u8>> = if gzip_opt is .Some(gb) {
-        let (gw, _, ghl) = format_wire_response_vec(status, content_type, hit_gzip_headers, gb.view_of(), date_37, false, false)
+        let (gw, _, ghl) = format_wire_response_vec(status, content_type.clone(), hit_gzip_headers, gb.view_of(), date_37, false, false)
         gzip_head_len = ghl
         Option.Some(move gw)
     } else {
@@ -556,29 +470,77 @@ pub fn make_cached_entry(
     }
     let zstd_head_len: u64 = 0u64
     let zstd_wire: Option<Vec<u8>> = if zstd_opt is .Some(zb) {
-        let (zw, _, zhl) = format_wire_response_vec(status, content_type, hit_zstd_headers, zb.view_of(), date_37, false, false)
+        let (zw, _, zhl) = format_wire_response_vec(status, content_type.clone(), hit_zstd_headers, zb.view_of(), date_37, false, false)
         zstd_head_len = zhl
         Option.Some(move zw)
     } else {
         Option.None
     }
 
-    CachedEntry {
-        status,
-        content_type: move content_type,
-        hit_headers,
-        hit_gzip_headers,
-        hit_zstd_headers,
-        raw_body: move raw_body,
-        gzip_body: move gzip_opt,
-        zstd_body: move zstd_opt,
-        date_off,
-        raw_head_len,
-        raw_wire: move raw_wire,
-        gzip_head_len,
-        gzip_wire: move gzip_wire,
-        zstd_head_len,
-        zstd_wire: move zstd_wire,
-        expires_at_ns,
+    // Format MISS wire response for the triggering client (reusing already-compressed zstd/gzip body!)
+    let miss_base_hdrs: str = if headers.len() == 0u64 {
+        "x-oxide-cache: MISS\r\n"
+    } else {
+        "${headers}x-oxide-cache: MISS\r\n"
     }
+    let did_comp: bool = false
+    let miss_wire: Vec<u8> = match req_enc {
+        Encoding.Zstd => match zstd_opt {
+            .Some(zb) => {
+                did_comp = true
+                let (w, _, _) = format_wire_response_vec(
+                    status,
+                    content_type.clone(),
+                    "${miss_base_hdrs}content-encoding: zstd\r\nvary: Accept-Encoding\r\n",
+                    zb.view_of(),
+                    date_37,
+                    req_close,
+                    req_is_head,
+                )
+                move w
+            },
+            .None => {
+                let (w, _, _) = format_wire_response_vec(status, content_type.clone(), miss_base_hdrs.clone(), raw_body, date_37, req_close, req_is_head)
+                move w
+            },
+        },
+        Encoding.Gzip => match gzip_opt {
+            .Some(gb) => {
+                did_comp = true
+                let (w, _, _) = format_wire_response_vec(
+                    status,
+                    content_type.clone(),
+                    "${miss_base_hdrs}content-encoding: gzip\r\nvary: Accept-Encoding\r\n",
+                    gb.view_of(),
+                    date_37,
+                    req_close,
+                    req_is_head,
+                )
+                move w
+            },
+            .None => {
+                let (w, _, _) = format_wire_response_vec(status, content_type.clone(), miss_base_hdrs.clone(), raw_body, date_37, req_close, req_is_head)
+                move w
+            },
+        },
+        Encoding.None => {
+            let (w, _, _) = format_wire_response_vec(status, content_type, miss_base_hdrs, raw_body, date_37, req_close, req_is_head)
+            move w
+        },
+    }
+
+    (
+        CachedEntry {
+            date_off,
+            raw_head_len,
+            raw_wire: move raw_wire,
+            gzip_head_len,
+            gzip_wire: move gzip_wire,
+            zstd_head_len,
+            zstd_wire: move zstd_wire,
+            expires_at_ns,
+        },
+        move miss_wire,
+        did_comp,
+    )
 }

@@ -7,6 +7,7 @@ pub shareable extern service PhpHost {
         ini_entries: [u8],
         workers: u32,
         num_shards: u32,
+        max_queue: u64,
         max_requests: u64,
         max_memory_mb: u64,
         gc_interval: u64,
@@ -55,27 +56,18 @@ pub shareable extern service PhpHost {
         force_close: i32,
         mut out_wire: [u8],
     ) -> u64 = "oxide_blood_php_format_overflow_wire";
-    fn in_flight(pool_handle: u64) -> u64 = "oxide_blood_php_in_flight";
-    fn execute(
+    fn cache_job_sizes(
+        job_handle: u64,
+        mut out_sizes: [u64],
+    ) = "oxide_blood_php_cache_job_sizes";
+    fn take_cache_job(
         pool_handle: u64,
-        method: [u8],
-        uri: [u8],
-        path: [u8],
-        query: [u8],
-        remote_addr: [u8],
-        raw_headers: [u8],
-        body: [u8],
-        mut out_meta: [u64],
+        job_handle: u64,
         mut out_ct: [u8],
         mut out_headers: [u8],
         mut out_body: [u8],
-    ) -> i32 = "oxide_blood_php_execute";
-    fn take_result(
-        result_handle: u64,
-        mut out_ct: [u8],
-        mut out_headers: [u8],
-        mut out_body: [u8],
-    ) -> i32 = "oxide_blood_php_take_result";
+    ) = "oxide_blood_php_take_cache_job";
+    fn in_flight(pool_handle: u64) -> u64 = "oxide_blood_php_in_flight";
     fn stats(pool_handle: u64, mut out_stats: [u64]) = "oxide_blood_php_stats";
     fn init_amqp_publisher(
         pool_handle: u64,
@@ -110,6 +102,7 @@ pub shareable extern service PhpHost {
     fn amqp_stats(pool_handle: u64, mut out_stats: [u64]) = "oxide_blood_php_amqp_stats";
     fn amqp_redacted_url(pool_handle: u64, mut out_buf: [u8]) -> u64 = "oxide_blood_php_amqp_redacted_url";
     fn unix_listen(path: [u8], backlog: i32) -> i32 = "oxide_blood_unix_listen";
+    fn unix_unlink(path: [u8]) = "oxide_blood_unix_unlink";
     fn accept_fd(
         listen_fd: i32,
         is_unix: i32,
@@ -122,6 +115,11 @@ pub shareable extern service PhpHost {
         mut out_resolved: [u8],
         mut out_meta: [u64],
     ) -> i32 = "oxide_blood_static_resolve";
+    fn static_pread(
+        path: [u8],
+        offset: u64,
+        mut dst: [u8],
+    ) -> i64 = "oxide_blood_static_pread";
     fn compress_buf(
         enc_flag: i32,
         src: [u8],
@@ -130,14 +128,6 @@ pub shareable extern service PhpHost {
     fn process_rss_bytes() -> u64 = "oxide_blood_process_rss_bytes";
     fn begin_shutdown(pool_handle: u64) = "oxide_blood_php_begin_shutdown";
     fn destroy(pool_handle: u64) = "oxide_blood_php_destroy";
-}
-
-pub struct PhpResponse {
-    pub status: u16,
-    pub content_type: str,
-    pub headers: str,
-    pub body: Vec<u8>,
-    pub is_stream: bool,
 }
 
 @derive(Copy)
@@ -170,11 +160,6 @@ pub struct AmqpStatsSnapshot {
     pub published: u64,
     pub publish_errors: u64,
     pub ack_errors: u64,
-}
-
-pub struct PhpError {
-    pub code: i32,
-    pub message: str,
 }
 
 pub fn php_version_str() -> str needs { PhpHost } {
@@ -231,107 +216,4 @@ pub fn php_amqp_redacted_url(pool_handle: u64) -> str needs { PhpHost } {
     if n == 0u64 { return "" }
     let capped: u64 = std.num.min<u64>(n, 512u64)
     std.text.from_utf8_lossy(buf.view_of()[0u64..capped])
-}
-
-pub fn ct_from_bytes(bytes: [u8]) -> str {
-    let n: u64 = bytes.len()
-    if n == 0u64 { return "text/plain; charset=utf-8" }
-    if n == 16u64 && bytes[0u64] == 97u8 && bytes[12u64] == 106u8 && bytes[15u64] == 110u8 {
-        return "application/json"
-    }
-    if n == 17u64 && bytes[0u64] == 116u8 && bytes[5u64] == 101u8 && bytes[16u64] == 109u8 {
-        return "text/event-stream"
-    }
-    std.text.from_utf8_lossy(bytes)
-}
-
-pub fn php_execute_request(
-    pool_handle: u64,
-    method: [u8],
-    uri: [u8],
-    path: [u8],
-    query: [u8],
-    remote_addr: [u8],
-    raw_headers: [u8],
-    body: [u8],
-) -> PhpResponse needs { PhpHost } fails { PhpError } {
-    let meta: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
-
-    let ct_buf: Vec<u8> = std.Vec.with_capacity_u8(64u64)
-    std.Vec.resize_u8(mut ct_buf, 64u64, 0u8)
-    let hdr_buf: Vec<u8> = std.Vec.with_capacity_u8(256u64)
-    std.Vec.resize_u8(mut hdr_buf, 256u64, 0u8)
-    let body_buf: Vec<u8> = std.Vec.with_capacity_u8(1024u64)
-    std.Vec.resize_u8(mut body_buf, 1024u64, 0u8)
-
-    let rc: i32 = PhpHost.execute(
-        pool_handle,
-        method,
-        uri,
-        path,
-        query,
-        remote_addr,
-        raw_headers,
-        body,
-        mut meta.view_of_mut(),
-        mut ct_buf.view_of_mut(),
-        mut hdr_buf.view_of_mut(),
-        mut body_buf.view_of_mut(),
-    )
-
-    if rc < 0i32 {
-        fail PhpError { code: rc, message: "PHP worker execution failed" }
-    }
-
-    let status: u16 = meta[0u64].to_u16()
-    let ct_len: u64 = meta[1u64]
-    let hdr_len: u64 = meta[2u64]
-    let body_len: u64 = meta[3u64]
-    let is_stream: bool = (meta[4u64] & 1u64) != 0u64
-    let overflow_handle: u64 = meta[5u64]
-
-    if rc == 1i32 && overflow_handle != 0u64 {
-        let big_ct: Vec<u8> = std.Vec.with_capacity_u8(std.num.max<u64>(ct_len, 1u64))
-        std.Vec.resize_u8(mut big_ct, std.num.max<u64>(ct_len, 1u64), 0u8)
-        let big_hdr: Vec<u8> = std.Vec.with_capacity_u8(std.num.max<u64>(hdr_len, 1u64))
-        std.Vec.resize_u8(mut big_hdr, std.num.max<u64>(hdr_len, 1u64), 0u8)
-        let big_body: Vec<u8> = std.Vec.with_capacity_u8(std.num.max<u64>(body_len, 1u64))
-        std.Vec.resize_u8(mut big_body, std.num.max<u64>(body_len, 1u64), 0u8)
-
-        let _ = PhpHost.take_result(
-            overflow_handle,
-            mut big_ct.view_of_mut(),
-            mut big_hdr.view_of_mut(),
-            mut big_body.view_of_mut(),
-        )
-        let ct: str = ct_from_bytes(big_ct.view_of()[0u64..ct_len])
-        let hdrs: str = if hdr_len > 0u64 {
-            std.text.from_utf8_lossy(big_hdr.view_of()[0u64..hdr_len])
-        } else {
-            ""
-        }
-        big_body.truncate(body_len)
-        return PhpResponse {
-            status,
-            content_type: ct,
-            headers: hdrs,
-            body: move big_body,
-            is_stream,
-        }
-    }
-
-    let ct: str = ct_from_bytes(ct_buf.view_of()[0u64..ct_len])
-    let hdrs: str = if hdr_len > 0u64 {
-        std.text.from_utf8_lossy(hdr_buf.view_of()[0u64..hdr_len])
-    } else {
-        ""
-    }
-    body_buf.truncate(body_len)
-    PhpResponse {
-        status,
-        content_type: ct,
-        headers: hdrs,
-        body: move body_buf,
-        is_stream,
-    }
 }

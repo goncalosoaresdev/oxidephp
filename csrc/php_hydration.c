@@ -31,17 +31,42 @@ typedef struct {
     HStrRef v;
 } HKvRef;
 
+#define HKV_STACK_CAP 32
+
 typedef struct {
+    HKvRef stack[HKV_STACK_CAP];
     HKvRef *items;
     size_t len;
     size_t cap;
 } HKvVec;
 
+static inline void kv_init(HKvVec *vec) {
+    vec->items = vec->stack;
+    vec->len = 0;
+    vec->cap = HKV_STACK_CAP;
+}
+
+static inline void kv_destroy(HKvVec *vec) {
+    if (vec->items && vec->items != vec->stack) {
+        free(vec->items);
+    }
+    vec->items = NULL;
+    vec->len = 0;
+    vec->cap = 0;
+}
+
 static void kv_push(HKvVec *vec, HStrRef k, HStrRef v) {
     if (vec->len == vec->cap) {
         size_t ncap = vec->cap ? vec->cap * 2 : 32;
-        HKvRef *n = (HKvRef *)realloc(vec->items, ncap * sizeof(HKvRef));
-        if (!n) return;
+        HKvRef *n;
+        if (vec->items == vec->stack) {
+            n = (HKvRef *)malloc(ncap * sizeof(HKvRef));
+            if (!n) return;
+            memcpy(n, vec->stack, vec->len * sizeof(HKvRef));
+        } else {
+            n = (HKvRef *)realloc(vec->items, ncap * sizeof(HKvRef));
+            if (!n) return;
+        }
         vec->items = n;
         vec->cap = ncap;
     }
@@ -535,10 +560,10 @@ void oxide_hydrate_laravel_request(
         hs->arena_cap = 0;
     }
 
-    HKvVec srv_refs = {0};
-    HKvVec q_refs = {0};
-    HKvVec c_refs = {0};
-    HKvVec p_refs = {0};
+    HKvVec srv_refs; kv_init(&srv_refs);
+    HKvVec q_refs;   kv_init(&q_refs);
+    HKvVec c_refs;   kv_init(&c_refs);
+    HKvVec p_refs;   kv_init(&p_refs);
 
     const char *host_val = NULL;
     size_t host_len = 0;
@@ -690,8 +715,8 @@ void oxide_hydrate_laravel_request(
     out_req->uploaded_files = hs->staged_len > 0 ? hs->c_files : NULL;
     out_req->uploaded_files_len = hs->staged_len;
 
-    free(srv_refs.items);
-    free(q_refs.items);
-    free(c_refs.items);
-    free(p_refs.items);
+    kv_destroy(&srv_refs);
+    kv_destroy(&q_refs);
+    kv_destroy(&c_refs);
+    kv_destroy(&p_refs);
 }

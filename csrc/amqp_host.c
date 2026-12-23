@@ -153,6 +153,12 @@ static amqp_connection_state_t connect_amqp_url(
 
 /* ==================== Dedicated Pooled AMQP Publisher ==================== */
 
+static uint64_t amqp_monotonic_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000ULL);
+}
+
 struct OxideAmqpPublisher {
     char *url;
     uint16_t heartbeat_secs;
@@ -163,6 +169,7 @@ struct OxideAmqpPublisher {
     amqp_connection_state_t conn;
     int connected;
     int confirm_enabled;
+    int unconfirmed_chan_open;
 
     _Atomic uint64_t published;
     _Atomic uint64_t publish_errors;
@@ -177,6 +184,7 @@ static void pub_disconnect_locked(OxideAmqpPublisher *pub) {
     }
     pub->connected = 0;
     pub->confirm_enabled = 0;
+    pub->unconfirmed_chan_open = 0;
 }
 
 static int pub_ensure_connected_locked(OxideAmqpPublisher *pub, int force_reconnect, char *err, size_t err_cap) {
@@ -351,11 +359,31 @@ int oxide_amqp_publisher_publish(
             }
         }
 
+        amqp_channel_t pub_chan = 1;
+        if (!req->confirm) {
+            if (!pub->unconfirmed_chan_open) {
+                amqp_channel_open(pub->conn, 2);
+                amqp_rpc_reply_t cr = amqp_get_rpc_reply(pub->conn);
+                if (cr.reply_type != AMQP_RESPONSE_NORMAL) {
+                    snprintf(err, sizeof(err), "AMQP publisher channel 2 open failed");
+                    pub_disconnect_locked(pub);
+                    if (attempt == 0) continue;
+                    free(entries);
+                    pthread_mutex_unlock(&pub->mu);
+                    atomic_fetch_add_explicit(&pub->publish_errors, 1, memory_order_relaxed);
+                    write_err_msg(err, err_buf, err_buf_cap, out_err_len);
+                    return 0;
+                }
+                pub->unconfirmed_chan_open = 1;
+            }
+            pub_chan = 2;
+        }
+
         amqp_bytes_t exch = { req->exchange_len, (void *)(req->exchange ? req->exchange : "") };
         amqp_bytes_t rkey = { req->routing_key_len, (void *)(req->routing_key ? req->routing_key : "") };
         amqp_bytes_t body = { req->body_len, (void *)(req->body ? (const void *)req->body : (const void *)"") };
 
-        int rc = amqp_basic_publish(pub->conn, 1, exch, rkey, req->mandatory ? 1 : 0, 0, &props, body);
+        int rc = amqp_basic_publish(pub->conn, pub_chan, exch, rkey, req->mandatory ? 1 : 0, 0, &props, body);
         free(entries);
 
         if (rc != AMQP_STATUS_OK) {
@@ -369,12 +397,20 @@ int oxide_amqp_publisher_publish(
         }
 
         if (req->confirm) {
-            struct timeval tv;
-            tv.tv_sec = (time_t)pub->pub_timeout_secs;
-            tv.tv_usec = 0;
+            uint64_t deadline_ms = amqp_monotonic_ms() + pub->pub_timeout_secs * 1000ULL;
             amqp_frame_t frame;
             int confirmed = 0;
             for (;;) {
+                uint64_t now_ms = amqp_monotonic_ms();
+                if (now_ms >= deadline_ms) {
+                    snprintf(err, sizeof(err), "AMQP publisher confirm timed out");
+                    pub_disconnect_locked(pub);
+                    break;
+                }
+                uint64_t rem_ms = deadline_ms - now_ms;
+                struct timeval tv;
+                tv.tv_sec = (time_t)(rem_ms / 1000ULL);
+                tv.tv_usec = (suseconds_t)((rem_ms % 1000ULL) * 1000ULL);
                 int wrc = amqp_simple_wait_frame_noblock(pub->conn, &frame, &tv);
                 if (wrc != AMQP_STATUS_OK) {
                     snprintf(err, sizeof(err), "AMQP publisher confirm wait failed: %s", amqp_error_string2(wrc));
@@ -388,6 +424,11 @@ int oxide_amqp_publisher_publish(
                     } else if (frame.payload.method.id == AMQP_BASIC_NACK_METHOD) {
                         snprintf(err, sizeof(err), "AMQP broker NACKed published message");
                         break;
+                    } else if (frame.payload.method.id == AMQP_CHANNEL_CLOSE_METHOD ||
+                               frame.payload.method.id == AMQP_CONNECTION_CLOSE_METHOD) {
+                        snprintf(err, sizeof(err), "AMQP broker closed channel/connection during publish");
+                        pub_disconnect_locked(pub);
+                        break;
                     }
                 }
             }
@@ -400,6 +441,7 @@ int oxide_amqp_publisher_publish(
             }
         }
 
+        amqp_maybe_release_buffers(pub->conn);
         pthread_mutex_unlock(&pub->mu);
         atomic_fetch_add_explicit(&pub->published, 1, memory_order_relaxed);
         if (out_err_len) *out_err_len = 0;
@@ -691,6 +733,41 @@ static const char *exch_type_str(int t) {
     }
 }
 
+static void consumer_sleep_backoff(OxideAmqpConsumer *c, uint64_t *backoff_ms) {
+    uint64_t slept = 0;
+    while (slept < *backoff_ms && !atomic_load_explicit(&c->stopping, memory_order_acquire)) {
+        usleep(50000);
+        slept += 50;
+    }
+    *backoff_ms *= 2;
+    if (*backoff_ms > c->reconnect_max_ms) *backoff_ms = c->reconnect_max_ms;
+}
+
+static void consumer_discard_stale_work(OxideAmqpConsumer *c, uint64_t dead_epoch) {
+    pthread_mutex_lock(&c->work_mu);
+    OxideAmqpJob *kept_head = NULL;
+    OxideAmqpJob *kept_tail = NULL;
+    OxideAmqpJob *cur = c->work_head;
+    c->work_head = NULL;
+    c->work_tail = NULL;
+    while (cur) {
+        OxideAmqpJob *nxt = cur->next;
+        cur->next = NULL;
+        if (cur->conn_epoch == dead_epoch) {
+            atomic_fetch_sub_explicit(&c->in_flight, 1, memory_order_relaxed);
+            amqp_job_free(cur);
+        } else {
+            if (kept_tail) kept_tail->next = cur;
+            else kept_head = cur;
+            kept_tail = cur;
+        }
+        cur = nxt;
+    }
+    c->work_head = kept_head;
+    c->work_tail = kept_tail;
+    pthread_mutex_unlock(&c->work_mu);
+}
+
 static void *consumer_thread_main(void *arg) {
     OxideAmqpConsumer *c = (OxideAmqpConsumer *)arg;
     uint64_t backoff_ms = c->reconnect_min_ms;
@@ -701,13 +778,7 @@ static void *consumer_thread_main(void *arg) {
         if (!conn) {
             fprintf(stderr, "[oxide-amqp] connect to %s failed: %s (retrying in %llums)\n",
                     c->redacted_url, err, (unsigned long long)backoff_ms);
-            uint64_t slept = 0;
-            while (slept < backoff_ms && !atomic_load_explicit(&c->stopping, memory_order_acquire)) {
-                usleep(50000);
-                slept += 50;
-            }
-            backoff_ms *= 2;
-            if (backoff_ms > c->reconnect_max_ms) backoff_ms = c->reconnect_max_ms;
+            consumer_sleep_backoff(c, &backoff_ms);
             continue;
         }
 
@@ -715,6 +786,7 @@ static void *consumer_thread_main(void *arg) {
         if (amqp_get_rpc_reply(conn).reply_type != AMQP_RESPONSE_NORMAL) {
             amqp_connection_close(conn, AMQP_REPLY_SUCCESS);
             amqp_destroy_connection(conn);
+            consumer_sleep_backoff(c, &backoff_ms);
             continue;
         }
 
@@ -722,6 +794,7 @@ static void *consumer_thread_main(void *arg) {
         if (amqp_get_rpc_reply(conn).reply_type != AMQP_RESPONSE_NORMAL) {
             amqp_connection_close(conn, AMQP_REPLY_SUCCESS);
             amqp_destroy_connection(conn);
+            consumer_sleep_backoff(c, &backoff_ms);
             continue;
         }
 
@@ -788,6 +861,7 @@ static void *consumer_thread_main(void *arg) {
             free(ctags);
             amqp_connection_close(conn, AMQP_REPLY_SUCCESS);
             amqp_destroy_connection(conn);
+            consumer_sleep_backoff(c, &backoff_ms);
             continue;
         }
 
@@ -911,6 +985,8 @@ static void *consumer_thread_main(void *arg) {
         }
 
         atomic_store_explicit(&c->connected, 0, memory_order_release);
+        /* Discard unpopped deliveries from the dead channel epoch (broker already requeued them). */
+        consumer_discard_stale_work(c, c->conn_epoch);
         for (size_t i = 0; i < c->queues.count; i++) free(ctags[i]);
         free(ctags);
         amqp_connection_close(conn, AMQP_REPLY_SUCCESS);

@@ -184,7 +184,8 @@ RUN set -eu; \
         blood build oxidephp.main --release --opt 3 --lto full -o /usr/local/bin/oxidephp; \
         rm -f /tmp/pgo-worker.php; \
     fi; \
-    strip /usr/local/bin/oxidephp 2>/dev/null || true
+    strip /usr/local/bin/oxidephp 2>/dev/null || true; \
+    strip --strip-unneeded /usr/local/bin/php /usr/local/lib/libphp.so* /usr/local/lib/php/extensions/*/*.so 2>/dev/null || true
 
 # Optional test stage: runs Blood type/effect checker + unit tests
 FROM builder AS test
