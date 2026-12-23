@@ -12,10 +12,13 @@ pub enum Encoding {
 pub struct CachedEntry {
     pub status: u16,
     pub content_type: str,
-    pub headers: str,
+    pub hit_headers: str,
+    pub hit_gzip_headers: str,
+    pub hit_zstd_headers: str,
     pub raw_body: Vec<u8>,
     pub gzip_body: Option<Vec<u8>>,
     pub zstd_body: Option<Vec<u8>>,
+    pub expires_at_ns: u64,
 }
 
 priv fn ascii_lower(b: u8) -> u8 {
@@ -347,21 +350,16 @@ pub fn build_http_response(
     )
 }
 
-/// Zero-waste cache hit response builder: borrows `entry` via `view` and ONLY clones the single
-/// requested body variant (raw, gzip, or zstd), never cloning the other two variants.
+/// Zero-waste cache hit response builder: uses pre-formatted headers and ONLY clones the single
+/// requested body variant (raw, gzip, or zstd).
 pub fn build_cached_hit_from_view(entry: view CachedEntry, enc: Encoding) -> http.Response {
-    let base_headers: str = if entry.headers.len() == 0u64 {
-        "X-Oxide-Cache: HIT\r\n"
-    } else {
-        "${entry.headers}X-Oxide-Cache: HIT\r\n"
-    }
     match enc {
         Encoding.Zstd => {
             if entry.zstd_body is .Some(zb) {
                 return http.Response {
                     status: entry.status,
                     content_type: entry.content_type.clone(),
-                    headers: "${base_headers}Content-Encoding: zstd\r\nVary: Accept-Encoding\r\n",
+                    headers: entry.hit_zstd_headers.clone(),
                     body: http.Body.Bytes(zb.clone()),
                 }
             }
@@ -371,7 +369,7 @@ pub fn build_cached_hit_from_view(entry: view CachedEntry, enc: Encoding) -> htt
                 return http.Response {
                     status: entry.status,
                     content_type: entry.content_type.clone(),
-                    headers: "${base_headers}Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n",
+                    headers: entry.hit_gzip_headers.clone(),
                     body: http.Body.Bytes(gb.clone()),
                 }
             }
@@ -381,7 +379,7 @@ pub fn build_cached_hit_from_view(entry: view CachedEntry, enc: Encoding) -> htt
     http.Response {
         status: entry.status,
         content_type: entry.content_type.clone(),
-        headers: move base_headers,
+        headers: entry.hit_headers.clone(),
         body: http.Body.Bytes(entry.raw_body.clone()),
     }
 }
@@ -391,6 +389,7 @@ pub fn make_cached_entry(
     move content_type: str,
     move headers: str,
     move raw_body: Vec<u8>,
+    expires_at_ns: u64,
 ) -> CachedEntry {
     let compressible: bool = raw_body.len() >= COMPRESS_MIN_BYTES
         && is_compressible_content_type(content_type)
@@ -407,12 +406,30 @@ pub fn make_cached_entry(
     } else {
         Option.None
     }
+    let hit_headers: str = if headers.len() == 0u64 {
+        "X-Oxide-Cache: HIT\r\n"
+    } else {
+        "${headers}X-Oxide-Cache: HIT\r\n"
+    }
+    let hit_gzip_headers: str = if headers.len() == 0u64 {
+        "X-Oxide-Cache: HIT\r\nContent-Encoding: gzip\r\nVary: Accept-Encoding\r\n"
+    } else {
+        "${headers}X-Oxide-Cache: HIT\r\nContent-Encoding: gzip\r\nVary: Accept-Encoding\r\n"
+    }
+    let hit_zstd_headers: str = if headers.len() == 0u64 {
+        "X-Oxide-Cache: HIT\r\nContent-Encoding: zstd\r\nVary: Accept-Encoding\r\n"
+    } else {
+        "${headers}X-Oxide-Cache: HIT\r\nContent-Encoding: zstd\r\nVary: Accept-Encoding\r\n"
+    }
     CachedEntry {
         status,
         content_type: move content_type,
-        headers: move headers,
+        hit_headers,
+        hit_gzip_headers,
+        hit_zstd_headers,
         raw_body: move raw_body,
         gzip_body: move gzip_opt,
         zstd_body: move zstd_opt,
+        expires_at_ns,
     }
 }

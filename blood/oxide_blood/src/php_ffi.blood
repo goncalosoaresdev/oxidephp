@@ -2,7 +2,7 @@ namespace oxide_blood
 
 pub shareable extern service PhpHost {
     fn version(mut out_buf: [u8]) -> u64 = "oxide_blood_php_version";
-    fn start(
+    fn pool_create(
         script_path: [u8],
         ini_entries: [u8],
         workers: u32,
@@ -12,7 +12,13 @@ pub shareable extern service PhpHost {
         gc_interval: u64,
         request_timeout_secs: u64,
         expose_errors: i32,
-    ) -> u64 = "oxide_blood_php_start";
+    ) -> u64 = "oxide_blood_php_pool_create";
+    fn run_pool(
+        pool_handle: u64,
+        wake_cb: |std.ffi.Ctx, u32| -> (),
+        wake_ctx: std.ffi.Ctx,
+    ) -> i32 = "oxide_blood_php_run_pool";
+    fn wait_ready(pool_handle: u64, timeout_secs: u64) -> i32 = "oxide_blood_php_wait_ready";
     fn submit_async(
         pool_handle: u64,
         shard_idx: u32,
@@ -27,7 +33,6 @@ pub shareable extern service PhpHost {
         has_accept_enc: i32,
     ) -> i32 = "oxide_blood_php_submit_async";
     fn has_done(pool_handle: u64, shard_idx: u32) -> i32 = "oxide_blood_php_has_done";
-    fn wait_shard(pool_handle: u64, shard_idx: u32) -> i32 = "oxide_blood_php_wait_shard";
     fn close_shard(pool_handle: u64, shard_idx: u32) = "oxide_blood_php_close_shard";
     fn poll_batch(
         pool_handle: u64,
@@ -66,7 +71,8 @@ pub shareable extern service PhpHost {
     ) -> i32 = "oxide_blood_php_take_result";
     fn stats(pool_handle: u64, mut out_stats: [u64]) = "oxide_blood_php_stats";
     fn process_rss_bytes() -> u64 = "oxide_blood_process_rss_bytes";
-    fn shutdown(pool_handle: u64) = "oxide_blood_php_shutdown";
+    fn begin_shutdown(pool_handle: u64) = "oxide_blood_php_begin_shutdown";
+    fn destroy(pool_handle: u64) = "oxide_blood_php_destroy";
 }
 
 pub struct PhpResponse {

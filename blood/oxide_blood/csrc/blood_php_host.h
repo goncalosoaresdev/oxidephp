@@ -12,13 +12,15 @@ extern "C" {
 #define OXIDE_ENC_GZIP 1
 #define OXIDE_ENC_ZSTD 2
 
+typedef void (*oxide_blood_wake_fn)(void *ctx, uint32_t shard_idx);
+
 /* Copy embedded libphp version string into out_buf (up to out_cap). Returns length written. */
 uint64_t oxide_blood_php_version(uint8_t *out_buf, size_t out_cap);
 
-/* Start a ZTS libphp worker pool with per-shard partitioned queues, work-stealing,
- * hybrid spin-before-sleep, and thread-local libzstd/zlib compression.
+/* Initialize embedded ZTS libphp runtime and per-shard pools (does NOT spawn pthreads;
+ * workers are run directly on Blood OS threads via oxide_blood_php_run_worker).
  */
-uint64_t oxide_blood_php_start(
+uint64_t oxide_blood_php_pool_create(
     const uint8_t *script_path,
     size_t script_path_len,
     const uint8_t *ini_entries,
@@ -32,10 +34,23 @@ uint64_t oxide_blood_php_start(
     int32_t expose_errors
 );
 
+/* Spawn all `workers` ZTS libphp worker pthreads and block until shutdown + join.
+ * When a shard transitions from armed->signaled, workers invoke `wake_cb(wake_ctx, shard_idx)`
+ * directly (after releasing all C locks), eliminating wake-relay threads completely!
+ */
+int32_t oxide_blood_php_run_pool(
+    uint64_t pool_handle,
+    oxide_blood_wake_fn wake_cb,
+    void *wake_ctx
+);
+
+/* Block until all `workers` have booted worker.php and signaled ready (or timeout_secs elapses).
+ * Returns 0 if all workers are ready, -1 on failure or timeout.
+ */
+int32_t oxide_blood_php_wait_ready(uint64_t pool_handle, uint64_t timeout_secs);
+
 /* Non-blocking submit directly into shard_idx's local submission ring.
- * `has_accept_enc`: 1 if `Accept-Encoding` header is present (from `RequestHead.header_mask`),
- *                   0 to skip Accept-Encoding parsing completely.
- * `path_len`: byte length of path prefix inside `uri` (query starts at path_len + 1 if present).
+ * Parses wire headers in-place on the HTTP reactor thread so PHP workers skip header parsing.
  * Returns 0 on success, -2 if overloaded/full, -1 if closing/invalid.
  */
 int32_t oxide_blood_php_submit_async(
@@ -57,33 +72,14 @@ int32_t oxide_blood_php_submit_async(
 );
 
 /* Fast lock-free check whether shard_idx has completed responses waiting (or needs re-arming).
- * Returns 1 if drain_into should poll, 0 if definitely empty and already armed (zero-alloc fast skip!).
+ * Returns 1 if drain_into should poll, 0 if definitely empty and already armed.
  */
 int32_t oxide_blood_php_has_done(uint64_t pool_handle, uint32_t shard_idx);
 
-/* Block (with short hybrid spin) until shard_idx has a coalesced completion wake event.
- * Returns 1 when reactor should be woken, 0 when shard is closed.
- */
-int32_t oxide_blood_php_wait_shard(uint64_t pool_handle, uint32_t shard_idx);
-
-/* Close a shard's wake relay so oxide_blood_php_wait_shard exits cleanly. */
+/* Mark shard_idx as closed so late completions drop cleanly without waking a dead reactor. */
 void oxide_blood_php_close_shard(uint64_t pool_handle, uint32_t shard_idx);
 
-/* Pop up to `max_items` completed jobs from shard_idx in ONE single mutex lock!
- *
- * For each popped item i (0..count-1), writes 8 u64 words into `out_meta[i*8 .. i*8+7]`:
- *   [0] = conn_slot
- *   [1] = conn_gen
- *   [2] = HTTP status
- *   [3] = ct_off   (offset inside out_blob, or 0 if overflow)
- *   [4] = ct_len
- *   [5] = hdr_off  (offset inside out_blob) | (hdr_len << 32)
- *   [6] = body_off (offset inside out_blob) | (body_len << 32)
- *   [7] = overflow job handle (0 if packed inline into out_blob and already recycled!)
- *
- * When the queue becomes empty, atomically re-arms `reactor_armed = 1` before returning.
- * Returns number of items popped (0..max_items).
- */
+/* Pop up to `max_items` completed jobs from shard_idx in ONE single mutex lock. */
 uint64_t oxide_blood_php_poll_batch(
     uint64_t pool_handle,
     uint32_t shard_idx,
@@ -106,7 +102,7 @@ int32_t oxide_blood_php_take_async_job(
     size_t out_body_cap
 );
 
-/* Current number of in-flight async PHP requests. */
+/* Current number of in-flight async PHP requests across all shards. */
 uint64_t oxide_blood_php_in_flight(uint64_t pool_handle);
 
 /* Synchronous Execute API (used for inline cache-miss fills) */
@@ -146,14 +142,17 @@ int32_t oxide_blood_php_take_result(
     size_t out_body_cap
 );
 
-/* Read pool stats into out_stats (len >= 7) */
+/* Read aggregated pool stats into out_stats (len >= 7) */
 void oxide_blood_php_stats(uint64_t pool_handle, uint64_t *out_stats, size_t out_stats_len);
 
 /* Read current process RSS in bytes from /proc/self/statm */
 uint64_t oxide_blood_process_rss_bytes(void);
 
-/* Gracefully stop all worker threads and shut down libphp. */
-void oxide_blood_php_shutdown(uint64_t pool_handle);
+/* Signal all PHP workers to exit cleanly (call before joining worker tasks). */
+void oxide_blood_php_begin_shutdown(uint64_t pool_handle);
+
+/* Tear down libphp and free all pool resources (call after all worker tasks have exited). */
+void oxide_blood_php_destroy(uint64_t pool_handle);
 
 #ifdef __cplusplus
 }

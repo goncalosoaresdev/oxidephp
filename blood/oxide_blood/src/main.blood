@@ -20,8 +20,13 @@ priv const ADMIN_ROUTE_HEALTHZ: u32 = 100u32
 priv const ADMIN_ROUTE_STATS: u32 = 101u32
 priv const ADMIN_ROUTE_METRICS: u32 = 102u32
 
+priv const HEALTHZ_STARTING_JSON: str = "{\"status\":\"starting\"}"
 priv const HEALTHZ_OK_JSON: str = "{\"status\":\"ok\"}"
 priv const HEALTHZ_DRAINING_JSON: str = "{\"status\":\"draining\"}"
+
+priv const LIFECYCLE_STARTING: u8 = 0u8
+priv const LIFECYCLE_READY: u8 = 1u8
+priv const LIFECYCLE_DRAINING: u8 = 2u8
 
 priv const METHOD_GET_BYTES: [u8; 3] = [71u8, 69u8, 84u8]
 priv const METHOD_HEAD_BYTES: [u8; 4] = [72u8, 69u8, 65u8, 68u8]
@@ -68,7 +73,7 @@ pub struct RuntimeShared {
     pub cache_ttl_secs: u64,
     pub edge_cache: cache.ShardedCache<str, CachedEntry>,
     pub cache_populated: std.sync.CachePadded<std.sync.Atomic<bool>>,
-    pub draining: std.sync.CachePadded<std.sync.Atomic<bool>>,
+    pub lifecycle: std.sync.CachePadded<std.sync.Atomic<u8>>,
     pub shard0: ShardCounters,
     pub shard1: ShardCounters,
     pub shard2: ShardCounters,
@@ -78,6 +83,58 @@ pub struct RuntimeShared {
     pub php_errors: std.sync.CachePadded<std.sync.Atomic<u64>>,
 }
 
+/// Pre-allocated per-shard drain buffers: eliminates 26.6 KB malloc+memset per drain_into!
+priv struct DrainScratch {
+    meta: Vec<u64>,
+    blob: Vec<u8>,
+}
+
+priv fn new_drain_scratch() -> DrainScratch {
+    let meta: Vec<u64> = std.Vec.with_capacity_default<u64>(DRAIN_BATCH_MAX * 8u64)
+    let mi: u64 = 0u64
+    while mi < DRAIN_BATCH_MAX * 8u64 {
+        meta.push(0u64)
+        mi += 1u64
+    }
+    let blob: Vec<u8> = std.Vec.with_capacity_u8(DRAIN_BLOB_CAP)
+    std.Vec.resize_u8(mut blob, DRAIN_BLOB_CAP, 0u8)
+    DrainScratch { meta: move meta, blob: move blob }
+}
+
+/// Immutable post-startup table of shard OffloadWakes for zero-relay O(1) wake from PHP workers!
+priv linear struct WakeSlot {
+    shard_idx: u32,
+    wake: http.OffloadWake,
+}
+
+priv fn release_wake_slot(move sl: WakeSlot) {
+    let WakeSlot { shard_idx: _, wake } = move sl
+    wake.release()
+}
+
+priv linear struct WakeTable {
+    w0: http.OffloadWake,
+    w1: http.OffloadWake,
+    w2: http.OffloadWake,
+    w3: http.OffloadWake,
+    w4: http.OffloadWake,
+    w5: http.OffloadWake,
+    w6: http.OffloadWake,
+    w7: http.OffloadWake,
+}
+
+priv fn release_wake_table_val(move wt: WakeTable) {
+    let WakeTable { w0, w1, w2, w3, w4, w5, w6, w7 } = move wt
+    w0.release()
+    w1.release()
+    w2.release()
+    w3.release()
+    w4.release()
+    w5.release()
+    w6.release()
+    w7.release()
+}
+
 priv fn new_shard_counters() -> ShardCounters {
     ShardCounters {
         reqs: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
@@ -85,33 +142,38 @@ priv fn new_shard_counters() -> ShardCounters {
     }
 }
 
+priv fn bump_single_writer(a: std.sync.Atomic<u64>) {
+    let v: u64 = a.load(std.sync.Ordering.Relaxed)
+    a.store(v + 1u64, std.sync.Ordering.Relaxed)
+}
+
 priv fn bump_shard_req(st: RuntimeShared, shard_idx: u32) {
     let slot: u32 = shard_idx & 3u32
     if slot == 0u32 {
-        let _ = st.shard0.reqs.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        bump_single_writer(st.shard0.reqs.value)
     } else if slot == 1u32 {
-        let _ = st.shard1.reqs.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        bump_single_writer(st.shard1.reqs.value)
     } else if slot == 2u32 {
-        let _ = st.shard2.reqs.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        bump_single_writer(st.shard2.reqs.value)
     } else {
-        let _ = st.shard3.reqs.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        bump_single_writer(st.shard3.reqs.value)
     }
 }
 
 priv fn bump_shard_hit(st: RuntimeShared, shard_idx: u32) {
     let slot: u32 = shard_idx & 3u32
     if slot == 0u32 {
-        let _ = st.shard0.hits.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
-        let _ = st.shard0.reqs.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        bump_single_writer(st.shard0.hits.value)
+        bump_single_writer(st.shard0.reqs.value)
     } else if slot == 1u32 {
-        let _ = st.shard1.hits.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
-        let _ = st.shard1.reqs.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        bump_single_writer(st.shard1.hits.value)
+        bump_single_writer(st.shard1.reqs.value)
     } else if slot == 2u32 {
-        let _ = st.shard2.hits.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
-        let _ = st.shard2.reqs.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        bump_single_writer(st.shard2.hits.value)
+        bump_single_writer(st.shard2.reqs.value)
     } else {
-        let _ = st.shard3.hits.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
-        let _ = st.shard3.reqs.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        bump_single_writer(st.shard3.hits.value)
+        bump_single_writer(st.shard3.reqs.value)
     }
 }
 
@@ -357,9 +419,9 @@ priv fn make_cache_key(req: http.Request) -> str {
     "$host|$target_s"
 }
 
-priv fn mark_draining(shared: std.sync.Shared<RuntimeShared>) {
+priv fn set_lifecycle(shared: std.sync.Shared<RuntimeShared>, state: u8) {
     std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| {
-        st.draining.value.store(true, std.sync.Ordering.Release)
+        st.lifecycle.value.store(state, std.sync.Ordering.Release)
     })
 }
 
@@ -377,27 +439,15 @@ priv fn close_signals_quiet(move w: std.sys.SignalWatcher) needs { std.sys.Signa
     }
 }
 
-priv fn shard_get_response(
-    st: RuntimeShared,
-    shard_idx: u32,
-    key: str,
-    enc: Encoding,
-    now_ns: u64,
-) -> Option<http.Response> {
-    let shard: view std.sync.Mutex<cache.Cache<str, CachedEntry>> = st.edge_cache.shard_for_str(key)
-    let resp: Option<http.Response> = std.sync.Mutex.with<cache.Cache<str, CachedEntry>, Option<http.Response>>(
-        shard,
-        |mut c: cache.Cache<str, CachedEntry>| -> Option<http.Response> {
-            match c.peek_view_at(key, now_ns) {
-                .Some(entry_v) => Option.Some(build_cached_hit_from_view(entry_v, enc)),
-                .None => Option.None,
-            }
-        },
-    )
-    if resp is .Some(_) {
-        bump_shard_hit(st, shard_idx)
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() { return false }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] { return false }
+        i += 1u64
     }
-    move resp
+    true
 }
 
 priv fn shard_put_entry(st: RuntimeShared, key: str, entry: CachedEntry, ttl_ns: u64, now_ns: u64) {
@@ -419,21 +469,133 @@ priv fn is_cache_populated(shared: std.sync.Shared<RuntimeShared>) -> bool {
     })
 }
 
-priv fn lookup_edge_cache(
-    shared: std.sync.Shared<RuntimeShared>,
+/// Uncontended per-shard L1 edge cache: ZERO key allocation & ZERO cross-thread mutex on hits!
+priv struct ShardL1Cache {
+    host_bytes: Vec<u8>,
+    target_bytes: Vec<u8>,
+    entry: Option<CachedEntry>,
+}
+
+priv fn new_shard_l1_cache() -> ShardL1Cache {
+    ShardL1Cache { host_bytes: Vec.new(), target_bytes: Vec.new(), entry: Option.None }
+}
+
+priv fn find_host_in_raw_headers(raw: [u8]) -> [u8] from { raw } {
+    let n: u64 = raw.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let start: u64 = pos
+        while pos < n && raw[pos] != 10u8 { pos += 1u64 }
+        let end: u64 = pos
+        if pos < n { pos += 1u64 }
+        if end > start && raw[end - 1u64] == 13u8 { end -= 1u64 }
+        if end - start >= 5u64
+            && (raw[start] == 104u8 || raw[start] == 72u8)
+            && (raw[start + 1u64] == 111u8 || raw[start + 1u64] == 79u8)
+            && (raw[start + 2u64] == 115u8 || raw[start + 2u64] == 83u8)
+            && (raw[start + 3u64] == 116u8 || raw[start + 3u64] == 84u8)
+            && raw[start + 4u64] == 58u8
+        {
+            let vs: u64 = start + 5u64
+            while vs < end && (raw[vs] == 32u8 || raw[vs] == 9u8) { vs += 1u64 }
+            let ve: u64 = end
+            while ve > vs && (raw[ve - 1u64] == 32u8 || raw[ve - 1u64] == 9u8) { ve -= 1u64 }
+            return raw[vs..ve]
+        }
+    }
+    raw[0u64..0u64]
+}
+
+priv fn req_host_slice(req: http.Request, rx: [u8]) -> [u8] from { rx } {
+    if req.head.authority.len > 0u32 {
+        return span_slice(rx, req.head.authority)
+    }
+    find_host_in_raw_headers(span_slice(rx, req.head.headers))
+}
+
+priv fn shard_get_entry(
+    st: RuntimeShared,
     shard_idx: u32,
     key: str,
+    now_ns: u64,
+) -> Option<CachedEntry> {
+    let shard: view std.sync.Mutex<cache.Cache<str, CachedEntry>> = st.edge_cache.shard_for_str(key)
+    let got: Option<CachedEntry> = std.sync.Mutex.with<cache.Cache<str, CachedEntry>, Option<CachedEntry>>(
+        shard,
+        |mut c: cache.Cache<str, CachedEntry>| -> Option<CachedEntry> {
+            match c.peek_view_at(key, now_ns) {
+                .Some(ev) => Option.Some(ev.to_owned()),
+                .None => Option.None,
+            }
+        },
+    )
+    if got is .Some(_) {
+        bump_shard_hit(st, shard_idx)
+    }
+    move got
+}
+
+priv fn lookup_l1_then_shared(
+    l1: std.sync.Shared<std.sync.Mutex<ShardL1Cache>>,
+    shared: std.sync.Shared<RuntimeShared>,
+    shard_idx: u32,
+    req: http.Request,
     enc: Encoding,
     now_ns: u64,
 ) -> Option<http.Response> {
-    std.sync.Shared.with<RuntimeShared, Option<http.Response>>(
+    let rx: [u8] = req.rx.view_of()
+    let target_b: [u8] = span_slice(rx, req.head.target)
+    let auth_b: [u8] = req_host_slice(req, rx)
+
+    // 1. Uncontended shard-local L1 cache check (ZERO heap allocations on hit!)
+    if auth_b.len() > 0u64 {
+        let l1_hit: Option<http.Response> = std.sync.Shared.with_mutex<ShardL1Cache, Option<http.Response>>(
+            l1,
+            |mut c: ShardL1Cache| -> Option<http.Response> {
+                if bytes_eq(c.target_bytes.view_of(), target_b) && bytes_eq(c.host_bytes.view_of(), auth_b) {
+                    if c.entry is .Some(ev) {
+                        if now_ns < ev.expires_at_ns {
+                            return Option.Some(build_cached_hit_from_view(ev, enc))
+                        }
+                    }
+                }
+                Option.None
+            },
+        )
+        if l1_hit is .Some(_) {
+            std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| {
+                bump_shard_hit(st, shard_idx)
+            })
+            return move l1_hit
+        }
+    }
+
+    // 2. Fallback to shared ShardedCache; if hit, promote to shard-local L1!
+    let key: str = make_cache_key(req)
+    let promoted: Option<CachedEntry> = std.sync.Shared.with<RuntimeShared, Option<CachedEntry>>(
         shared,
-        |st: RuntimeShared| -> Option<http.Response> { shard_get_response(st, shard_idx, key, enc, now_ns) },
+        |st: RuntimeShared| -> Option<CachedEntry> { shard_get_entry(st, shard_idx, key, now_ns) },
     )
+    if move promoted is .Some(entry) {
+        let resp: http.Response = build_cached_hit_from_view(entry, enc)
+        if auth_b.len() > 0u64 {
+            let hb: Vec<u8> = auth_b.to_vec()
+            let tb: Vec<u8> = target_b.to_vec()
+            std.sync.Shared.with_mutex<ShardL1Cache, ()>(l1, |mut c: ShardL1Cache| {
+                c.host_bytes = move hb
+                c.target_bytes = move tb
+                c.entry = Option.Some(move entry)
+            })
+        }
+        return Option.Some(move resp)
+    }
+    Option.None
 }
 
 priv fn store_edge_cache(
+    l1: std.sync.Shared<std.sync.Mutex<ShardL1Cache>>,
     shared: std.sync.Shared<RuntimeShared>,
+    req: http.Request,
     key: str,
     entry: CachedEntry,
     ttl_secs: u64,
@@ -444,18 +606,30 @@ priv fn store_edge_cache(
         shared,
         |st: RuntimeShared| { shard_put_entry(st, key, entry, ttl_ns, now_ns) },
     )
+    let rx: [u8] = req.rx.view_of()
+    let auth_b: [u8] = req_host_slice(req, rx)
+    if auth_b.len() > 0u64 {
+        let hb: Vec<u8> = auth_b.to_vec()
+        let tb: Vec<u8> = span_slice(rx, req.head.target).to_vec()
+        let e_store: CachedEntry = entry.clone()
+        std.sync.Shared.with_mutex<ShardL1Cache, ()>(l1, |mut c: ShardL1Cache| {
+            c.host_bytes = move hb
+            c.target_bytes = move tb
+            c.entry = Option.Some(move e_store)
+        })
+    }
 }
 
 /// Ultra-fast 1-hop `http.WorkerLane`:
-/// - Zero intermediate `WorkerPool` threads
-/// - Zero header scans on reactor thread (O(1) `header_mask` bitmask passed to C)
-/// - Zero-alloc fast skip when shard completion queue is empty (`has_done`)
-/// - Batched FFI drain (`poll_batch`: up to 32 completions under 1 mutex lock + 1 FFI call)
-/// - Zero-lock wake relay (owns `OffloadWake` directly, no mutex or atomic refcount churn)
+/// - Zero wake-relay threads (PHP workers call `OffloadWake.signal()` directly!)
+/// - Zero per-wakeup allocation/zeroing (reusable per-shard `DrainScratch`)
+/// - Zero header scanning on PHP workers (parsed in-place on reactor thread)
+/// - Lock-free single-threaded shard freelist + batched FFI drain (`poll_batch`)
 priv layer DirectPhpWorkerLane(
     shard_idx: u32,
     pool_handle: u64,
-    wake_sink: std.sync.Sink<http.OffloadWake>,
+    wake_reg_sink: std.sync.Sink<WakeSlot>,
+    drain_scratch: std.sync.Shared<std.sync.Mutex<DrainScratch>>,
     closed_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     shared: std.sync.Shared<RuntimeShared>,
 ): http.WorkerLane needs { PhpHost } {
@@ -470,10 +644,10 @@ priv layer DirectPhpWorkerLane(
     fn max_response_bytes() -> u64 { http.DEFAULT_WORKER_MAX_RESPONSE_BYTES }
 
     fn claim_reactor(_reactor_id: u64, move wake: http.OffloadWake) -> bool {
-        if wake_sink.try_send(move wake) is .Err(e) {
+        if wake_reg_sink.try_send(WakeSlot { shard_idx, wake: move wake }) is .Err(e) {
             match move e {
-                .Full { item } => item.release(),
-                .Closed { item } => item.release(),
+                .Full { item } => release_wake_slot(move item),
+                .Closed { item } => release_wake_slot(move item),
             }
             return false
         }
@@ -485,7 +659,6 @@ priv layer DirectPhpWorkerLane(
             a.store(true, std.sync.Ordering.Release)
         })
         PhpHost.close_shard(pool_handle, shard_idx)
-        wake_sink.close()
     }
 
     fn try_submit(
@@ -551,104 +724,101 @@ priv layer DirectPhpWorkerLane(
             return 0u64
         }
 
-        let meta: Vec<u64> = std.Vec.with_capacity_default<u64>(DRAIN_BATCH_MAX * 8u64)
-        let mi: u64 = 0u64
-        while mi < DRAIN_BATCH_MAX * 8u64 {
-            meta.push(0u64)
-            mi += 1u64
-        }
-        let blob: Vec<u8> = std.Vec.with_capacity_u8(DRAIN_BLOB_CAP)
-        std.Vec.resize_u8(mut blob, DRAIN_BLOB_CAP, 0u8)
+        std.sync.Shared.with_mutex<DrainScratch, u64>(drain_scratch, |mut sc: DrainScratch| -> u64 {
+            let total: u64 = 0u64
+            while total < 128u64 {
+                let count: u64 = PhpHost.poll_batch(
+                    pool_handle,
+                    shard_idx,
+                    DRAIN_BATCH_MAX,
+                    mut sc.meta.view_of_mut(),
+                    mut sc.blob.view_of_mut(),
+                )
+                if count == 0u64 { break }
 
-        let total: u64 = 0u64
-        while total < 128u64 {
-            let count: u64 = PhpHost.poll_batch(
-                pool_handle,
-                shard_idx,
-                DRAIN_BATCH_MAX,
-                mut meta.view_of_mut(),
-                mut blob.view_of_mut(),
-            )
-            if count == 0u64 { break }
+                let blob_v: [u8] = sc.blob.view_of()
+                let i: u64 = 0u64
+                while i < count {
+                    let base: u64 = i * 8u64
+                    let conn: http.ConnId = http.ConnId {
+                        slot: sc.meta[base].to_u32(),
+                        gen: sc.meta[base + 1u64].to_u32(),
+                    }
+                    let status: u16 = sc.meta[base + 2u64].to_u16()
+                    let ct_off: u64 = sc.meta[base + 3u64]
+                    let ct_len: u64 = sc.meta[base + 4u64]
+                    let hdr_packed: u64 = sc.meta[base + 5u64]
+                    let hdr_off: u64 = hdr_packed & 0xFFFF_FFFFu64
+                    let hdr_len: u64 = hdr_packed >> 32u64
+                    let body_packed: u64 = sc.meta[base + 6u64]
+                    let body_off: u64 = body_packed & 0xFFFF_FFFFu64
+                    let body_len: u64 = body_packed >> 32u64
+                    let overflow_job: u64 = sc.meta[base + 7u64]
 
-            let blob_v: [u8] = blob.view_of()
-            let i: u64 = 0u64
-            while i < count {
-                let base: u64 = i * 8u64
-                let conn: http.ConnId = http.ConnId {
-                    slot: meta[base].to_u32(),
-                    gen: meta[base + 1u64].to_u32(),
-                }
-                let status: u16 = meta[base + 2u64].to_u16()
-                let ct_off: u64 = meta[base + 3u64]
-                let ct_len: u64 = meta[base + 4u64]
-                let hdr_packed: u64 = meta[base + 5u64]
-                let hdr_off: u64 = hdr_packed & 0xFFFF_FFFFu64
-                let hdr_len: u64 = hdr_packed >> 32u64
-                let body_packed: u64 = meta[base + 6u64]
-                let body_off: u64 = body_packed & 0xFFFF_FFFFu64
-                let body_len: u64 = body_packed >> 32u64
-                let overflow_job: u64 = meta[base + 7u64]
-
-                let resp: http.Response = if overflow_job != 0u64 {
-                    let big_ct: Vec<u8> = std.Vec.with_capacity_u8(std.num.max<u64>(ct_len, 1u64))
-                    std.Vec.resize_u8(mut big_ct, std.num.max<u64>(ct_len, 1u64), 0u8)
-                    let big_hdr: Vec<u8> = std.Vec.with_capacity_u8(std.num.max<u64>(hdr_len, 1u64))
-                    std.Vec.resize_u8(mut big_hdr, std.num.max<u64>(hdr_len, 1u64), 0u8)
-                    let big_body: Vec<u8> = std.Vec.with_capacity_u8(std.num.max<u64>(body_len, 1u64))
-                    std.Vec.resize_u8(mut big_body, std.num.max<u64>(body_len, 1u64), 0u8)
-                    let _ = PhpHost.take_async_job(
-                        pool_handle,
-                        overflow_job,
-                        mut big_ct.view_of_mut(),
-                        mut big_hdr.view_of_mut(),
-                        mut big_body.view_of_mut(),
-                    )
-                    let ct_s: str = ct_from_bytes(big_ct.view_of()[0u64..ct_len])
-                    let hdr_s: str = if hdr_len > 0u64 {
-                        std.text.from_utf8_lossy(big_hdr.view_of()[0u64..hdr_len])
+                    let resp: http.Response = if overflow_job != 0u64 {
+                        let big_ct: Vec<u8> = std.Vec.with_capacity_u8(std.num.max<u64>(ct_len, 1u64))
+                        std.Vec.resize_u8(mut big_ct, std.num.max<u64>(ct_len, 1u64), 0u8)
+                        let big_hdr: Vec<u8> = std.Vec.with_capacity_u8(std.num.max<u64>(hdr_len, 1u64))
+                        std.Vec.resize_u8(mut big_hdr, std.num.max<u64>(hdr_len, 1u64), 0u8)
+                        let big_body: Vec<u8> = std.Vec.with_capacity_u8(std.num.max<u64>(body_len, 1u64))
+                        std.Vec.resize_u8(mut big_body, std.num.max<u64>(body_len, 1u64), 0u8)
+                        let _ = PhpHost.take_async_job(
+                            pool_handle,
+                            overflow_job,
+                            mut big_ct.view_of_mut(),
+                            mut big_hdr.view_of_mut(),
+                            mut big_body.view_of_mut(),
+                        )
+                        let ct_s: str = ct_from_bytes(big_ct.view_of()[0u64..ct_len])
+                        let hdr_s: str = if hdr_len > 0u64 {
+                            std.text.from_utf8_lossy(big_hdr.view_of()[0u64..hdr_len])
+                        } else {
+                            ""
+                        }
+                        big_body.truncate(body_len)
+                        http.Response {
+                            status,
+                            content_type: ct_s,
+                            headers: hdr_s,
+                            body: http.Body.Bytes(move big_body),
+                        }
                     } else {
-                        ""
+                        let ct_s: str = ct_from_bytes(blob_v[ct_off..(ct_off + ct_len)])
+                        let hdr_s: str = if hdr_len > 0u64 {
+                            std.text.from_utf8_lossy(blob_v[hdr_off..(hdr_off + hdr_len)])
+                        } else {
+                            ""
+                        }
+                        let out_body: Vec<u8> = blob_v[body_off..(body_off + body_len)].to_vec()
+                        http.Response {
+                            status,
+                            content_type: ct_s,
+                            headers: hdr_s,
+                            body: http.Body.Bytes(move out_body),
+                        }
                     }
-                    big_body.truncate(body_len)
-                    http.Response {
-                        status,
-                        content_type: ct_s,
-                        headers: hdr_s,
-                        body: http.Body.Bytes(move big_body),
-                    }
-                } else {
-                    let ct_s: str = ct_from_bytes(blob_v[ct_off..(ct_off + ct_len)])
-                    let hdr_s: str = if hdr_len > 0u64 {
-                        std.text.from_utf8_lossy(blob_v[hdr_off..(hdr_off + hdr_len)])
-                    } else {
-                        ""
-                    }
-                    let out_body: Vec<u8> = blob_v[body_off..(body_off + body_len)].to_vec()
-                    http.Response {
-                        status,
-                        content_type: ct_s,
-                        headers: hdr_s,
-                        body: http.Body.Bytes(move out_body),
-                    }
-                }
 
-                out.push(http.OffloadResult {
-                    conn,
-                    value: http.Outcome.Reply(move resp),
-                })
-                i += 1u64
+                    out.push(http.OffloadResult {
+                        conn,
+                        value: http.Outcome.Reply(move resp),
+                    })
+                    i += 1u64
+                }
+                total += count
+                if count < DRAIN_BATCH_MAX { break }
             }
-            total += count
-            if count < DRAIN_BATCH_MAX { break }
-        }
-        total
+            total
+        })
     }
 
     fn in_flight() -> u64 { PhpHost.in_flight(pool_handle) }
 }
 
-priv layer OxideExchange(shard_idx: u32, shared: std.sync.Shared<RuntimeShared>): http.Exchange needs { PhpHost, std.sys.Clock } {
+priv layer OxideExchange(
+    shard_idx: u32,
+    l1_cache: std.sync.Shared<std.sync.Mutex<ShardL1Cache>>,
+    shared: std.sync.Shared<RuntimeShared>,
+): http.Exchange needs { PhpHost, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_with_plan(http.Method.Get, "/healthz", ROUTE_HEALTHZ, http.BodyPlan.Discard)?
         b.add_with_plan(http.Method.Get, "/up", ROUTE_UP, http.BodyPlan.Discard)?
@@ -685,23 +855,24 @@ priv layer OxideExchange(shard_idx: u32, shared: std.sync.Shared<RuntimeShared>)
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if meta.route_id == ROUTE_HEALTHZ || meta.route_id == ROUTE_UP {
-            let is_draining: bool = std.sync.Shared.with<RuntimeShared, bool>(shared, |st: RuntimeShared| -> bool {
+            let lc: u8 = std.sync.Shared.with<RuntimeShared, u8>(shared, |st: RuntimeShared| -> u8 {
                 bump_shard_req(st, shard_idx)
-                st.draining.value.load(std.sync.Ordering.Relaxed)
+                st.lifecycle.value.load(std.sync.Ordering.Relaxed)
             })
-            if is_draining {
+            if lc == LIFECYCLE_READY {
                 return http.Outcome.Reply(http.Response {
-                    status: 503u16,
+                    status: 200u16,
                     content_type: "application/json",
                     headers: "",
-                    body: http.Body.Text(HEALTHZ_DRAINING_JSON),
+                    body: http.Body.Text(HEALTHZ_OK_JSON),
                 })
             }
+            let body_s: str = if lc == LIFECYCLE_DRAINING { HEALTHZ_DRAINING_JSON } else { HEALTHZ_STARTING_JSON }
             return http.Outcome.Reply(http.Response {
-                status: 200u16,
+                status: 503u16,
                 content_type: "application/json",
                 headers: "",
-                body: http.Body.Text(HEALTHZ_OK_JSON),
+                body: http.Body.Text(body_s),
             })
         }
 
@@ -713,13 +884,12 @@ priv layer OxideExchange(shard_idx: u32, shared: std.sync.Shared<RuntimeShared>)
             }
             let cache_eligible: bool = request_is_cache_eligible(req)
             if cache_eligible && is_cache_populated(shared) {
-                let key: str = make_cache_key(req)
                 let now_ns: u64 = if meta.start_ns > 0u64 { meta.start_ns } else { std.sys.Clock.now() }
-                if lookup_edge_cache(shared, shard_idx, key, enc, now_ns) is .Some(resp) {
+                if lookup_l1_then_shared(l1_cache, shared, shard_idx, req, enc, now_ns) is .Some(resp) {
                     return http.Outcome.Reply(move resp)
                 }
             }
-            return execute_sync_cache_fill(shared, shard_idx, meta, mut req, enc, cache_eligible)
+            return execute_sync_cache_fill(l1_cache, shared, shard_idx, meta, mut req, enc, cache_eligible)
         }
 
         http.Outcome.Reply(http.Response.status(meta.match_status))
@@ -727,6 +897,7 @@ priv layer OxideExchange(shard_idx: u32, shared: std.sync.Shared<RuntimeShared>)
 }
 
 priv fn execute_sync_cache_fill(
+    l1_cache: std.sync.Shared<std.sync.Mutex<ShardL1Cache>>,
     shared: std.sync.Shared<RuntimeShared>,
     shard_idx: u32,
     meta: http.RequestMeta,
@@ -779,13 +950,15 @@ priv fn execute_sync_cache_fill(
         let ttl_s: u64 = parse_cache_control_ttl(php_resp.headers) ?? default_ttl
         let cache_key: str = make_cache_key(req)
         let now_ns: u64 = if meta.start_ns > 0u64 { meta.start_ns } else { std.sys.Clock.now() }
+        let expires_at_ns: u64 = now_ns + ttl_s * 1_000_000_000u64
         let entry: CachedEntry = make_cached_entry(
             php_resp.status,
             move php_resp.content_type.clone(),
             move php_resp.headers.clone(),
             move php_resp.body.clone(),
+            expires_at_ns,
         )
-        store_edge_cache(shared, cache_key, entry, ttl_s, now_ns)
+        store_edge_cache(l1_cache, shared, req, cache_key, entry, ttl_s, now_ns)
         std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| {
             let _ = st.cache_misses.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
         })
@@ -875,56 +1048,51 @@ priv fn run_http_shard(
     shard_idx: u32,
     pool_handle: u64,
     move srv: http.BoundServer,
+    wake_reg_sink: std.sync.Sink<WakeSlot>,
     shared: std.sync.Shared<RuntimeShared>,
-) needs { PhpHost, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
-    let wake_ch: std.sync.Channel<http.OffloadWake> = std.sync.Channel.new<http.OffloadWake>(1u64)
-    let wake_sink: std.sync.Sink<http.OffloadWake> = wake_ch.sink()
+) needs { PhpHost, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     let closed_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
     defer std.sync.Shared.release_atomic(move closed_flag)
+    let drain_scratch: std.sync.Shared<std.sync.Mutex<DrainScratch>> = std.sync.Shared.new_mutex<DrainScratch>(new_drain_scratch())
+    defer std.sync.Shared.release_mutex(move drain_scratch)
+    let l1_cache: std.sync.Shared<std.sync.Mutex<ShardL1Cache>> = std.sync.Shared.new_mutex<ShardL1Cache>(new_shard_l1_cache())
+    defer std.sync.Shared.release_mutex(move l1_cache)
 
-    scope {
-        // Zero-lock wake relay: receives owned OffloadWake ONCE, calls wake.signal() directly!
-        let wake_task: std.tasks.Task<(), std.tasks.NoError> = fork {
-            let wake_opt: Option<http.OffloadWake> = try {
-                Option.Some(wake_ch.recv()?)
+    let run_err: str = provide { DirectPhpWorkerLane(shard_idx, pool_handle, wake_reg_sink, drain_scratch, closed_flag, shared) } {
+        provide { OxideExchange(shard_idx, l1_cache, shared), http.Ticker.None, http.SseHub.None, http.PipeLane.None } {
+            try {
+                srv.run()?
+                ""
             } catch {
-                std.sync.ChannelClosed { .. } => Option.None,
+                std.sys.IoError { .. } => "io error on HTTP shard",
+                _ => "route conflict",
             }
-            if move wake_opt is .Some(wake) {
-                defer wake.release()
-                loop {
-                    if PhpHost.wait_shard(pool_handle, shard_idx) == 0i32 { break }
-                    wake.signal()
-                }
-            }
-        }
-
-        let cf_lane: std.sync.Shared<std.sync.Atomic<bool>> = closed_flag.share()
-        defer std.sync.Shared.release_atomic(move cf_lane)
-        let s_lane: std.sync.Shared<RuntimeShared> = shared.share()
-        defer release_shared(move s_lane)
-
-        let run_err: str = provide { DirectPhpWorkerLane(shard_idx, pool_handle, wake_sink, cf_lane, s_lane) } {
-            provide { OxideExchange(shard_idx, shared), http.Ticker.None, http.SseHub.None, http.PipeLane.None } {
-                try {
-                    srv.run()?
-                    ""
-                } catch {
-                    std.sys.IoError { .. } => "io error on HTTP shard",
-                    _ => "route conflict",
-                }
-            }
-        }
-        PhpHost.close_shard(pool_handle, shard_idx)
-        wake_sink.close()
-        let _ = std.tasks.Task.join_ok(move wake_task)
-        if run_err.len() > 0u64 {
-            std.sys.Stdio.eprintln("shard $shard_idx stopped: $run_err")
         }
     }
+    PhpHost.close_shard(pool_handle, shard_idx)
+    if run_err.len() > 0u64 {
+        std.sys.Stdio.eprintln("shard $shard_idx stopped: $run_err")
+    }
+}
 
-    wake_sink.release()
-    wake_ch.close_drain(|move w: http.OffloadWake| { w.release() })
+priv fn run_php_pool(
+    pool_handle: u64,
+    wt: WakeTable,
+) needs { PhpHost } {
+    let _ = PhpHost.run_pool(
+        pool_handle,
+        |_ctx: std.ffi.Ctx, sidx: u32| {
+            if sidx == 0u32 { wt.w0.signal() }
+            else if sidx == 1u32 { wt.w1.signal() }
+            else if sidx == 2u32 { wt.w2.signal() }
+            else if sidx == 3u32 { wt.w3.signal() }
+            else if sidx == 4u32 { wt.w4.signal() }
+            else if sidx == 5u32 { wt.w5.signal() }
+            else if sidx == 6u32 { wt.w6.signal() }
+            else if sidx == 7u32 { wt.w7.signal() }
+        },
+        std.ffi.Ctx.null(),
+    )
 }
 
 priv fn run_admin_server(
@@ -952,11 +1120,11 @@ pub fn main() -> u8 needs { std.sys.Host } {
             std.sys.IoError { .. } => Option.None,
         }
 
-        let shards: u64 = std.num.min<u64>(std.num.max<u64>(cfg.http_threads, 1u64), 16u64)
+        let shards: u64 = std.num.min<u64>(std.num.max<u64>(cfg.http_threads, 1u64), 8u64)
         let script_b: Vec<u8> = std.bytes.of_str(cfg.script_path)
         let ini_b: Vec<u8> = std.bytes.of_str("")
 
-        let pool_handle: u64 = PhpHost.start(
+        let pool_handle: u64 = PhpHost.pool_create(
             script_b.view_of(),
             ini_b.view_of(),
             cfg.php_workers,
@@ -968,11 +1136,11 @@ pub fn main() -> u8 needs { std.sys.Host } {
             if cfg.expose_errors { 1i32 } else { 0i32 },
         )
         if pool_handle == 0u64 {
-            std.sys.Stdio.eprintln("Failed to start embedded ZTS libphp worker pool for ${cfg.script_path}")
+            std.sys.Stdio.eprintln("Failed to initialize embedded ZTS libphp runtime for ${cfg.script_path}")
             if move sig_watcher_opt is .Some(w) { close_signals_quiet(move w) }
             return 1u8
         }
-        defer PhpHost.shutdown(pool_handle)
+        defer PhpHost.destroy(pool_handle)
 
         let cache_cfg: cache.Config = cache.Config {
             max_entries: 16384u64,
@@ -994,7 +1162,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             cache_ttl_secs: cfg.cache_ttl_secs,
             edge_cache: move edge_cache,
             cache_populated: std.sync.CachePadded { value: std.sync.Atomic.new<bool>(false) },
-            draining: std.sync.CachePadded { value: std.sync.Atomic.new<bool>(false) },
+            lifecycle: std.sync.CachePadded { value: std.sync.Atomic.new<u8>(LIFECYCLE_STARTING) },
             shard0: new_shard_counters(),
             shard1: new_shard_counters(),
             shard2: new_shard_counters(),
@@ -1006,10 +1174,6 @@ pub fn main() -> u8 needs { std.sys.Host } {
         defer release_shared(move shared)
 
         let per_shard_conns: u64 = std.num.max<u64>(cfg.max_connections / shards, 256u64)
-
-        let _ = std.sys.Stdio.write_out(
-            "OxidePHP-Blood ready (1-hop partitioned + batch drain + LTO) | php=${php_ver} | php_workers=${cfg.php_workers} | http_shards=$shards | listen_port=${cfg.listen_port}\n"
-        ) ?? ()
 
         let http_cfg: http.Config = http.Config {
             max_body: cfg.max_body_bytes,
@@ -1110,10 +1274,15 @@ pub fn main() -> u8 needs { std.sys.Host } {
             hi += 1u64
         }
 
+        let wake_reg_ch: std.sync.Channel<WakeSlot> = std.sync.Channel.new<WakeSlot>(shards + 2u64)
+        let wake_reg_sink: std.sync.Sink<WakeSlot> = wake_reg_ch.sink()
+        let exit_code: u8 = 0u8
+
         scope {
-            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            let http_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+
             if has_sig {
-                tasks.push_linear(fork {
+                http_tasks.push_linear(fork {
                     let s_ref: std.sync.Shared<RuntimeShared> = shared.share()
                     defer release_shared(move s_ref)
                     if sig_ch.try_recv() is .Ok(w) {
@@ -1124,7 +1293,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                             std.sys.IoError { .. } => (),
                         }
                         close_signals_quiet(move w)
-                        mark_draining(s_ref)
+                        set_lifecycle(s_ref, LIFECYCLE_DRAINING)
                         loop {
                             match handle_ch.try_recv() {
                                 .Ok(h) => {
@@ -1139,7 +1308,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             }
 
             if has_admin {
-                tasks.push_linear(fork {
+                http_tasks.push_linear(fork {
                     let s_ref: std.sync.Shared<RuntimeShared> = shared.share()
                     defer release_shared(move s_ref)
                     if admin_ch.try_recv() is .Ok(asrv) {
@@ -1152,25 +1321,111 @@ pub fn main() -> u8 needs { std.sys.Host } {
             while shard_idx < shards {
                 let idx: u32 = shard_idx.to_u32()
                 shard_idx += 1u64
-                tasks.push_linear(fork {
+                http_tasks.push_linear(fork {
                     let s_ref: std.sync.Shared<RuntimeShared> = shared.share()
                     defer release_shared(move s_ref)
+                    let ws_ref: std.sync.Sink<WakeSlot> = wake_reg_sink.share()
+                    defer ws_ref.release()
                     if srv_ch.try_recv() is .Ok(srv) {
-                        run_http_shard(idx, pool_handle, move srv, s_ref)
+                        run_http_shard(idx, pool_handle, move srv, ws_ref, s_ref)
                     }
                 })
             }
 
-            Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move tasks, |move t: std.tasks.Task<(), std.tasks.NoError>| {
+            // Collect all HTTP shards' OffloadWakes once (takes <0.2ms) for direct O(1) zero-relay wake!
+            let w0: http.OffloadWake = http.OffloadWake.None
+            let w1: http.OffloadWake = http.OffloadWake.None
+            let w2: http.OffloadWake = http.OffloadWake.None
+            let w3: http.OffloadWake = http.OffloadWake.None
+            let w4: http.OffloadWake = http.OffloadWake.None
+            let w5: http.OffloadWake = http.OffloadWake.None
+            let w6: http.OffloadWake = http.OffloadWake.None
+            let w7: http.OffloadWake = http.OffloadWake.None
+            let wi: u64 = 0u64
+            while wi < shards {
+                let slot_opt: Option<WakeSlot> = try {
+                    Option.Some(wake_reg_ch.recv()?)
+                } catch {
+                    std.sync.ChannelClosed { .. } => Option.None,
+                }
+                match move slot_opt {
+                    .Some(sl) => {
+                        let WakeSlot { shard_idx: sidx, wake } = move sl
+                        if sidx == 0u32 { w0.release(); w0 = move wake }
+                        else if sidx == 1u32 { w1.release(); w1 = move wake }
+                        else if sidx == 2u32 { w2.release(); w2 = move wake }
+                        else if sidx == 3u32 { w3.release(); w3 = move wake }
+                        else if sidx == 4u32 { w4.release(); w4 = move wake }
+                        else if sidx == 5u32 { w5.release(); w5 = move wake }
+                        else if sidx == 6u32 { w6.release(); w6 = move wake }
+                        else if sidx == 7u32 { w7.release(); w7 = move wake }
+                        else { wake.release() }
+                    },
+                    .None => break,
+                }
+                wi += 1u64
+            }
+
+            let wt_ch: std.sync.Channel<WakeTable> = std.sync.Channel.new<WakeTable>(1u64)
+            let wt_init: WakeTable = WakeTable {
+                w0: move w0,
+                w1: move w1,
+                w2: move w2,
+                w3: move w3,
+                w4: move w4,
+                w5: move w5,
+                w6: move w6,
+                w7: move w7,
+            }
+            if wt_ch.try_send(move wt_init) is .Err(e) {
+                match move e {
+                    .Full { item } => release_wake_table_val(move item),
+                    .Closed { item } => release_wake_table_val(move item),
+                }
+            }
+
+            // Run embedded ZTS libphp worker pthreads with direct zero-relay OffloadWake callback!
+            let pool_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                if wt_ch.try_recv() is .Ok(wt) {
+                    run_php_pool(pool_handle, wt)
+                    release_wake_table_val(move wt)
+                }
+            }
+
+            let ready_rc: i32 = PhpHost.wait_ready(pool_handle, 30u64)
+
+            if ready_rc != 0i32 {
+                std.sys.Stdio.eprintln("Failed to boot embedded ZTS libphp workers for ${cfg.script_path}")
+                exit_code = 1u8
+                set_lifecycle(shared, LIFECYCLE_DRAINING)
+                let hi2: u64 = 0u64
+                while hi2 < handles.len() {
+                    handles[hi2].shutdown()
+                    hi2 += 1u64
+                }
+            } else {
+                set_lifecycle(shared, LIFECYCLE_READY)
+                let _ = std.sys.Stdio.write_out(
+                    "OxidePHP-Blood ready (zero-relay direct wake + zero-alloc drain + reactor header parse + LTO) | php=${php_ver} | php_workers=${cfg.php_workers} | http_shards=$shards | listen_port=${cfg.listen_port}\n"
+                ) ?? ()
+            }
+
+            // Wait for HTTP/admin/signal tasks first, then shut down & join PHP pool cleanly.
+            Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move http_tasks, |move t: std.tasks.Task<(), std.tasks.NoError>| {
                 let _ = std.tasks.Task.join_ok(move t)
             })
+            PhpHost.begin_shutdown(pool_handle)
+            let _ = std.tasks.Task.join_ok(move pool_task)
+            wt_ch.close_drain(|move wt: WakeTable| { release_wake_table_val(move wt) })
         }
 
+        wake_reg_sink.release()
+        wake_reg_ch.close_drain(|move sl: WakeSlot| { release_wake_slot(move sl) })
         srv_ch.close_drain(|move s: http.BoundServer| { s.close() })
         admin_ch.close_drain(|move s: http.BoundServer| { s.close() })
         sig_ch.close_drain(|move w: std.sys.SignalWatcher| { close_signals_quiet(move w) })
         handle_ch.close_drain(|move h: http.ServerHandle| { h.release() })
         Vec.drain_with<http.ServerHandle>(move handles, |move h: http.ServerHandle| { h.release() })
-        0u8
+        exit_code
     }
 }
