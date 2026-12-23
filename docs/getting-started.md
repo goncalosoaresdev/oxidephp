@@ -14,13 +14,13 @@ OxidePHP ships as a self-contained container image with an embedded ZTS `libphp`
 
 ## Build the Image
 
-Choose your PHP version with the `PHP_VERSION` build argument:
+Choose any supported PHP version (`8.2`, `8.3`, `8.4`, `8.5`, or `8.6`) with the `PHP_VERSION` build argument:
 
 ```bash
 docker build \
   -f docker/Dockerfile.runtime \
-  --build-arg PHP_VERSION=8.3 \
-  -t oxidephp:php8.3 .
+  --build-arg PHP_VERSION=<version> \
+  -t oxidephp:php<version> .
 ```
 
 For faster local builds without LLVM Profile-Guided Optimization, add `--build-arg ENABLE_PGO=0`.
@@ -33,9 +33,9 @@ Verify your app boots with the bundled PHP CLI first, then start the server:
 
 ```bash
 docker run --rm -v /path/to/your-app:/var/www/app -w /var/www/app \
-  --entrypoint /usr/local/bin/php oxidephp:php8.3 artisan about
+  --entrypoint /usr/local/bin/php oxidephp:php<version> artisan about
 
-APP_DIR=/path/to/your-app \
+PHP_VERSION=<version> APP_DIR=/path/to/your-app \
   docker compose -f docker/docker-compose.laravel.example.yml up
 ```
 
@@ -46,7 +46,8 @@ The app listens on `http://127.0.0.1:8080` and admin stats are available at `htt
 Use [`docker/Dockerfile.laravel-app.example`](../docker/Dockerfile.laravel-app.example) as a starting point:
 
 ```dockerfile
-FROM ghcr.io/goncalosoaresdev/oxidephp:php8.3
+# Replace <version> with any supported PHP version (8.2, 8.3, 8.4, 8.5, 8.6), or use :latest
+FROM ghcr.io/goncalosoaresdev/oxidephp:php<version>
 
 WORKDIR /var/www/app
 COPY --chown=oxide:oxide . /var/www/app
@@ -81,7 +82,7 @@ Every image includes these extensions out of the box:
 To add more PHP core or PECL extensions, use `install-oxide-extensions`. It compiles extensions against the embedded ZTS PHP headers and removes temporary build packages in the same layer:
 
 ```dockerfile
-FROM ghcr.io/goncalosoaresdev/oxidephp:php8.3
+FROM ghcr.io/goncalosoaresdev/oxidephp:php<version>
 
 USER root
 RUN install-oxide-extensions pdo_pgsql gd amqp igbinary

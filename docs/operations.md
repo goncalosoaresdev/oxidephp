@@ -52,14 +52,14 @@ tools/     PGO training workload
 All builds and tests run inside Docker with no local Blood or PHP toolchain required:
 
 ```bash
-# Blood type/effect check and unit tests
-docker build -f docker/Dockerfile.runtime --build-arg PHP_VERSION=8.3 --build-arg ENABLE_PGO=0 --target test .
-
-# Fast check: PHP 8.3 (sync, SSE, Fiber, hardening) and Laravel 13
-PHP_VERSIONS="8.3" LARAVEL_MATRIX="13:8.3" ./scripts/verify-matrix.sh
+# Blood type/effect check and unit tests (for any supported PHP version)
+docker build -f docker/Dockerfile.runtime --build-arg PHP_VERSION=<version> --build-arg ENABLE_PGO=0 --target test .
 
 # Full compatibility matrix: PHP 8.2 to 8.6 and Laravel 12 to 13
 ./scripts/verify-matrix.sh
+
+# Single-version quick check (filter PHP_VERSIONS and LARAVEL_MATRIX as needed)
+PHP_VERSIONS="<version>" LARAVEL_MATRIX="13:<version>" ./scripts/verify-matrix.sh
 
 # Live RabbitMQ consumer, publisher confirms, heartbeats, timeouts, DLX, and drain tests
 ./scripts/verify-amqp.sh
