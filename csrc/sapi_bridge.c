@@ -26,6 +26,7 @@
 #include <Zend/zend_string.h>
 
 #include "amqp_php_args.h"
+#include "user_metrics.h"
 
 #ifdef ZTS
 #include <TSRM/TSRM.h>
@@ -2375,6 +2376,71 @@ static PHP_FUNCTION(runtime_amqp_last_error) {
     RETURN_STRINGL(w->amqp_last_error, w->amqp_last_error_len);
 }
 
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_runtime_metric_inc, 0, 1, _IS_BOOL, 0)
+    ZEND_ARG_TYPE_INFO(0, name, IS_STRING, 0)
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, labels, IS_ARRAY, 0, "[]")
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, value, IS_DOUBLE, 0, "1.0")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_runtime_metric_set, 0, 2, _IS_BOOL, 0)
+    ZEND_ARG_TYPE_INFO(0, name, IS_STRING, 0)
+    ZEND_ARG_TYPE_INFO(0, value, IS_DOUBLE, 0)
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, labels, IS_ARRAY, 0, "[]")
+ZEND_END_ARG_INFO()
+
+#define MAX_METRIC_LABELS 16
+
+static void record_metric(zval *return_value, int type, zend_string *name, HashTable *labels_ht, double value) {
+    UserMetricLabel labels[MAX_METRIC_LABELS];
+    zend_string *tmp[MAX_METRIC_LABELS];
+    size_t n = 0;
+    const char *err = NULL;
+    if (labels_ht) {
+        zend_string *key;
+        zval *val;
+        ZEND_HASH_FOREACH_STR_KEY_VAL(labels_ht, key, val) {
+            ZVAL_DEREF(val);
+            if (!key || n == MAX_METRIC_LABELS || Z_TYPE_P(val) > IS_STRING) {
+                err = "labels must be at most 16 scalar values with string keys";
+                break;
+            }
+            tmp[n] = zval_get_string(val);
+            labels[n] = (UserMetricLabel){ ZSTR_VAL(key), ZSTR_LEN(key), ZSTR_VAL(tmp[n]), ZSTR_LEN(tmp[n]) };
+            n++;
+        } ZEND_HASH_FOREACH_END();
+    }
+    if (!err) err = user_metric_record(type, ZSTR_VAL(name), ZSTR_LEN(name), labels, n, value);
+    for (size_t i = 0; i < n; i++) zend_string_release(tmp[i]);
+    if (err) php_error_docref(NULL, E_WARNING, "%s", err);
+    RETVAL_BOOL(err == NULL);
+}
+
+static PHP_FUNCTION(runtime_metric_inc) {
+    zend_string *name;
+    HashTable *labels = NULL;
+    double value = 1.0;
+    ZEND_PARSE_PARAMETERS_START(1, 3)
+        Z_PARAM_STR(name)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_ARRAY_HT(labels)
+        Z_PARAM_DOUBLE(value)
+    ZEND_PARSE_PARAMETERS_END();
+    record_metric(return_value, USER_METRIC_COUNTER, name, labels, value);
+}
+
+static PHP_FUNCTION(runtime_metric_set) {
+    zend_string *name;
+    HashTable *labels = NULL;
+    double value;
+    ZEND_PARSE_PARAMETERS_START(2, 3)
+        Z_PARAM_STR(name)
+        Z_PARAM_DOUBLE(value)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_ARRAY_HT(labels)
+    ZEND_PARSE_PARAMETERS_END();
+    record_metric(return_value, USER_METRIC_GAUGE, name, labels, value);
+}
+
 static const zend_function_entry runtime_functions[] = {
     PHP_NAMED_FE(oxide_handle_request, PHP_FN(runtime_handle_request), arginfo_runtime_handle_request)
     PHP_NAMED_FE(oxide_handle_laravel_request, PHP_FN(runtime_handle_laravel_request), arginfo_runtime_handle_laravel_request)
@@ -2391,6 +2457,8 @@ static const zend_function_entry runtime_functions[] = {
     PHP_NAMED_FE(oxide_amqp_publish, PHP_FN(runtime_amqp_publish), arginfo_runtime_amqp_publish)
     PHP_NAMED_FE(oxide_amqp_publish_delayed, PHP_FN(runtime_amqp_publish_delayed), arginfo_runtime_amqp_publish_delayed)
     PHP_NAMED_FE(oxide_amqp_last_error, PHP_FN(runtime_amqp_last_error), arginfo_runtime_amqp_last_error)
+    PHP_NAMED_FE(oxide_metric_inc, PHP_FN(runtime_metric_inc), arginfo_runtime_metric_inc)
+    PHP_NAMED_FE(oxide_metric_set, PHP_FN(runtime_metric_set), arginfo_runtime_metric_set)
     PHP_FE_END
 };
 
