@@ -397,6 +397,22 @@ pub fn patch_wire_date(mut wire: Vec<u8>, date_off: u64, date_37: [u8]) {
     }
 }
 
+priv fn patch_opt_wire_date(mut wire: Option<Vec<u8>>, date_off: u64, date_37: [u8]) {
+    // Take it out and put it back: a pattern binding is a copy, so patching that would be lost
+    if move std.Option.take(mut wire) is .Some(w) {
+        patch_wire_date(mut w, date_off, date_37)
+        wire = Option.Some(move w)
+    }
+}
+
+/// Set the `Date` header in every encoding held by a cache entry.
+pub fn patch_entry_dates(mut entry: CachedEntry, date_37: [u8]) {
+    let off: u64 = entry.date_off
+    patch_wire_date(mut entry.raw_wire, off, date_37)
+    patch_opt_wire_date(mut entry.gzip_wire, off, date_37)
+    patch_opt_wire_date(mut entry.zstd_wire, off, date_37)
+}
+
 /// Build a compact wire-only `CachedEntry` and matching MISS wire response in one pass using native C libzstd/zlib.
 pub fn build_cache_entry_and_miss_wire(
     status: u16,

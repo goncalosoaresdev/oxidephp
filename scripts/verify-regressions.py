@@ -7,6 +7,7 @@ Needs Docker and Python 3.9+ (standard library only). Groups run in parallel, on
 """
 import gzip, hashlib, os, re, shutil, socket, subprocess, sys, tempfile, threading, time, traceback
 from concurrent.futures import ThreadPoolExecutor
+from email.utils import parsedate_to_datetime
 
 # Optional second argument: only run tests whose name contains it
 ONLY = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -200,6 +201,18 @@ def head_does_not_poison_cache(a):
     a.get("/api/cached/h", "HEAD")
     eq(a.get("/api/cached/h")[2], b"REAL BODY", "GET after HEAD")
     ok("x-oxide-cache: hit" in a.get("/api/cached/h")[1], "GET should still be cached")
+
+
+def cached_responses_have_a_current_date(a):
+    path = "/api/cached/big"
+    a.get(path)
+    time.sleep(2.2)
+    for enc in ("identity", "gzip", "zstd") * 4:  # several times: each HTTP thread has its own copy
+        _, h, _ = a.get(path, headers={"Accept-Encoding": enc})
+        ok("x-oxide-cache: hit" in h, f"{enc}: not served from the cache")
+        ok(enc == "identity" or f"content-encoding: {enc}" in h, f"{enc}: not compressed")
+        age = time.time() - parsedate_to_datetime(re.search(r"date: (.*)", h).group(1).strip()).timestamp()
+        ok(age < 2, f"{enc}: Date header is {age:.1f} s old")
 
 
 def unknown_method_is_501(a):
@@ -466,7 +479,7 @@ def main():
          [stream_is_delivered_incrementally, stream_then_pipelined_request, stream_outlives_request_timeout_while_active,
           stream_notices_client_disconnect, broken_stream_is_not_terminated_cleanly, http10_stream_is_not_chunked]),
         (lambda: App("http", "sync.php", sync),
-         [head_does_not_poison_cache, unknown_method_is_501, single_date_header, large_request_headers,
+         [head_does_not_poison_cache, cached_responses_have_a_current_date, unknown_method_is_501, single_date_header, large_request_headers,
           request_ids_are_unique, idle_workers_are_all_woken, exit_ends_only_the_request, sync_oom_is_500_and_recovers]),
         (lambda: App("memory", "sync.php", {**sync, "OXIDE_PUBLIC_DIR": "/var/www/public"}, pub),
          [large_static_file_is_streamed, stream_has_bounded_memory]),
