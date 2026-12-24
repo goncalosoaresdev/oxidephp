@@ -605,8 +605,8 @@ static void watchdog_unregister_worker(WatchdogSlot *slot) {
 #define RUNTIME_OUT_BUF_SHRINK_THRESHOLD (64UL * 1024UL)
 
 typedef struct {
-    void *rust_ctx;
-    const RuntimeRustCallbacks *callbacks;
+    void *host_ctx;
+    const RuntimeHostCallbacks *callbacks;
     WatchdogSlot *watchdog_slot;
     int should_recycle;
     int shutting_down;
@@ -692,7 +692,7 @@ static void kv_to_zval_array(zval *dest, const RuntimeHeader *items, size_t len,
         if (intern_mode == 1) {
             zend_string *ikey = lookup_interned_server_key(items[i].name, items[i].name_len);
             if (ikey) {
-                /* First 10 CGI SERVER keys pushed by Rust are guaranteed unique */
+                /* First 10 CGI SERVER keys pushed by the host are guaranteed unique */
                 if (i < 10) {
                     zend_hash_add_new(ht, ikey, &zv);
                 } else {
@@ -719,7 +719,7 @@ static void send_error_response(WorkerTls *w, uint16_t status, const char *msg, 
         .value_len = 25,
     };
     w->callbacks->send_response(
-        w->rust_ctx,
+        w->host_ctx,
         status,
         &hdr,
         1,
@@ -774,7 +774,7 @@ static void handle_php_exception(WorkerTls *w, const char *context) {
         );
         if (n > 0) {
             size_t out_n = (size_t)n >= sizeof(log_buf) ? sizeof(log_buf) - 1 : (size_t)n;
-            w->callbacks->log_message(w->rust_ctx, log_buf, out_n);
+            w->callbacks->log_message(w->host_ctx, log_buf, out_n);
         }
     }
 
@@ -957,7 +957,7 @@ static void free_extracted_headers(ExtractedHeaders *out) {
 static void dispatch_retval_response(WorkerTls *w, zval *retval) {
     if (w->stream_active) {
         if (w->callbacks->finish_stream) {
-            w->callbacks->finish_stream(w->rust_ctx, 1);
+            w->callbacks->finish_stream(w->host_ctx, 1);
         }
         w->stream_active = 0;
         return;
@@ -999,7 +999,7 @@ static void dispatch_retval_response(WorkerTls *w, zval *retval) {
         extract_php_headers((z_headers && Z_TYPE_P(z_headers) == IS_ARRAY) ? Z_ARRVAL_P(z_headers) : NULL, &eh);
 
         w->callbacks->send_response(
-            w->rust_ctx,
+            w->host_ctx,
             status,
             eh.items,
             eh.len,
@@ -1022,7 +1022,7 @@ static void dispatch_retval_response(WorkerTls *w, zval *retval) {
             .value_len = 24,
         };
         w->callbacks->send_response(
-            w->rust_ctx,
+            w->host_ctx,
             200,
             &hdr,
             1,
@@ -1041,7 +1041,7 @@ static void dispatch_retval_response(WorkerTls *w, zval *retval) {
         .value_len = 24,
     };
     w->callbacks->send_response(
-        w->rust_ctx,
+        w->host_ctx,
         status,
         &hdr,
         1,
@@ -1063,7 +1063,7 @@ static void release_uploaded_files_hash(void) {
 static int run_post_request_housekeeping(WorkerTls *w, int bailed_out) {
     if (w->stream_active) {
         if (w->callbacks->finish_stream) {
-            w->callbacks->finish_stream(w->rust_ctx, 0);
+            w->callbacks->finish_stream(w->host_ctx, 0);
         }
         w->stream_active = 0;
     }
@@ -1073,7 +1073,7 @@ static int run_post_request_housekeeping(WorkerTls *w, int bailed_out) {
     release_uploaded_files_hash();
 
     size_t mem_bytes = zend_memory_usage(false);
-    int flags = w->callbacks->after_request(w->rust_ctx, mem_bytes);
+    int flags = w->callbacks->after_request(w->host_ctx, mem_bytes);
 
     if (bailed_out || (flags & RUNTIME_AFTER_RECYCLE)) {
         w->should_recycle = 1;
@@ -1113,7 +1113,7 @@ static PHP_FUNCTION(runtime_handle_request) {
     RuntimeCRequest creq;
     reset_php_timer(w, !w->php_timer_checked);
     w->php_timer_checked = 1;
-    int has_req = w->callbacks->next_request(w->rust_ctx, 0, &creq);
+    int has_req = w->callbacks->next_request(w->host_ctx, 0, &creq);
     if (!has_req) {
         w->shutting_down = 1;
         RETURN_FALSE;
@@ -1153,14 +1153,14 @@ static PHP_FUNCTION(runtime_handle_request) {
         bailed_out = 1;
         if (worker_timed_out(w)) {
             if (w->callbacks && w->callbacks->log_message) {
-                w->callbacks->log_message(w->rust_ctx, "PHP request execution timed out", 31);
+                w->callbacks->log_message(w->host_ctx, "PHP request execution timed out", 31);
             }
             if (!w->response_sent && !w->stream_active) {
                 send_error_response(w, 504, "Gateway Timeout", 15);
             }
         } else {
             if (w->callbacks && w->callbacks->log_message) {
-                w->callbacks->log_message(w->rust_ctx, "PHP worker fatal bailout", 24);
+                w->callbacks->log_message(w->host_ctx, "PHP worker fatal bailout", 24);
             }
             if (!w->response_sent && !w->stream_active) {
                 send_error_response(w, 500, "Internal Server Error", 21);
@@ -1201,7 +1201,7 @@ static PHP_FUNCTION(runtime_handle_laravel_request) {
     RuntimeCRequest creq;
     reset_php_timer(w, !w->php_timer_checked);
     w->php_timer_checked = 1;
-    int has_req = w->callbacks->next_request(w->rust_ctx, 1, &creq);
+    int has_req = w->callbacks->next_request(w->host_ctx, 1, &creq);
     if (!has_req) {
         w->shutting_down = 1;
         RETURN_FALSE;
@@ -1245,14 +1245,14 @@ static PHP_FUNCTION(runtime_handle_laravel_request) {
         bailed_out = 1;
         if (worker_timed_out(w)) {
             if (w->callbacks && w->callbacks->log_message) {
-                w->callbacks->log_message(w->rust_ctx, "Laravel request execution timed out", 35);
+                w->callbacks->log_message(w->host_ctx, "Laravel request execution timed out", 35);
             }
             if (!w->response_sent && !w->stream_active) {
                 send_error_response(w, 504, "Gateway Timeout", 15);
             }
         } else {
             if (w->callbacks && w->callbacks->log_message) {
-                w->callbacks->log_message(w->rust_ctx, "PHP worker fatal bailout", 24);
+                w->callbacks->log_message(w->host_ctx, "PHP worker fatal bailout", 24);
             }
             if (!w->response_sent && !w->stream_active) {
                 send_error_response(w, 500, "Internal Server Error", 21);
@@ -1303,7 +1303,7 @@ static PHP_FUNCTION(runtime_send_response) {
     extract_php_headers(hdr_ht, &eh);
 
     w->callbacks->send_response(
-        w->rust_ctx,
+        w->host_ctx,
         (uint16_t)status,
         eh.items,
         eh.len,
@@ -1327,7 +1327,7 @@ static bool stream_send(WorkerTls *w, const char *data, size_t len) {
         w->stream_failed_writes++;
         return false;
     }
-    if (!w->callbacks->send_chunk(w->rust_ctx, (const uint8_t *)data, len)) {
+    if (!w->callbacks->send_chunk(w->host_ctx, (const uint8_t *)data, len)) {
         PG(connection_status) = PHP_CONNECTION_ABORTED; /* connection_aborted() now returns 1 */
         w->stream_failed_writes++;
         return false;
@@ -1367,7 +1367,7 @@ static PHP_FUNCTION(runtime_stream_start) {
     ExtractedHeaders eh;
     extract_php_headers(hdr_ht, &eh);
 
-    int ok = w->callbacks->start_stream(w->rust_ctx, (uint16_t)status, eh.items, eh.len);
+    int ok = w->callbacks->start_stream(w->host_ctx, (uint16_t)status, eh.items, eh.len);
     free_extracted_headers(&eh);
 
     if (ok) {
@@ -1401,7 +1401,7 @@ static PHP_FUNCTION(runtime_stream_chunk) {
     RETURN_BOOL(stream_send(w, chunk, chunk_len));
 }
 
-/* -------- PHP Extension: Fiber Event Loop & Tokio Async I/O -------- */
+/* -------- PHP Extension: Fiber Event Loop & Async I/O -------- */
 
 static void build_c_request_array(zval *req_arr, const RuntimeCRequest *creq) {
     array_init_size(req_arr, 7);
@@ -1778,7 +1778,7 @@ static void poll_event_impl(INTERNAL_FUNCTION_PARAMETERS, int hydrate_laravel) {
         memset(&creq, 0, sizeof(creq));
 
         int kind = w->callbacks->poll_event(
-            w->rust_ctx,
+            w->host_ctx,
             (uint32_t)active_fibers,
             (uint32_t)max_fibers,
             hydrate_laravel,
@@ -1806,7 +1806,7 @@ static void poll_event_impl(INTERNAL_FUNCTION_PARAMETERS, int hydrate_laravel) {
                     zval_ptr_dtor(&req_val);
                     if (w->callbacks->log_message) {
                         w->callbacks->log_message(
-                            w->rust_ctx,
+                            w->host_ctx,
                             "Laravel async request hydration failed; returning 500",
                             53
                         );
@@ -1822,7 +1822,7 @@ static void poll_event_impl(INTERNAL_FUNCTION_PARAMETERS, int hydrate_laravel) {
                             .value_len = 25,
                         };
                         w->callbacks->finish_request(
-                            w->rust_ctx,
+                            w->host_ctx,
                             ev.id,
                             500,
                             &hdr,
@@ -1944,7 +1944,7 @@ static PHP_FUNCTION(runtime_finish_request) {
 
     size_t mem_bytes = zend_memory_usage(false);
     int flags = w->callbacks->finish_request(
-        w->rust_ctx,
+        w->host_ctx,
         (uint64_t)req_id,
         (uint16_t)status,
         eh.items,
@@ -1982,7 +1982,7 @@ static PHP_FUNCTION(runtime_submit_sleep) {
         RETURN_LONG(0);
     }
     if (delay_ms < 0) delay_ms = 0;
-    uint64_t op_id = w->callbacks->submit_sleep(w->rust_ctx, (uint64_t)delay_ms);
+    uint64_t op_id = w->callbacks->submit_sleep(w->host_ctx, (uint64_t)delay_ms);
     RETURN_LONG((zend_long)op_id);
 }
 
@@ -2019,7 +2019,7 @@ static PHP_FUNCTION(runtime_submit_http) {
     extract_php_headers(hdr_ht, &eh);
 
     uint64_t op_id = w->callbacks->submit_http(
-        w->rust_ctx,
+        w->host_ctx,
         method,
         method_len,
         url,
@@ -2097,7 +2097,7 @@ static PHP_FUNCTION(runtime_submit_redis) {
     } ZEND_HASH_FOREACH_END();
 
     uint64_t op_id = w->callbacks->submit_redis(
-        w->rust_ctx,
+        w->host_ctx,
         url,
         url_len,
         args,
@@ -2187,19 +2187,19 @@ static void dispatch_amqp_retval(WorkerTls *w, zval *retval) {
     }
 
     if (Z_TYPE_P(retval) == IS_NULL || Z_TYPE_P(retval) == IS_TRUE) {
-        w->callbacks->finish_amqp_delivery(w->rust_ctx, RUNTIME_AMQP_ACK, NULL, 0);
+        w->callbacks->finish_amqp_delivery(w->host_ctx, RUNTIME_AMQP_ACK, NULL, 0);
         return;
     }
 
     if (Z_TYPE_P(retval) == IS_FALSE) {
-        w->callbacks->finish_amqp_delivery(w->rust_ctx, RUNTIME_AMQP_NACK, NULL, 0);
+        w->callbacks->finish_amqp_delivery(w->host_ctx, RUNTIME_AMQP_NACK, NULL, 0);
         return;
     }
 
     if (Z_TYPE_P(retval) == IS_STRING) {
         int outcome = parse_amqp_action_str(Z_STRVAL_P(retval), Z_STRLEN_P(retval), 0);
         if (outcome >= 0) {
-            w->callbacks->finish_amqp_delivery(w->rust_ctx, outcome, NULL, 0);
+            w->callbacks->finish_amqp_delivery(w->host_ctx, outcome, NULL, 0);
             return;
         }
         char err_buf[160];
@@ -2211,7 +2211,7 @@ static void dispatch_amqp_retval(WorkerTls *w, zval *retval) {
             Z_STRVAL_P(retval)
         );
         w->callbacks->finish_amqp_delivery(
-            w->rust_ctx,
+            w->host_ctx,
             RUNTIME_AMQP_ERROR,
             err_buf,
             n > 0 ? (size_t)n : 0
@@ -2230,7 +2230,7 @@ static void dispatch_amqp_retval(WorkerTls *w, zval *retval) {
         zval *z_act = zend_hash_find(ht, g_k_action);
         if (!z_act || Z_TYPE_P(z_act) == IS_NULL) {
             w->callbacks->finish_amqp_delivery(
-                w->rust_ctx,
+                w->host_ctx,
                 requeue ? RUNTIME_AMQP_REQUEUE : RUNTIME_AMQP_ACK,
                 NULL,
                 0
@@ -2241,18 +2241,18 @@ static void dispatch_amqp_retval(WorkerTls *w, zval *retval) {
         if (Z_TYPE_P(z_act) == IS_STRING) {
             int outcome = parse_amqp_action_str(Z_STRVAL_P(z_act), Z_STRLEN_P(z_act), requeue);
             if (outcome >= 0) {
-                w->callbacks->finish_amqp_delivery(w->rust_ctx, outcome, NULL, 0);
+                w->callbacks->finish_amqp_delivery(w->host_ctx, outcome, NULL, 0);
                 return;
             }
         }
 
         const char *msg = "Invalid AMQP handler array action";
-        w->callbacks->finish_amqp_delivery(w->rust_ctx, RUNTIME_AMQP_ERROR, msg, strlen(msg));
+        w->callbacks->finish_amqp_delivery(w->host_ctx, RUNTIME_AMQP_ERROR, msg, strlen(msg));
         return;
     }
 
     const char *msg = "Unsupported AMQP handler return type";
-    w->callbacks->finish_amqp_delivery(w->rust_ctx, RUNTIME_AMQP_ERROR, msg, strlen(msg));
+    w->callbacks->finish_amqp_delivery(w->host_ctx, RUNTIME_AMQP_ERROR, msg, strlen(msg));
 }
 
 static void handle_amqp_php_exception(WorkerTls *w) {
@@ -2260,7 +2260,7 @@ static void handle_amqp_php_exception(WorkerTls *w) {
     if (!ex) {
         const char *msg = "Unknown PHP exception in AMQP handler";
         if (w->callbacks && w->callbacks->finish_amqp_delivery) {
-            w->callbacks->finish_amqp_delivery(w->rust_ctx, RUNTIME_AMQP_ERROR, msg, strlen(msg));
+            w->callbacks->finish_amqp_delivery(w->host_ctx, RUNTIME_AMQP_ERROR, msg, strlen(msg));
         }
         return;
     }
@@ -2293,10 +2293,10 @@ static void handle_amqp_php_exception(WorkerTls *w) {
     size_t out_n = (n > 0) ? ((size_t)n >= sizeof(log_buf) ? sizeof(log_buf) - 1 : (size_t)n) : 0;
 
     if (w->callbacks && w->callbacks->log_message && out_n > 0) {
-        w->callbacks->log_message(w->rust_ctx, log_buf, out_n);
+        w->callbacks->log_message(w->host_ctx, log_buf, out_n);
     }
     if (w->callbacks && w->callbacks->finish_amqp_delivery) {
-        w->callbacks->finish_amqp_delivery(w->rust_ctx, RUNTIME_AMQP_ERROR, log_buf, out_n);
+        w->callbacks->finish_amqp_delivery(w->host_ctx, RUNTIME_AMQP_ERROR, log_buf, out_n);
     }
 
     if (msg == &rv_msg) zval_ptr_dtor(&rv_msg);
@@ -2326,7 +2326,7 @@ static PHP_FUNCTION(runtime_handle_amqp_delivery) {
     memset(&cdel, 0, sizeof(cdel));
     reset_php_timer(w, !w->php_timer_checked);
     w->php_timer_checked = 1;
-    int has_delivery = w->callbacks->next_amqp_delivery(w->rust_ctx, &cdel);
+    int has_delivery = w->callbacks->next_amqp_delivery(w->host_ctx, &cdel);
     if (!has_delivery) {
         w->shutting_down = 1;
         RETURN_FALSE;
@@ -2355,7 +2355,7 @@ static PHP_FUNCTION(runtime_handle_amqp_delivery) {
         bailout_if_executor_is_dead();
         if (call_rc == FAILURE) {
             const char *msg = "Failed to invoke AMQP delivery handler";
-            w->callbacks->finish_amqp_delivery(w->rust_ctx, RUNTIME_AMQP_ERROR, msg, strlen(msg));
+            w->callbacks->finish_amqp_delivery(w->host_ctx, RUNTIME_AMQP_ERROR, msg, strlen(msg));
         } else if (EG(exception)) {
             handle_amqp_php_exception(w);
         } else {
@@ -2366,15 +2366,15 @@ static PHP_FUNCTION(runtime_handle_amqp_delivery) {
         if (worker_timed_out(w)) {
             const char *msg = "AMQP delivery execution timed out";
             if (w->callbacks && w->callbacks->log_message) {
-                w->callbacks->log_message(w->rust_ctx, msg, strlen(msg));
+                w->callbacks->log_message(w->host_ctx, msg, strlen(msg));
             }
-            w->callbacks->finish_amqp_delivery(w->rust_ctx, RUNTIME_AMQP_TIMEOUT, msg, strlen(msg));
+            w->callbacks->finish_amqp_delivery(w->host_ctx, RUNTIME_AMQP_TIMEOUT, msg, strlen(msg));
         } else {
             const char *msg = "PHP worker fatal bailout during AMQP delivery";
             if (w->callbacks && w->callbacks->log_message) {
-                w->callbacks->log_message(w->rust_ctx, msg, strlen(msg));
+                w->callbacks->log_message(w->host_ctx, msg, strlen(msg));
             }
-            w->callbacks->finish_amqp_delivery(w->rust_ctx, RUNTIME_AMQP_ERROR, msg, strlen(msg));
+            w->callbacks->finish_amqp_delivery(w->host_ctx, RUNTIME_AMQP_ERROR, msg, strlen(msg));
         }
     } zend_end_try();
     disarm_request_timeout(w);
@@ -2532,7 +2532,7 @@ static void amqp_publish_impl(INTERNAL_FUNCTION_PARAMETERS, int delayed) {
 
     size_t err_len = 0;
     int ok = w->callbacks->publish_amqp(
-        w->rust_ctx,
+        w->host_ctx,
         &req,
         w->amqp_last_error,
         sizeof(w->amqp_last_error) - 1,
@@ -2605,7 +2605,7 @@ static zend_module_entry runtime_ext_module_entry = {
     NULL,
     NULL,
     NULL,
-    "0.1.0",
+    "0.0.9",
     STANDARD_MODULE_PROPERTIES
 };
 
@@ -2674,7 +2674,7 @@ static void runtime_sapi_log_message(const char *message, int syslog_type_int) {
         w->timed_out = 1;
     }
     if (w && w->callbacks && w->callbacks->log_message && message) {
-        w->callbacks->log_message(w->rust_ctx, message, strlen(message));
+        w->callbacks->log_message(w->host_ctx, message, strlen(message));
     } else if (message) {
         fprintf(stderr, "[php] %s\n", message);
     }
@@ -2806,12 +2806,12 @@ void runtime_php_shutdown(void) {
 
 int runtime_php_run_worker(
     const char *script_path,
-    void *rust_ctx,
-    const RuntimeRustCallbacks *callbacks,
+    void *host_ctx,
+    const RuntimeHostCallbacks *callbacks,
     const RuntimeWorkerOptions *options
 ) {
 #ifndef _WIN32
-    /* Route SIGTERM/SIGINT to Tokio threads; keep POSIX timer signals unblocked */
+    /* Leave SIGTERM/SIGINT to the host threads; keep POSIX timer signals unblocked */
     {
         sigset_t mask;
         sigemptyset(&mask);
@@ -2827,14 +2827,14 @@ int runtime_php_run_worker(
 
 #ifdef ZEND_SIGNALS
     /* Prevent php_request_startup() / zend_signal_activate() from installing
-     * zend_signal_handler_defer over Tokio's SIGTERM/SIGINT handlers. */
+     * zend_signal_handler_defer over the host's SIGTERM/SIGINT handlers. */
     SIGG(reset) = false;
     SIGG(check) = false;
 #endif
 
     WorkerTls tls;
     memset(&tls, 0, sizeof(tls));
-    tls.rust_ctx = rust_ctx;
+    tls.host_ctx = host_ctx;
     tls.callbacks = callbacks;
     if (options) {
         tls.request_timeout_secs = options->request_timeout_secs;
@@ -2862,7 +2862,7 @@ int runtime_php_run_worker(
         if (php_request_startup() == FAILURE) {
             SG(request_info).path_translated = NULL;
             exit_code = -1;
-            if (callbacks->worker_stopped && callbacks->worker_stopped(rust_ctx, exit_code)) continue;
+            if (callbacks->worker_stopped && callbacks->worker_stopped(host_ctx, exit_code)) continue;
             break;
         }
 
@@ -2892,7 +2892,7 @@ int runtime_php_run_worker(
 
         if (tls.should_recycle && !tls.shutting_down) continue;
         if (tls.shutting_down) exit_code = RUNTIME_WORKER_SHUTDOWN;
-        if (!callbacks->worker_stopped || !callbacks->worker_stopped(rust_ctx, exit_code)) break;
+        if (!callbacks->worker_stopped || !callbacks->worker_stopped(host_ctx, exit_code)) break;
     }
 
     watchdog_unregister_worker(tls.watchdog_slot);

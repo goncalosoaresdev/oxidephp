@@ -6,7 +6,7 @@ declare(strict_types=1);
  * Zero-Octane Persistent Laravel RabbitMQ/AMQP Consumer Worker for OxidePHP.
  *
  * Boots the Laravel application ONCE per ZTS worker thread, handles incoming
- * RabbitMQ deliveries via Rust/Tokio (with background AMQP heartbeats, prefetch,
+ * RabbitMQ deliveries via the native AMQP host (with background AMQP heartbeats, prefetch,
  * reconnects, graceful SIGTERM drain, and Prometheus metrics), and flushes
  * per-delivery container/auth/DB/log state cleanly in a `finally` block.
  *

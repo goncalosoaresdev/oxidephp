@@ -195,7 +195,7 @@ OxidePHP works on its own. Two companion projects extend it:
 | 8.3 | 12, 13 | `php8.3` |
 | 8.2 | 12 | `php8.2` |
 
-Images are published for `amd64` and `arm64`. To pin a release, add its version, for example `php8.4-v0.0.8`.
+Images are published for `amd64` and `arm64`. To pin a release, add its version, for example `php8.4-v0.0.9`.
 
 ## Documentation
 

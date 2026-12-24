@@ -3,14 +3,14 @@
 declare(strict_types=1);
 
 /**
- * OxidePHP Laravel Fiber + Tokio Async I/O Worker (Zero Octane).
+ * OxidePHP Laravel Fiber + Async I/O Worker (Zero Octane).
  *
  * - Hydrates Illuminate\Http\Request directly in C via oxide_poll_laravel_event().
  * - Isolates Laravel's static Container & Facade root per concurrent Fiber via a
  *   reusable pool of cloned Application sandboxes (swapped on every Fiber switch).
- * - Automatically plugs a Tokio-backed reqwest HTTP/2 handler into Laravel's `Http::`
+ * - Automatically plugs a non-blocking libcurl HTTP/2 handler into Laravel's `Http::`
  *   Guzzle facade so existing `Http::get()` calls suspend Fibers transparently.
- * - Registers the `'oxide'` async Tokio Redis driver (`OXIDE_ASYNC_REDIS=true` or
+ * - Registers the `'oxide'` async Redis driver (`OXIDE_ASYNC_REDIS=true` or
  *   `REDIS_CLIENT=oxide`) and provides `oxide_async_redis()` for non-blocking Redis I/O.
  */
 
@@ -24,7 +24,7 @@ require $appDir . '/vendor/autoload.php';
 
 if (!function_exists('oxide_async_redis')) {
     /**
-     * Execute a Redis command asynchronously over Rust's pooled Tokio RESP2 client,
+     * Execute a Redis command asynchronously over the runtime's pooled RESP2 client,
      * suspending the current PHP Fiber until the reply arrives.
      *
      * @param list<scalar|\Stringable> $command
@@ -45,7 +45,7 @@ if (!function_exists('oxide_async_redis')) {
 }
 
 /**
- * Fiber-suspending Laravel Redis connection backed by Rust's pooled Tokio RESP2 client.
+ * Fiber-suspending Laravel Redis connection backed by the runtime's pooled RESP2 client.
  */
 final class RuntimeAsyncRedisConnection extends \Illuminate\Redis\Connections\Connection
 {
@@ -213,7 +213,7 @@ final class RuntimeAsyncRedisManager extends \Illuminate\Redis\RedisManager
 }
 
 /**
- * Drop-in Guzzle handler delegating outbound HTTP calls to Rust's shared Tokio reqwest pool.
+ * Drop-in Guzzle handler delegating outbound HTTP calls to the runtime's shared libcurl pool.
  */
 final class RuntimeAsyncGuzzleHandler
 {
@@ -304,7 +304,7 @@ $acquireSandbox = static function () use (&$sandboxPool, $baseApp, $sharedAsyncG
     \Illuminate\Container\Container::setInstance($sandbox);
     \Illuminate\Support\Facades\Facade::setFacadeApplication($sandbox);
 
-    // Wire Laravel's Http:: facade on this sandbox to our non-blocking Tokio reqwest pool
+    // Wire Laravel's Http:: facade on this sandbox to our non-blocking libcurl pool
     $dispatcher = $sandbox->bound(\Illuminate\Contracts\Events\Dispatcher::class)
         ? $sandbox->make(\Illuminate\Contracts\Events\Dispatcher::class)
         : null;
@@ -314,7 +314,7 @@ $acquireSandbox = static function () use (&$sandboxPool, $baseApp, $sharedAsyncG
     );
     \Illuminate\Support\Facades\Facade::clearResolvedInstance(\Illuminate\Http\Client\Factory::class);
 
-    // Wire the 'oxide' non-blocking Tokio Redis driver (opt-in via OXIDE_ASYNC_REDIS=true or REDIS_CLIENT=oxide)
+    // Wire the 'oxide' non-blocking Redis driver (opt-in via OXIDE_ASYNC_REDIS=true or REDIS_CLIENT=oxide)
     if ($sandbox->bound('config')) {
         $cfg = $sandbox->make('config');
         $redisConfig = (array) $cfg->get('database.redis', []);
@@ -464,7 +464,7 @@ $handler = static function (int $reqId, \Illuminate\Http\Request $laravelRequest
             $body = (string) $response->getContent();
         }
 
-        // Flush the HTTP response to Rust/Hyper immediately before $kernel->terminate()
+        // Flush the HTTP response to the HTTP host immediately before $kernel->terminate()
         // and sandbox cleanup so clients never wait on post-response work.
         oxide_finish_request($reqId, $status, $respHeaders, $body);
 
