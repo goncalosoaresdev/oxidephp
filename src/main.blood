@@ -99,7 +99,6 @@ pub struct RuntimeShared {
     pub aborted_waiting: std.sync.CachePadded<std.sync.Atomic<u64>>,
     pub aborted_streaming: std.sync.CachePadded<std.sync.Atomic<u64>>,
     pub active_connections: std.sync.CachePadded<std.sync.Atomic<u64>>,
-    pub latency: LatencyHistogram,
 }
 
 @inline
@@ -507,37 +506,36 @@ pub fn build_stats_json_body(st: RuntimeShared) -> str needs { PhpHost, Posix, s
     "{\"runtime\":\"oxidephp\",\"status\":\"$status_s\",\"php_version\":\"$ver\",\"total_requests\":$tot,\"edge_hits\":$edge_h,\"cache_hits\":$hits,\"cache_misses\":$misses,\"cache_entries\":$cache_len,\"compressed_responses\":$comp,\"streamed_responses\":$stream_r,\"timed_out_requests\":$timed_o,\"rejected_body_too_large\":$rej_413,\"rejected_overloaded\":$rej_over,\"rejected_shutting_down\":$rej_shut,\"rejected_headers_too_large\":$rej_hdr,\"rejected_request_timeout\":$rej_408,\"rejected_unsupported\":$rej_unsup,\"rejected_bad_request\":$rej_bad,\"rejected_connections\":$rej_conn,\"client_aborts_waiting\":$ab_wait,\"client_aborts_streaming\":$ab_stream,\"status_2xx\":$s2,\"status_3xx\":$s3,\"status_4xx\":$s4,\"status_5xx\":$s5,\"php_requests\":${ps.php_requests},\"async_io_ops\":${ps.async_io_ops},\"active_workers\":${ps.active_workers},\"busy_workers\":${ps.busy_workers},\"queue_depth\":${ps.queue_depth},\"active_connections\":$active_c,\"worker_recycles\":${ps.worker_recycles},\"worker_restarts\":${ps.worker_restarts},\"gc_runs\":${ps.gc_runs},\"php_errors\":${ps.php_errors},\"in_flight\":$infl,\"current_php_memory_bytes\":${ps.current_php_memory_bytes},\"worker_max_php_memory_bytes\":${ps.worker_max_php_memory_bytes},\"peak_php_memory_bytes\":${ps.peak_php_memory_bytes},\"log_lines_dropped\":$log_drop,\"process_rss_bytes\":$rss$aq_pub}"
 }
 
-/// Bucket bounds of the queue wait and execution histograms: OXIDE_TIME_BOUNDS_US in blood_php_host.h.
-priv const PHP_TIME_LE: [str; 17] = [
+/// Bucket bounds of all time histograms: OXIDE_TIME_BOUNDS_US in csrc/blood_php_host.h.
+priv const TIME_LE: [str; 17] = [
     "0.0001", "0.00025", "0.0005", "0.001", "0.0025", "0.005", "0.01", "0.025", "0.05",
     "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "+Inf",
 ]
+/// Numbers per histogram in PhpHost.time_stats: one plain count per bound, then the sum in microseconds.
+priv const TIME_HIST_LEN: u64 = 18u64
+/// OXIDE_TIME_HISTS
+priv const TIME_HISTS: u64 = 6u64
 
-/// Prometheus text for one histogram. `raw`: one plain count per bound, then the sum in microseconds.
-pub fn format_time_histogram(name: str, raw: [u64]) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
-    out.push_str("# TYPE $name histogram\n")
-    let total: u64 = 0u64
-    let i: u64 = 0u64
-    while i < 17u64 {
-        total += raw[i]
-        let le: str = PHP_TIME_LE[i]
-        out.push_str("${name}_bucket{le=\"$le\"} $total\n")
-        i += 1u64
-    }
-    let sum_us: u64 = raw[17u64]
-    let sum: str = format_fixed_6(sum_us / 1_000_000u64, sum_us % 1_000_000u64)
-    out.push_str("${name}_sum $sum\n${name}_count $total\n")
-    std.text.from_utf8_lossy(out.view_of())
+/// The two comment lines in front of the samples of a metric.
+pub fn metric_head(mut out: std.bytes.Bytes, name: str, kind: str, help: str) {
+    out.push_str("# HELP $name $help\n# TYPE $name $kind\n")
 }
 
-priv fn build_php_time_section(pool_handle: u64) -> str needs { PhpHost } {
-    let raw: Vec<u64> = Vec.new()
-    while raw.len() < 36u64 { raw.push(0u64) }
-    PhpHost.time_stats(pool_handle, mut raw.view_of_mut())
-    let wait: str = format_time_histogram("oxide_php_queue_wait_seconds", raw.view_of()[0u64..18u64])
-    let exec: str = format_time_histogram("oxide_php_execution_seconds", raw.view_of()[18u64..36u64])
-    "$wait$exec"
+/// Samples of one histogram. `label`: extra label such as `source="php"`, or "".
+pub fn push_time_histogram(mut out: std.bytes.Bytes, name: str, label: str, raw: [u64]) {
+    let sep: str = if label.len() > 0u64 { "," } else { "" }
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < TIME_HIST_LEN - 1u64 {
+        total += raw[i]
+        let le: str = TIME_LE[i]
+        out.push_str("${name}_bucket{$label${sep}le=\"$le\"} $total\n")
+        i += 1u64
+    }
+    let sum_us: u64 = raw[TIME_HIST_LEN - 1u64]
+    let sum: str = format_fixed_6(sum_us / 1_000_000u64, sum_us % 1_000_000u64)
+    let braces: str = if label.len() > 0u64 { "{$label}" } else { "" }
+    out.push_str("${name}_sum$braces $sum\n${name}_count$braces $total\n")
 }
 
 pub fn build_prometheus_metrics_body(st: RuntimeShared) -> str needs { PhpHost, Posix, std.sys.Fs } {
@@ -568,33 +566,124 @@ pub fn build_prometheus_metrics_body(st: RuntimeShared) -> str needs { PhpHost, 
     let up: u64 = if lc == LIFECYCLE_READY && ps.active_workers > 0u64 { 1u64 } else { 0u64 }
     let ver: str = st.php_version.clone()
 
-    let time_sec: str = build_php_time_section(st.pool_handle)
+    let times: Vec<u64> = Vec.new()
+    while times.len() < TIME_HISTS * TIME_HIST_LEN { times.push(0u64) }
+    PhpHost.time_stats(st.pool_handle, mut times.view_of_mut())
+    let tv: [u64] = times.view_of()
 
-    // Cumulative latency histogram buckets
-    let c0: u64 = st.latency.b0.load(std.sync.Ordering.Relaxed)
-    let c1: u64 = c0 + st.latency.b1.load(std.sync.Ordering.Relaxed)
-    let c2: u64 = c1 + st.latency.b2.load(std.sync.Ordering.Relaxed)
-    let c3: u64 = c2 + st.latency.b3.load(std.sync.Ordering.Relaxed)
-    let c4: u64 = c3 + st.latency.b4.load(std.sync.Ordering.Relaxed)
-    let c5: u64 = c4 + st.latency.b5.load(std.sync.Ordering.Relaxed)
-    let c6: u64 = c5 + st.latency.b6.load(std.sync.Ordering.Relaxed)
-    let c7: u64 = c6 + st.latency.b7.load(std.sync.Ordering.Relaxed)
-    let c8: u64 = c7 + st.latency.b8.load(std.sync.Ordering.Relaxed)
-    let c9: u64 = c8 + st.latency.b9.load(std.sync.Ordering.Relaxed)
-    let c10: u64 = c9 + st.latency.b10.load(std.sync.Ordering.Relaxed)
-    let c11: u64 = c10 + st.latency.b11.load(std.sync.Ordering.Relaxed)
-    let hcnt: u64 = st.latency.count.load(std.sync.Ordering.Relaxed)
-    let hsum_us: u64 = st.latency.sum_us.load(std.sync.Ordering.Relaxed)
-    let hsum_fmt: str = format_fixed_6(hsum_us / 1_000_000u64, hsum_us % 1_000_000u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384u64)
+    metric_head(mut out, "oxide_info", "gauge", "Always 1. The label has the version of the embedded PHP.")
+    out.push_str("oxide_info{php_version=\"$ver\"} 1\n")
+    metric_head(mut out, "oxide_up", "gauge", "1 when ready and at least one PHP worker is running.")
+    out.push_str("oxide_up $up\n")
+    metric_head(mut out, "oxide_requests_total", "counter", "HTTP requests received on the main listener.")
+    out.push_str("oxide_requests_total $tot\n")
+    metric_head(mut out, "oxide_http_responses_total", "counter", "HTTP responses by status class.")
+    out.push_str("oxide_http_responses_total{status_class=\"2xx\"} $s2\n")
+    out.push_str("oxide_http_responses_total{status_class=\"3xx\"} $s3\n")
+    out.push_str("oxide_http_responses_total{status_class=\"4xx\"} $s4\n")
+    out.push_str("oxide_http_responses_total{status_class=\"5xx\"} $s5\n")
+    metric_head(mut out, "oxide_in_flight_requests", "gauge", "Requests handed to PHP that are not answered yet, including queued ones.")
+    out.push_str("oxide_in_flight_requests $infl\n")
+    metric_head(mut out, "oxide_active_connections", "gauge", "Open client connections.")
+    out.push_str("oxide_active_connections $active_c\n")
+    metric_head(mut out, "oxide_edge_hits_total", "counter", "Responses served without PHP: static files, cache hits and stats.")
+    out.push_str("oxide_edge_hits_total $edge_h\n")
+    metric_head(mut out, "oxide_cache_hits_total", "counter", "Requests answered from the edge cache.")
+    out.push_str("oxide_cache_hits_total $hits\n")
+    metric_head(mut out, "oxide_cache_misses_total", "counter", "PHP responses that were stored in the edge cache.")
+    out.push_str("oxide_cache_misses_total $misses\n")
+    metric_head(mut out, "oxide_compressed_responses_total", "counter", "Responses compressed with gzip or zstd.")
+    out.push_str("oxide_compressed_responses_total $comp\n")
+    metric_head(mut out, "oxide_streamed_responses_total", "counter", "Responses streamed by PHP.")
+    out.push_str("oxide_streamed_responses_total $stream_r\n")
+    metric_head(mut out, "oxide_timed_out_requests_total", "counter", "Requests ended by OXIDE_REQUEST_TIMEOUT.")
+    out.push_str("oxide_timed_out_requests_total $timed_o\n")
+    metric_head(mut out, "oxide_rejected_body_too_large_total", "counter", "Same as oxide_rejected_requests_total{reason=body_too_large}. Kept for existing dashboards.")
+    out.push_str("oxide_rejected_body_too_large_total $rej_413\n")
+    metric_head(mut out, "oxide_rejected_requests_total", "counter", "Requests answered with an error without reaching PHP.")
+    out.push_str("oxide_rejected_requests_total{reason=\"overloaded\"} $rej_over\n")
+    out.push_str("oxide_rejected_requests_total{reason=\"shutting_down\"} $rej_shut\n")
+    out.push_str("oxide_rejected_requests_total{reason=\"body_too_large\"} $rej_413\n")
+    out.push_str("oxide_rejected_requests_total{reason=\"headers_too_large\"} $rej_hdr\n")
+    out.push_str("oxide_rejected_requests_total{reason=\"request_timeout\"} $rej_408\n")
+    out.push_str("oxide_rejected_requests_total{reason=\"unsupported\"} $rej_unsup\n")
+    out.push_str("oxide_rejected_requests_total{reason=\"bad_request\"} $rej_bad\n")
+    metric_head(mut out, "oxide_rejected_connections_total", "counter", "Connections closed because of OXIDE_MAX_CONNECTIONS.")
+    out.push_str("oxide_rejected_connections_total $rej_conn\n")
+    metric_head(mut out, "oxide_client_aborts_total", "counter", "Clients that disconnected before the response was complete.")
+    out.push_str("oxide_client_aborts_total{phase=\"waiting\"} $ab_wait\n")
+    out.push_str("oxide_client_aborts_total{phase=\"streaming\"} $ab_stream\n")
+    metric_head(mut out, "oxide_php_workers_active", "gauge", "PHP workers that are running.")
+    out.push_str("oxide_php_workers_active ${ps.active_workers}\n")
+    metric_head(mut out, "oxide_php_workers_busy", "gauge", "PHP workers that have at least one request or message to work on.")
+    out.push_str("oxide_php_workers_busy ${ps.busy_workers}\n")
+    metric_head(mut out, "oxide_php_queue_depth", "gauge", "Requests waiting for a PHP worker.")
+    out.push_str("oxide_php_queue_depth ${ps.queue_depth}\n")
+    metric_head(mut out, "oxide_php_requests_total", "counter", "Requests and messages completed by PHP.")
+    out.push_str("oxide_php_requests_total ${ps.php_requests}\n")
+    metric_head(mut out, "oxide_php_errors_total", "counter", "Uncaught exceptions and fatal errors in PHP.")
+    out.push_str("oxide_php_errors_total ${ps.php_errors}\n")
+    metric_head(mut out, "oxide_php_async_io_ops_total", "counter", "Non-blocking I/O operations started by Fibers.")
+    out.push_str("oxide_php_async_io_ops_total ${ps.async_io_ops}\n")
+    metric_head(mut out, "oxide_php_worker_recycles_total", "counter", "Planned worker restarts (OXIDE_MAX_REQUESTS, OXIDE_MAX_MEMORY_MB).")
+    out.push_str("oxide_php_worker_recycles_total ${ps.worker_recycles}\n")
+    metric_head(mut out, "oxide_php_worker_restarts_total", "counter", "Worker restarts after a crash or a failed boot.")
+    out.push_str("oxide_php_worker_restarts_total ${ps.worker_restarts}\n")
+    metric_head(mut out, "oxide_php_gc_runs_total", "counter", "Garbage collections started by the runtime.")
+    out.push_str("oxide_php_gc_runs_total ${ps.gc_runs}\n")
+    metric_head(mut out, "oxide_php_memory_bytes", "gauge", "Memory used by PHP in all workers.")
+    out.push_str("oxide_php_memory_bytes ${ps.current_php_memory_bytes}\n")
+    metric_head(mut out, "oxide_php_worker_max_memory_bytes", "gauge", "Memory used by the largest PHP worker.")
+    out.push_str("oxide_php_worker_max_memory_bytes ${ps.worker_max_php_memory_bytes}\n")
+    metric_head(mut out, "oxide_php_peak_memory_bytes", "gauge", "Highest memory use of one PHP worker so far.")
+    out.push_str("oxide_php_peak_memory_bytes ${ps.peak_php_memory_bytes}\n")
+    metric_head(mut out, "oxide_process_resident_memory_bytes", "gauge", "Resident memory of the whole process.")
+    out.push_str("oxide_process_resident_memory_bytes $rss\n")
+    metric_head(mut out, "oxide_process_rss_bytes", "gauge", "Same as oxide_process_resident_memory_bytes. Kept for existing dashboards.")
+    out.push_str("oxide_process_rss_bytes $rss\n")
+    metric_head(mut out, "oxide_log_lines_dropped_total", "counter", "Log lines lost because stderr was read too slowly.")
+    out.push_str("oxide_log_lines_dropped_total $log_drop\n")
 
-    let amqp_sec: str = if st.mode == MODE_AMQP || st.amqp_enabled {
-        let aq: AmqpStatsSnapshot = php_read_amqp_stats(st.pool_handle)
-        "# TYPE oxide_amqp_connected gauge\noxide_amqp_connected ${aq.connected}\n# TYPE oxide_amqp_messages_received_total counter\noxide_amqp_messages_received_total ${aq.received}\n# TYPE oxide_amqp_messages_handled_total counter\noxide_amqp_messages_handled_total{outcome=\"ack\"} ${aq.acked}\noxide_amqp_messages_handled_total{outcome=\"nack\"} ${aq.nacked}\noxide_amqp_messages_handled_total{outcome=\"requeue\"} ${aq.requeued}\noxide_amqp_messages_handled_total{outcome=\"reject\"} ${aq.rejected}\noxide_amqp_messages_handled_total{outcome=\"error\"} ${aq.errors}\noxide_amqp_messages_handled_total{outcome=\"timeout\"} ${aq.timeouts}\noxide_amqp_messages_handled_total{outcome=\"poison_pill\"} ${aq.poison_pills}\n# TYPE oxide_amqp_reconnects_total counter\noxide_amqp_reconnects_total ${aq.reconnects}\n# TYPE oxide_amqp_ack_errors_total counter\noxide_amqp_ack_errors_total ${aq.ack_errors}\n# TYPE oxide_amqp_in_flight gauge\noxide_amqp_in_flight ${aq.in_flight}\n# TYPE oxide_amqp_published_total counter\noxide_amqp_published_total ${aq.published}\n# TYPE oxide_amqp_publish_errors_total counter\noxide_amqp_publish_errors_total ${aq.publish_errors}\n"
-    } else {
-        ""
+    metric_head(mut out, "oxide_request_duration_seconds", "histogram", "Time from receiving a request until its response headers are ready, by who answered it.")
+    push_time_histogram(mut out, "oxide_request_duration_seconds", "source=\"php\"", tv[54u64..72u64])
+    push_time_histogram(mut out, "oxide_request_duration_seconds", "source=\"cache\"", tv[72u64..90u64])
+    push_time_histogram(mut out, "oxide_request_duration_seconds", "source=\"static\"", tv[90u64..108u64])
+    metric_head(mut out, "oxide_php_queue_wait_seconds", "histogram", "Time requests waited for a free PHP worker.")
+    push_time_histogram(mut out, "oxide_php_queue_wait_seconds", "", tv[0u64..18u64])
+    metric_head(mut out, "oxide_php_execution_seconds", "histogram", "Time PHP worked on a request.")
+    push_time_histogram(mut out, "oxide_php_execution_seconds", "", tv[18u64..36u64])
+
+    if st.mode == MODE_AMQP {
+        metric_head(mut out, "oxide_amqp_processing_seconds", "histogram", "Time PHP worked on a message.")
+        push_time_histogram(mut out, "oxide_amqp_processing_seconds", "", tv[36u64..54u64])
     }
-
-    "# TYPE oxide_info gauge\noxide_info{php_version=\"$ver\"} 1\n# TYPE oxide_up gauge\noxide_up $up\n# TYPE oxide_requests_total counter\noxide_requests_total $tot\n# TYPE oxide_http_responses_total counter\noxide_http_responses_total{status_class=\"2xx\"} $s2\noxide_http_responses_total{status_class=\"3xx\"} $s3\noxide_http_responses_total{status_class=\"4xx\"} $s4\noxide_http_responses_total{status_class=\"5xx\"} $s5\n# TYPE oxide_request_duration_seconds histogram\noxide_request_duration_seconds_bucket{le=\"0.001\"} $c0\noxide_request_duration_seconds_bucket{le=\"0.005\"} $c1\noxide_request_duration_seconds_bucket{le=\"0.01\"} $c2\noxide_request_duration_seconds_bucket{le=\"0.025\"} $c3\noxide_request_duration_seconds_bucket{le=\"0.05\"} $c4\noxide_request_duration_seconds_bucket{le=\"0.1\"} $c5\noxide_request_duration_seconds_bucket{le=\"0.25\"} $c6\noxide_request_duration_seconds_bucket{le=\"0.5\"} $c7\noxide_request_duration_seconds_bucket{le=\"1\"} $c8\noxide_request_duration_seconds_bucket{le=\"2.5\"} $c9\noxide_request_duration_seconds_bucket{le=\"5\"} $c10\noxide_request_duration_seconds_bucket{le=\"10\"} $c11\noxide_request_duration_seconds_bucket{le=\"+Inf\"} $hcnt\noxide_request_duration_seconds_sum $hsum_fmt\noxide_request_duration_seconds_count $hcnt\n# TYPE oxide_in_flight_requests gauge\noxide_in_flight_requests $infl\n# TYPE oxide_active_connections gauge\noxide_active_connections $active_c\n# TYPE oxide_edge_hits_total counter\noxide_edge_hits_total $edge_h\n# TYPE oxide_cache_hits_total counter\noxide_cache_hits_total $hits\n# TYPE oxide_cache_misses_total counter\noxide_cache_misses_total $misses\n# TYPE oxide_compressed_responses_total counter\noxide_compressed_responses_total $comp\n# TYPE oxide_streamed_responses_total counter\noxide_streamed_responses_total $stream_r\n# TYPE oxide_timed_out_requests_total counter\noxide_timed_out_requests_total $timed_o\n# TYPE oxide_rejected_body_too_large_total counter\noxide_rejected_body_too_large_total $rej_413\n# TYPE oxide_rejected_requests_total counter\noxide_rejected_requests_total{reason=\"overloaded\"} $rej_over\noxide_rejected_requests_total{reason=\"shutting_down\"} $rej_shut\noxide_rejected_requests_total{reason=\"body_too_large\"} $rej_413\noxide_rejected_requests_total{reason=\"headers_too_large\"} $rej_hdr\noxide_rejected_requests_total{reason=\"request_timeout\"} $rej_408\noxide_rejected_requests_total{reason=\"unsupported\"} $rej_unsup\noxide_rejected_requests_total{reason=\"bad_request\"} $rej_bad\n# TYPE oxide_rejected_connections_total counter\noxide_rejected_connections_total $rej_conn\n# TYPE oxide_client_aborts_total counter\noxide_client_aborts_total{phase=\"waiting\"} $ab_wait\noxide_client_aborts_total{phase=\"streaming\"} $ab_stream\n# TYPE oxide_php_workers_active gauge\noxide_php_workers_active ${ps.active_workers}\n# TYPE oxide_php_workers_busy gauge\noxide_php_workers_busy ${ps.busy_workers}\n# TYPE oxide_php_queue_depth gauge\noxide_php_queue_depth ${ps.queue_depth}\n# TYPE oxide_php_requests_total counter\noxide_php_requests_total ${ps.php_requests}\n# TYPE oxide_php_errors_total counter\noxide_php_errors_total ${ps.php_errors}\n# TYPE oxide_php_async_io_ops_total counter\noxide_php_async_io_ops_total ${ps.async_io_ops}\n# TYPE oxide_php_worker_recycles_total counter\noxide_php_worker_recycles_total ${ps.worker_recycles}\n# TYPE oxide_php_worker_restarts_total counter\noxide_php_worker_restarts_total ${ps.worker_restarts}\n# TYPE oxide_php_gc_runs_total counter\noxide_php_gc_runs_total ${ps.gc_runs}\n# TYPE oxide_php_memory_bytes gauge\noxide_php_memory_bytes ${ps.current_php_memory_bytes}\n# TYPE oxide_php_worker_max_memory_bytes gauge\noxide_php_worker_max_memory_bytes ${ps.worker_max_php_memory_bytes}\n# TYPE oxide_php_peak_memory_bytes gauge\noxide_php_peak_memory_bytes ${ps.peak_php_memory_bytes}\n# TYPE oxide_process_resident_memory_bytes gauge\noxide_process_resident_memory_bytes $rss\n# TYPE oxide_process_rss_bytes gauge\noxide_process_rss_bytes $rss\n# TYPE oxide_log_lines_dropped_total counter\noxide_log_lines_dropped_total $log_drop\n$time_sec$amqp_sec"
+    if st.mode == MODE_AMQP || st.amqp_enabled {
+        let aq: AmqpStatsSnapshot = php_read_amqp_stats(st.pool_handle)
+        metric_head(mut out, "oxide_amqp_connected", "gauge", "1 when the consumer is connected to the broker.")
+        out.push_str("oxide_amqp_connected ${aq.connected}\n")
+        metric_head(mut out, "oxide_amqp_messages_received_total", "counter", "Messages received from the broker.")
+        out.push_str("oxide_amqp_messages_received_total ${aq.received}\n")
+        metric_head(mut out, "oxide_amqp_messages_handled_total", "counter", "Settled messages by outcome.")
+        out.push_str("oxide_amqp_messages_handled_total{outcome=\"ack\"} ${aq.acked}\n")
+        out.push_str("oxide_amqp_messages_handled_total{outcome=\"nack\"} ${aq.nacked}\n")
+        out.push_str("oxide_amqp_messages_handled_total{outcome=\"requeue\"} ${aq.requeued}\n")
+        out.push_str("oxide_amqp_messages_handled_total{outcome=\"reject\"} ${aq.rejected}\n")
+        out.push_str("oxide_amqp_messages_handled_total{outcome=\"error\"} ${aq.errors}\n")
+        out.push_str("oxide_amqp_messages_handled_total{outcome=\"timeout\"} ${aq.timeouts}\n")
+        out.push_str("oxide_amqp_messages_handled_total{outcome=\"poison_pill\"} ${aq.poison_pills}\n")
+        metric_head(mut out, "oxide_amqp_reconnects_total", "counter", "Reconnects of the consumer.")
+        out.push_str("oxide_amqp_reconnects_total ${aq.reconnects}\n")
+        metric_head(mut out, "oxide_amqp_ack_errors_total", "counter", "Messages whose acknowledgement could not be sent.")
+        out.push_str("oxide_amqp_ack_errors_total ${aq.ack_errors}\n")
+        metric_head(mut out, "oxide_amqp_in_flight", "gauge", "Messages received but not settled yet.")
+        out.push_str("oxide_amqp_in_flight ${aq.in_flight}\n")
+        metric_head(mut out, "oxide_amqp_published_total", "counter", "Messages published by PHP.")
+        out.push_str("oxide_amqp_published_total ${aq.published}\n")
+        metric_head(mut out, "oxide_amqp_publish_errors_total", "counter", "Messages that could not be published.")
+        out.push_str("oxide_amqp_publish_errors_total ${aq.publish_errors}\n")
+    }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 priv layer AdminExchange(shared: std.sync.Shared<RuntimeShared>): http.Exchange needs { PhpHost, Posix, std.sys.Fs } {
@@ -883,7 +972,6 @@ pub fn main() -> u8 needs { std.sys.Host } {
             aborted_waiting: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
             aborted_streaming: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
             active_connections: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
-            latency: new_latency_histogram(),
         })
         defer release_shared(move shared)
 

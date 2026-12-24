@@ -84,6 +84,7 @@ pub shareable extern service PhpHost {
     ) = "oxide_blood_php_take_cache_job";
     fn in_flight(pool_handle: u64) -> u64 = "oxide_blood_php_in_flight";
     fn stats(pool_handle: u64, mut out_stats: [u64]) = "oxide_blood_php_stats";
+    fn observe_http(pool_handle: u64, shard_idx: u32, source: u32, from_ns: u64, to_ns: u64) = "oxide_blood_php_observe_http";
     fn time_stats(pool_handle: u64, mut out_stats: [u64]) = "oxide_blood_php_time_stats";
     fn init_amqp_publisher(
         pool_handle: u64,
@@ -122,6 +123,11 @@ pub shareable extern service PhpHost {
     fn begin_shutdown(pool_handle: u64) = "oxide_blood_php_begin_shutdown";
     fn destroy(pool_handle: u64) = "oxide_blood_php_destroy";
 }
+
+/// Who answered an HTTP request: OXIDE_SRC_* in csrc/blood_php_host.h
+pub const TIME_SRC_PHP: u32 = 0u32
+pub const TIME_SRC_CACHE: u32 = 1u32
+pub const TIME_SRC_STATIC: u32 = 2u32
 
 @derive(Copy)
 pub struct PhpPoolStats {

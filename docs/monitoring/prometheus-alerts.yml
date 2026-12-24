@@ -1,0 +1,64 @@
+# Example alerts for OxidePHP. Adjust the thresholds to your application.
+# An instance that cannot be scraped at all has no oxide_* metrics: alert on Prometheus' own `up == 0` too.
+groups:
+  - name: oxidephp
+    rules:
+      - alert: OxideNotReady
+        expr: oxide_up == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }} is not ready or has no running PHP worker"
+
+      - alert: OxideHighErrorRate
+        expr: |
+          sum by (job) (rate(oxide_http_responses_total{status_class="5xx"}[5m]))
+            / sum by (job) (rate(oxide_http_responses_total[5m])) > 0.05
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.job }}: {{ $value | humanizePercentage }} of the responses are 5xx"
+
+      - alert: OxideRequestsWaitForWorkers
+        expr: |
+          histogram_quantile(0.95, sum by (job, le) (rate(oxide_php_queue_wait_seconds_bucket[5m]))) > 0.5
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.job }}: requests wait {{ $value | humanizeDuration }} for a PHP worker (p95)"
+
+      - alert: OxideOverloaded
+        expr: sum by (job) (rate(oxide_rejected_requests_total{reason="overloaded"}[5m])) > 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.job }} rejects requests with 503 because the PHP queue is full"
+
+      - alert: OxideWorkersCrash
+        expr: increase(oxide_php_worker_restarts_total[10m]) > 3
+        labels: { severity: warning }
+        annotations:
+          summary: "PHP workers on {{ $labels.instance }} keep crashing. See the PHP errors in its log"
+
+      - alert: OxideLogLinesDropped
+        expr: increase(oxide_log_lines_dropped_total[10m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} loses log lines because its stderr is read too slowly"
+
+      # Containers that only publish have no consumer connection, so look at consumers only
+      - alert: OxideConsumerDisconnected
+        expr: oxide_amqp_connected == 0 and on (job, instance) oxide_amqp_processing_seconds_count
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }} is not connected to RabbitMQ"
+
+      - alert: OxideMessagesFail
+        expr: |
+          sum by (job) (rate(oxide_amqp_messages_handled_total{outcome=~"error|timeout|poison_pill"}[10m]))
+            / sum by (job) (rate(oxide_amqp_messages_handled_total[10m])) > 0.05
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.job }}: {{ $value | humanizePercentage }} of the messages fail"

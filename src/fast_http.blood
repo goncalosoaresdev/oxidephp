@@ -645,8 +645,11 @@ priv fn slot_client_ip(opts: ShardOpts, slot: FastConn, raw_hdrs: [u8]) -> str {
     resolve_client_ip(opts.trusted_proxies, slot.peer_ip.clone(), xff_s)
 }
 
-/// Access log for a response served without PHP (static file, edge cache, stats).
-priv fn log_edge_response(
+/// Latency and access log for a static file or an edge cache hit (`source`: TIME_SRC_*).
+priv fn record_edge_response(
+    pool_handle: u64,
+    shard_idx: u32,
+    source: u32,
     opts: ShardOpts,
     slot: FastConn,
     raw_hdrs: [u8],
@@ -655,8 +658,9 @@ priv fn log_edge_response(
     status: u16,
     start_ns: u64,
 ) needs { PhpHost, std.sys.Clock } {
-    if !access_log_wants(opts.access_log, status) { return }
     let end_ns: u64 = std.sys.Clock.now()
+    PhpHost.observe_http(pool_handle, shard_idx, source, start_ns, end_ns)
+    if !access_log_wants(opts.access_log, status) { return }
     let lat_us: u64 = if end_ns > start_ns { (end_ns - start_ns) / 1000u64 } else { 0u64 }
     emit_access_log(opts.access_log, opts.log_format, method_name(method), std.text.from_utf8_lossy(path_b), status, lat_us, slot_client_ip(opts, slot, raw_hdrs), client_request_id(raw_hdrs), client_trace_id(raw_hdrs))
 }
@@ -929,7 +933,7 @@ priv fn dispatch_parsed_request(
             record_shard_status(st, shard_idx, 200u16)
             build_stats_json_body(st)
         })
-        log_edge_response(opts, slot, span_slice(rx_req, head.headers), head.method, path_b, 200u16, now_ns)
+        record_edge_response(pool_handle, shard_idx, TIME_SRC_STATIC, opts, slot, span_slice(rx_req, head.headers), head.method, path_b, 200u16, now_ns)
         let (w, _, _) = format_wire_response_vec(200u16, "application/json", "", std.bytes.of_str(stats_json).view_of(), date_37, !keep_alive, head.method == http.Method.Head)
         return send_wire_direct(mut poller, mut slot, slot_idx, w.view_of(), !keep_alive, now_ms, idle_ms, write_ms)
     }
@@ -972,7 +976,7 @@ priv fn dispatch_parsed_request(
                 let _ = st.edge_hits.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
                 record_shard_status(st, shard_idx, st_code)
             })
-            log_edge_response(opts, slot, raw_hdrs, head.method, path_b, st_code, now_ns)
+            record_edge_response(pool_handle, shard_idx, TIME_SRC_STATIC, opts, slot, raw_hdrs, head.method, path_b, st_code, now_ns)
             if reply.file_fd < 0i32 {
                 return send_wire_direct(mut poller, mut slot, slot_idx, reply.wire.view_of(), !keep_alive, now_ms, idle_ms, write_ms)
             }
@@ -1024,7 +1028,7 @@ priv fn dispatch_parsed_request(
             write_ms,
         )
         if hit {
-            log_edge_response(opts, slot, raw_hdrs, head.method, path_b, 200u16, now_ns)
+            record_edge_response(pool_handle, shard_idx, TIME_SRC_CACHE, opts, slot, raw_hdrs, head.method, path_b, 200u16, now_ns)
             return closed
         }
         // Only a GET may fill the cache: a HEAD response has no body to store
@@ -1366,7 +1370,7 @@ priv fn process_slot_rx(
 /// Metrics + latency + access log for one PHP response (for a stream: when its headers are ready).
 @overflow(wrap)
 priv fn record_php_response(
-    mut hbatch: HistogramBatch,
+    pool_handle: u64,
     slot: FastConn,
     shard_idx: u32,
     shared: std.sync.Shared<RuntimeShared>,
@@ -1377,7 +1381,7 @@ priv fn record_php_response(
     now_ns: u64,
 ) needs { PhpHost } {
     let lat_us: u64 = if now_ns > slot.req_start_ns { (now_ns - slot.req_start_ns) / 1000u64 } else { 0u64 }
-    histogram_batch_observe(mut hbatch, lat_us)
+    PhpHost.observe_http(pool_handle, shard_idx, TIME_SRC_PHP, slot.req_start_ns, now_ns)
     std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| {
         record_shard_status(st, shard_idx, resp_status)
         if is_stream { let _ = st.streamed_responses.value.fetch_add(1u64, std.sync.Ordering.Relaxed) }
@@ -1424,7 +1428,7 @@ priv fn resume_slot_rx(
     )
 }
 
-/// Unified completion helper: records shard metrics + batched latency + access log, writes
+/// Unified completion helper: records shard metrics + latency + access log, writes
 /// formatted wire response, and resumes pipelined RX if bytes are already buffered.
 @overflow(wrap)
 priv fn complete_php_slot(
@@ -1456,9 +1460,8 @@ priv fn complete_php_slot(
     write_ms: u64,
     req_timeout_ms: u64,
     mut req_seq: u64,
-    mut hbatch: HistogramBatch,
 ) -> bool needs { PhpHost, Posix, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
-    record_php_response(mut hbatch, slot, shard_idx, shared, opts, resp_status, is_stream, timed_out, now_ns)
+    record_php_response(pool_handle, slot, shard_idx, shared, opts, resp_status, is_stream, timed_out, now_ns)
     let should_close: bool = send_wire_direct(mut poller, mut slot, sidx, wire_bytes, close_after, now_ms, idle_ms, write_ms)
     if should_close {
         return true
@@ -1504,7 +1507,6 @@ priv fn drain_fast_php_completions(
         return 0u64
     }
     let force_close: i32 = if draining { 1i32 } else { 0i32 }
-    let hbatch: HistogramBatch = new_histogram_batch()
     let total: u64 = 0u64
     while total < 256u64 {
         let count: u64 = PhpHost.poll_wire_batch(
@@ -1549,7 +1551,7 @@ priv fn drain_fast_php_completions(
                     if first {
                         slots[sidx_u64].state = CONN_STREAMING
                         slots[sidx_u64].stream_job = deferred_job
-                        record_php_response(mut hbatch, slots[sidx_u64], shard_idx, shared, opts, resp_status, true, timed_out, done_ns)
+                        record_php_response(pool_handle, slots[sidx_u64], shard_idx, shared, opts, resp_status, true, timed_out, done_ns)
                     } else if timed_out {
                         std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| { let _ = st.timed_out_requests.value.fetch_add(1u64, std.sync.Ordering.Relaxed) })
                     }
@@ -1627,7 +1629,7 @@ priv fn drain_fast_php_completions(
                         cache_prefixes, mut l1, conn_limits, max_body, miss_wire.view_of(),
                         resp_status, is_stream, timed_out, close_after, date_37,
                         healthz_ok_wire, healthz_starting_wire, healthz_draining_wire, overloaded_wire,
-                        now_ms, done_ns, draining, idle_ms, write_ms, req_timeout_ms, mut req_seq, mut hbatch,
+                        now_ms, done_ns, draining, idle_ms, write_ms, req_timeout_ms, mut req_seq,
                     ) {
                         close_fast_slot(mut poller, mut slots[sidx_u64], sidx, mut free_slots, mut open_count)
                         std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| { let _ = st.active_connections.value.fetch_sub(1u64, std.sync.Ordering.Relaxed) })
@@ -1650,7 +1652,7 @@ priv fn drain_fast_php_completions(
                         cache_prefixes, mut l1, conn_limits, max_body, big.view_of()[0u64..actual],
                         resp_status, is_stream, timed_out, close_after, date_37,
                         healthz_ok_wire, healthz_starting_wire, healthz_draining_wire, overloaded_wire,
-                        now_ms, done_ns, draining, idle_ms, write_ms, req_timeout_ms, mut req_seq, mut hbatch,
+                        now_ms, done_ns, draining, idle_ms, write_ms, req_timeout_ms, mut req_seq,
                     ) {
                         close_fast_slot(mut poller, mut slots[sidx_u64], sidx, mut free_slots, mut open_count)
                         std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| { let _ = st.active_connections.value.fetch_sub(1u64, std.sync.Ordering.Relaxed) })
@@ -1662,7 +1664,7 @@ priv fn drain_fast_php_completions(
                     cache_prefixes, mut l1, conn_limits, max_body, wire_v[wire_off..(wire_off + wire_len)],
                     resp_status, is_stream, timed_out, close_after, date_37,
                     healthz_ok_wire, healthz_starting_wire, healthz_draining_wire, overloaded_wire,
-                    now_ms, done_ns, draining, idle_ms, write_ms, req_timeout_ms, mut req_seq, mut hbatch,
+                    now_ms, done_ns, draining, idle_ms, write_ms, req_timeout_ms, mut req_seq,
                 ) {
                     close_fast_slot(mut poller, mut slots[sidx_u64], sidx, mut free_slots, mut open_count)
                     std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| { let _ = st.active_connections.value.fetch_sub(1u64, std.sync.Ordering.Relaxed) })
@@ -1672,11 +1674,6 @@ priv fn drain_fast_php_completions(
         }
         total += count
         if count < WIRE_BATCH_MAX { break }
-    }
-    if hbatch.count > 0u64 {
-        std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| {
-            histogram_flush_batch(st.latency, hbatch)
-        })
     }
     total
 }
@@ -1892,9 +1889,7 @@ pub fn run_fast_http_shard(
                         let was_php: bool = slots[si].state == CONN_WAITING_PHP
                         let was_rx_timeout: bool = timed_out && slots[si].state == CONN_READING && slots[si].rx_phase != RX_IDLE
                         if timed_out && was_php {
-                            let hb: HistogramBatch = new_histogram_batch()
-                            record_php_response(mut hb, slots[si], shard_idx, shared, opts, 504u16, false, true, now_ns)
-                            std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| { histogram_flush_batch(st.latency, hb) })
+                            record_php_response(pool_handle, slots[si], shard_idx, shared, opts, 504u16, false, true, now_ns)
                             let w504: Vec<u8> = format_simple_error_wire(504u16, "Gateway Timeout", "{\"error\":\"gateway_timeout\"}", "", date_37)
                             let _ = send_wire_direct(mut poller, mut slots[si], si.to_u32(), w504.view_of(), true, now_ms, idle_ms, write_ms)
                         } else if was_rx_timeout {

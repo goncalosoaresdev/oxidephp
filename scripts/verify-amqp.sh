@@ -375,6 +375,9 @@ assert_contains "${stats_after}" '"ack_errors":0' "zero ack errors"
 metrics_after="$(curl_net "http://amqp-consumer:9090/metrics")"
 assert_contains "${metrics_after}" 'oxide_amqp_messages_handled_total{outcome="ack"} 4' "prometheus ack counter"
 assert_contains "${metrics_after}" 'oxide_amqp_messages_handled_total{outcome="timeout"} 1' "prometheus timeout counter"
+# 7 messages, one of them handled twice. One took 3.2 s, and one ran into the 5 s timeout
+assert_contains "${metrics_after}" 'oxide_amqp_processing_seconds_count 8' "prometheus processing time"
+assert_contains "${metrics_after}" 'oxide_amqp_processing_seconds_bucket{le="2.5"} 6' "prometheus processing time of slow messages"
 assert_contains "${metrics_after}" 'oxide_amqp_published_total 4' "prometheus consumer published counter"
 
 # Pop messages from events.dlq (expect 3: nack 102, throw 104, timeout 106)
