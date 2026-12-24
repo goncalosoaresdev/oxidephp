@@ -50,7 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Embedded PGO-optimized ZTS `libphp` HTTP & RabbitMQ/AMQP runtime.
 - Multi-version support for PHP `8.2`, `8.3`, `8.4`, `8.5`, and `8.6`, and Laravel `12.x` / `13.x`.
 - Bundled production PHP extensions: `pdo_mysql`, `mysqli`, `pdo_sqlite`, `redis` (`phpredis`), `sodium` (+ Argon2id), `zip`, `soap`, `intl`, `exif`, `sockets`, and `Zend OPcache`.
-- Zero-Octane persistent Laravel workers (`php/laravel-worker.php`, `php/laravel-async-worker.php`, `php/laravel-amqp-worker.php`).
+- Persistent Laravel workers (`php/laravel-worker.php`, `php/laravel-async-worker.php`, `php/laravel-amqp-worker.php`).
 - Native `multipart/form-data` upload parsing (with `SG(rfc1867_uploaded_files)` registration and automatic temp-file cleanup), nested query/POST array hydration, and streaming `BinaryFileResponse` / `StreamedResponse` downloads.
 - Production hardening: non-root `oxide` user, RFC-9112 smuggling rejection, CRLF response header sanitization, connection/body/header limits (`413`, `408`, `504`), zero-syscall atomic per-request timeout watchdog, RFC-safe Host-partitioned edge cache with `zstd`/`gzip` compression, hardened static file server, isolated admin stats & Prometheus listener, fail-fast startup barrier, and graceful `SIGTERM` connection draining.
 - Drop-in Docker & Docker Compose templates for Laravel applications (`docker/Dockerfile.laravel-app.example`, `docker/docker-compose.laravel.example.yml`).
