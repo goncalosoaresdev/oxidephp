@@ -427,7 +427,7 @@ verify_laravel_combo() {
 
     wait_ready matrix-test-app "http://matrix-test-app:8080/api/laravel/json"
 
-    local ljson lcache1 lcache2 lstats
+    local ljson lcache1 lcache2 lstats lctx
     ljson="$(curl_net "http://matrix-test-app:8080/api/laravel/json")"
     assert_contains "${ljson}" '"framework":"laravel"' "Laravel ${laravel_ver}/PHP ${php_ver} json"
     assert_contains "${ljson}" "\"version\":\"${laravel_ver}." "Laravel ${laravel_ver}/PHP ${php_ver} version"
@@ -440,6 +440,12 @@ verify_laravel_combo() {
 
     lstats="$(curl_net "http://matrix-test-app:9090/_oxide/stats")"
     assert_contains "${lstats}" "\"php_version\":\"${php_ver}." "Laravel ${laravel_ver}/PHP ${php_ver} stats"
+
+    lctx="$(docker exec matrix-curl sh -c 'for i in $(seq 1 24); do curl -sS "http://matrix-test-app:8080/api/laravel/context?user=u$i" & done; wait')"
+    if [[ "$(grep -o isolated <<<"${lctx}" | wc -l | tr -d ' ')" != 24 || "${lctx}" == *leaked* ]]; then
+        echo "ASSERTION FAILED (Laravel ${laravel_ver}/PHP ${php_ver} sync Context isolation): ${lctx}"
+        return 1
+    fi
 
     assert_no_php_errors matrix-test-app "Laravel ${laravel_ver} / PHP ${php_ver} sync worker"
     docker rm -f matrix-test-app >/dev/null
@@ -463,6 +469,12 @@ verify_laravel_combo() {
     assert_contains "${laio}" '"name":"Alice"' "Laravel ${laravel_ver}/PHP ${php_ver} async Http::get()"
     assert_contains "${laio}" "\"version\":\"${laravel_ver}." "Laravel ${laravel_ver}/PHP ${php_ver} async version"
     assert_contains "${laio}" "\"php_version\":\"${php_ver}." "Laravel ${laravel_ver}/PHP ${php_ver} async php_version"
+
+    lctx="$(docker exec matrix-curl sh -c 'for i in $(seq 1 24); do curl -sS "http://matrix-test-app:8080/api/laravel/context?user=u$i" & done; wait')"
+    if [[ "$(grep -o isolated <<<"${lctx}" | wc -l | tr -d ' ')" != 24 || "${lctx}" == *leaked* ]]; then
+        echo "ASSERTION FAILED (Laravel ${laravel_ver}/PHP ${php_ver} async Context isolation): ${lctx}"
+        return 1
+    fi
 
     assert_no_php_errors matrix-test-app "Laravel ${laravel_ver} / PHP ${php_ver} async worker"
     docker rm -f matrix-test-app >/dev/null

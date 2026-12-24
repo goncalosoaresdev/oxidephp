@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Overload is logged: one summary line per second at the default `OXIDE_ACCESS_LOG=errors`, one line per request with `all`.
 
 ### Fixed
+- **Laravel: `Context` data no longer leaks into later requests.** The `Context` facade, and facades of an application's own scoped bindings, kept the object of an earlier request or message in all three Laravel workers.
 - **Metrics add up.** Every request is now counted under exactly one response status or as a client abort. Existing dashboards can shift: health checks now count as responses, and requests rejected with `400`, `408`, `413` or `431` now count as requests.
 - `oxide_timed_out_requests_total` no longer counts a `504` that the application returned itself.
 - `php_errors` in `/_oxide/stats` was always `0`.

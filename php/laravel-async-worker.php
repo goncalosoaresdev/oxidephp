@@ -356,11 +356,22 @@ if (is_string($flushHookPath) && $flushHookPath !== '') {
     $customFlushHook = $loadedHook;
 }
 
-$activateSandbox = static function (\Illuminate\Foundation\Application $sandbox, \Illuminate\Http\Request $req): void {
+// Facades keep the object they resolved. For a scoped binding, such as Laravel's Context, that would be
+// the object of whichever request ran before.
+$clearScopedFacades = \Closure::bind(static function (\Illuminate\Foundation\Application $app): void {
+    foreach ($app->scopedInstances as $abstract) {
+        if (is_string($abstract)) {
+            \Illuminate\Support\Facades\Facade::clearResolvedInstance($abstract);
+        }
+    }
+}, null, \Illuminate\Container\Container::class);
+
+$activateSandbox = static function (\Illuminate\Foundation\Application $sandbox, \Illuminate\Http\Request $req) use ($clearScopedFacades): void {
     \Illuminate\Container\Container::setInstance($sandbox);
     \Illuminate\Support\Facades\Facade::setFacadeApplication($sandbox);
     $sandbox->instance('request', $req);
     \Illuminate\Support\Facades\Facade::clearResolvedInstance('request');
+    $clearScopedFacades($sandbox);
     if ($sandbox->resolved('url')) {
         $sandbox->make('url')->setRequest($req);
     }
