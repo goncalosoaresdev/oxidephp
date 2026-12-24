@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `oxide_metric_inc()` and `oxide_metric_set()` let PHP code add its own counters and gauges to `/metrics`.
 - `oxide_amqp_publish()`, `oxide_amqp_publish_delayed()` and `oxide_amqp_last_error()` work in the plain `php` CLI, so `artisan` commands and the scheduler can publish.
 
 ### Fixed
