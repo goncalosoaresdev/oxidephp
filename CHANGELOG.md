@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Metrics that tell a slow application from a lack of workers: `oxide_php_queue_wait_seconds`, `oxide_php_execution_seconds`, `oxide_php_queue_depth` and `oxide_php_workers_busy`.
 - Metrics `oxide_rejected_requests_total{reason}`, `oxide_rejected_connections_total`, `oxide_client_aborts_total{phase}` and `oxide_php_errors_total`, also in `/_oxide/stats`.
+- PHP sees the request ID in the `X-Request-Id` header, also when OxidePHP generated it. PHP log lines have the request ID and the worker, and all lines have the trace ID of a W3C `traceparent` header.
+- Metric `oxide_log_lines_dropped_total`, also in `/_oxide/stats`.
 - Overload is logged: one summary line per second at the default `OXIDE_ACCESS_LOG=errors`, one line per request with `all`.
 
 ### Fixed
@@ -20,10 +22,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Requests that PHP could not abort in time were missing from the latency histogram and the access log. Very fast requests could be measured as 0 ms.
 - Edge cache hits, client disconnects and rejected requests are in the access log. Static files are logged with their real method, client IP, latency and request ID.
 - `oxide_amqp_messages_handled_total` counts a message once: a poison message that failed was counted as `error` and as `poison_pill`. Messages whose ack failed only count in `oxide_amqp_ack_errors_total`. `oxide_amqp_reconnects_total` no longer counts the first connection.
+- With `OXIDE_LOG_FORMAT=json` every line is JSON with a timestamp and a level. Before, PHP errors, AMQP messages and startup lines were plain text, and multi-line PHP errors were split into several log entries.
 - A failure to bind the admin listener is reported on stderr instead of being ignored.
 - Edge cache hits served with gzip or zstd now have a current `Date` header. Before, they repeated the date from when the response was cached.
 
 ### Changed
+- Log lines are written by a background thread, so a slow log collector no longer blocks requests. Lines that do not fit into its buffer are dropped and counted.
+- JSON logs: `5xx` access log lines have the level `ERROR` instead of `INFO`, and the startup line goes to stderr like the rest of the log.
+- An invalid `X-Request-Id` from a client is replaced before PHP sees it.
 - Blood toolchain and packages updated from 0.0.20 to 0.0.22.
 - The Unix socket, connection accept, `sendfile()`, static file lookup and process memory helpers are now written in Blood instead of C. Behavior is unchanged.
 - Gzip compression of static files and edge cache entries uses Blood's own encoder, which is faster and usually produces smaller output. PHP responses are still compressed with zlib.

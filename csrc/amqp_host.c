@@ -3,6 +3,7 @@
 #endif
 
 #include "amqp_host.h"
+#include "oxide_log.h"
 
 #include <amqp.h>
 #include <amqp_framing.h>
@@ -911,7 +912,7 @@ static void *consumer_thread_main(void *arg) {
         char err[256] = {0};
         amqp_connection_state_t conn = connect_amqp_url(c->url, c->heartbeat_secs, c->conn_timeout_secs, err, sizeof(err));
         if (!conn) {
-            fprintf(stderr, "[oxide-amqp] connect to %s failed: %s (retrying in %llums)\n",
+            oxide_log_printf(OXIDE_LOG_WARN, "amqp", "connect to %s failed: %s (retrying in %llums)",
                     c->redacted_url, err, (unsigned long long)backoff_ms);
             consumer_sleep_backoff(c, &backoff_ms);
             continue;
@@ -1004,7 +1005,7 @@ static void *consumer_thread_main(void *arg) {
         if (c->conn_epoch++ > 0) atomic_fetch_add_explicit(&c->reconnects, 1, memory_order_relaxed);
         backoff_ms = c->reconnect_min_ms;
         atomic_store_explicit(&c->connected, 1, memory_order_release);
-        fprintf(stderr, "[oxide-amqp] connected to %s | queues=%zu | prefetch=%u\n",
+        oxide_log_printf(OXIDE_LOG_INFO, "amqp", "connected to %s | queues=%zu | prefetch=%u",
                 c->redacted_url, c->queues.count, (unsigned)c->prefetch);
 
         while (!atomic_load_explicit(&c->stopping, memory_order_acquire)) {
@@ -1021,7 +1022,7 @@ static void *consumer_thread_main(void *arg) {
                 continue;
             }
             if (res.reply_type != AMQP_RESPONSE_NORMAL) {
-                fprintf(stderr, "[oxide-amqp] connection lost (reply_type=%d err=%d), reconnecting...\n",
+                oxide_log_printf(OXIDE_LOG_WARN, "amqp", "connection lost (reply_type=%d err=%d), reconnecting...",
                         (int)res.reply_type, (int)res.library_error);
                 break;
             }

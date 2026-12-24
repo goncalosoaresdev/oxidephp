@@ -255,6 +255,7 @@ docker run -d --name amqp-consumer --network "${NET_NAME}" \
     -e OXIDE_DRAIN_TIMEOUT=10 \
     -e OXIDE_AMQP_ON_ERROR=nack \
     -e OXIDE_AMQP_ON_TIMEOUT=nack \
+    -e OXIDE_LOG_FORMAT=json \
     "${IMG_NAME}" >/dev/null
 
 for pair in "amqp-http|http://amqp-http:8080/healthz" "amqp-consumer|http://amqp-consumer:9090/healthz"; do
@@ -341,7 +342,7 @@ pub2="$(publish_http 'order.bad' '{"cmd":"nack","id":102}')"
 assert_contains "${pub2}" '"ok":true' "publish nack"
 pub3="$(publish_http 'order.retry' '{"cmd":"requeue_once","id":103}')"
 assert_contains "${pub3}" '"ok":true' "publish requeue_once"
-pub4="$(publish_http 'order.crash' '{"cmd":"throw","id":104}')"
+pub4="$(publish_http 'order.crash' '{"cmd":"throw","id":104}' '{"correlation_id":"corr-104","headers":{"traceparent":"00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"}}')"
 assert_contains "${pub4}" '"ok":true' "publish throw"
 
 echo "==> Test 3: Slow job (3.2s) > AMQP heartbeat (2s) stays connected without redelivery..."
@@ -423,6 +424,13 @@ fi
 # Verify consumer logs never leaked password
 consumer_logs="$(docker logs amqp-consumer 2>&1 || true)"
 assert_not_contains "${consumer_logs}" 'supersecretpass' "consumer logs must not leak AMQP password"
+if grep -vE '^\{"timestamp":"[^"]+Z","level":"(INFO|WARN|ERROR)",.*\}$' <<<"${consumer_logs}"; then
+    echo "ASSERTION FAILED (logs): the lines above are not JSON log lines"
+    exit 1
+fi
+crash_log="$(grep 'Simulated handler crash' <<<"${consumer_logs}")"
+assert_contains "${crash_log}" '"level":"ERROR","event":"php"' "level of a failed message"
+assert_contains "${crash_log}" '"request_id":"corr-104","trace_id":"0af7651916cd43dd8448eb211c80319c"' "IDs of a failed message"
 
 echo ""
 echo "✅ ALL LIVE RABBITMQ / OXIDE-AMQP PRODUCTION CHECKS PASSED!"

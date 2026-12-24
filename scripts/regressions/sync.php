@@ -1,7 +1,8 @@
 <?php
 // Worker used by scripts/verify-regressions.py (blocking mode).
 $t = static fn (string $b, array $h = []): array => ['status' => 200, 'headers' => ['content-type' => 'text/plain'] + $h, 'body' => $b];
-$handler = static function (array $r) use ($t): ?array {
+$after = null;
+$handler = static function (array $r) use ($t, &$after): ?array {
     switch ($r['path']) {
         case '/stream':
             oxide_stream_start(200, ['content-type' => 'text/event-stream']);
@@ -39,8 +40,18 @@ $handler = static function (array $r) use ($t): ?array {
         case '/blocked': exec('sleep 5'); return $t('late'); // PHP's own timeout cannot interrupt this
         case '/limit': set_time_limit(3); return $t('limited');
         case '/m': return $t('method=' . $r['method']);
+        case '/rid': return $t($r['headers']['x-request-id'] ?? 'none');
+        case '/logs':
+            error_log("line one\nline \"two\"\t\x01 bad:\xff ok:é");
+            trigger_error('careful', E_USER_WARNING);
+            error_log(str_repeat('é', 20000));
+            $after = 'after the response';
+            return $t('logged');
+        case '/flood': for ($i = 0; $i < 200; $i++) { error_log(str_repeat('x', 10000)); } return $t('flooded');
         case '/hlen': return $t('len=' . strlen($r['headers']['cookie'] ?? ''));
     }
     return $t('ok');
 };
-while (oxide_handle_request($handler)) {}
+while (oxide_handle_request($handler)) {
+    if ($after !== null) { error_log($after); $after = null; }
+}

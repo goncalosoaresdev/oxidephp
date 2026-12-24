@@ -486,6 +486,7 @@ pub fn build_stats_json_body(st: RuntimeShared) -> str needs { PhpHost, Posix, s
     let (s2, s3, s4, s5) = sum_shard_statuses(st)
     let infl: u64 = PhpHost.in_flight(st.pool_handle)
     let rss: u64 = process_rss_bytes()
+    let log_drop: u64 = PhpHost.log_dropped()
     let lc: u8 = st.lifecycle.value.load(std.sync.Ordering.Relaxed)
     let status_s: str = if lc == LIFECYCLE_DRAINING { "draining" } else if ps.active_workers == 0u64 { "unhealthy" } else { "ok" }
     let ver: str = st.php_version.clone()
@@ -494,7 +495,7 @@ pub fn build_stats_json_body(st: RuntimeShared) -> str needs { PhpHost, Posix, s
         let aq: AmqpStatsSnapshot = php_read_amqp_stats(st.pool_handle)
         let conn_b: str = if aq.connected != 0u64 { "true" } else { "false" }
         let rurl: str = php_amqp_redacted_url(st.pool_handle)
-        return "{\"runtime\":\"oxidephp\",\"mode\":\"amqp\",\"status\":\"$status_s\",\"php_version\":\"$ver\",\"url\":\"$rurl\",\"connected\":$conn_b,\"received\":${aq.received},\"acked\":${aq.acked},\"nacked\":${aq.nacked},\"requeued\":${aq.requeued},\"rejected\":${aq.rejected},\"errors\":${aq.errors},\"timeouts\":${aq.timeouts},\"poison_pills\":${aq.poison_pills},\"reconnects\":${aq.reconnects},\"ack_errors\":${aq.ack_errors},\"in_flight\":${aq.in_flight},\"published\":${aq.published},\"publish_errors\":${aq.publish_errors},\"php_requests\":${ps.php_requests},\"php_errors\":${ps.php_errors},\"active_workers\":${ps.active_workers},\"busy_workers\":${ps.busy_workers},\"worker_recycles\":${ps.worker_recycles},\"worker_restarts\":${ps.worker_restarts},\"gc_runs\":${ps.gc_runs},\"current_php_memory_bytes\":${ps.current_php_memory_bytes},\"peak_php_memory_bytes\":${ps.peak_php_memory_bytes},\"process_rss_bytes\":$rss}"
+        return "{\"runtime\":\"oxidephp\",\"mode\":\"amqp\",\"status\":\"$status_s\",\"php_version\":\"$ver\",\"url\":\"$rurl\",\"connected\":$conn_b,\"received\":${aq.received},\"acked\":${aq.acked},\"nacked\":${aq.nacked},\"requeued\":${aq.requeued},\"rejected\":${aq.rejected},\"errors\":${aq.errors},\"timeouts\":${aq.timeouts},\"poison_pills\":${aq.poison_pills},\"reconnects\":${aq.reconnects},\"ack_errors\":${aq.ack_errors},\"in_flight\":${aq.in_flight},\"published\":${aq.published},\"publish_errors\":${aq.publish_errors},\"php_requests\":${ps.php_requests},\"php_errors\":${ps.php_errors},\"active_workers\":${ps.active_workers},\"busy_workers\":${ps.busy_workers},\"worker_recycles\":${ps.worker_recycles},\"worker_restarts\":${ps.worker_restarts},\"gc_runs\":${ps.gc_runs},\"current_php_memory_bytes\":${ps.current_php_memory_bytes},\"peak_php_memory_bytes\":${ps.peak_php_memory_bytes},\"log_lines_dropped\":$log_drop,\"process_rss_bytes\":$rss}"
     }
 
     let aq_pub: str = if st.amqp_enabled {
@@ -503,7 +504,7 @@ pub fn build_stats_json_body(st: RuntimeShared) -> str needs { PhpHost, Posix, s
     } else {
         ""
     }
-    "{\"runtime\":\"oxidephp\",\"status\":\"$status_s\",\"php_version\":\"$ver\",\"total_requests\":$tot,\"edge_hits\":$edge_h,\"cache_hits\":$hits,\"cache_misses\":$misses,\"cache_entries\":$cache_len,\"compressed_responses\":$comp,\"streamed_responses\":$stream_r,\"timed_out_requests\":$timed_o,\"rejected_body_too_large\":$rej_413,\"rejected_overloaded\":$rej_over,\"rejected_shutting_down\":$rej_shut,\"rejected_headers_too_large\":$rej_hdr,\"rejected_request_timeout\":$rej_408,\"rejected_unsupported\":$rej_unsup,\"rejected_bad_request\":$rej_bad,\"rejected_connections\":$rej_conn,\"client_aborts_waiting\":$ab_wait,\"client_aborts_streaming\":$ab_stream,\"status_2xx\":$s2,\"status_3xx\":$s3,\"status_4xx\":$s4,\"status_5xx\":$s5,\"php_requests\":${ps.php_requests},\"async_io_ops\":${ps.async_io_ops},\"active_workers\":${ps.active_workers},\"busy_workers\":${ps.busy_workers},\"queue_depth\":${ps.queue_depth},\"active_connections\":$active_c,\"worker_recycles\":${ps.worker_recycles},\"worker_restarts\":${ps.worker_restarts},\"gc_runs\":${ps.gc_runs},\"php_errors\":${ps.php_errors},\"in_flight\":$infl,\"current_php_memory_bytes\":${ps.current_php_memory_bytes},\"worker_max_php_memory_bytes\":${ps.worker_max_php_memory_bytes},\"peak_php_memory_bytes\":${ps.peak_php_memory_bytes},\"process_rss_bytes\":$rss$aq_pub}"
+    "{\"runtime\":\"oxidephp\",\"status\":\"$status_s\",\"php_version\":\"$ver\",\"total_requests\":$tot,\"edge_hits\":$edge_h,\"cache_hits\":$hits,\"cache_misses\":$misses,\"cache_entries\":$cache_len,\"compressed_responses\":$comp,\"streamed_responses\":$stream_r,\"timed_out_requests\":$timed_o,\"rejected_body_too_large\":$rej_413,\"rejected_overloaded\":$rej_over,\"rejected_shutting_down\":$rej_shut,\"rejected_headers_too_large\":$rej_hdr,\"rejected_request_timeout\":$rej_408,\"rejected_unsupported\":$rej_unsup,\"rejected_bad_request\":$rej_bad,\"rejected_connections\":$rej_conn,\"client_aborts_waiting\":$ab_wait,\"client_aborts_streaming\":$ab_stream,\"status_2xx\":$s2,\"status_3xx\":$s3,\"status_4xx\":$s4,\"status_5xx\":$s5,\"php_requests\":${ps.php_requests},\"async_io_ops\":${ps.async_io_ops},\"active_workers\":${ps.active_workers},\"busy_workers\":${ps.busy_workers},\"queue_depth\":${ps.queue_depth},\"active_connections\":$active_c,\"worker_recycles\":${ps.worker_recycles},\"worker_restarts\":${ps.worker_restarts},\"gc_runs\":${ps.gc_runs},\"php_errors\":${ps.php_errors},\"in_flight\":$infl,\"current_php_memory_bytes\":${ps.current_php_memory_bytes},\"worker_max_php_memory_bytes\":${ps.worker_max_php_memory_bytes},\"peak_php_memory_bytes\":${ps.peak_php_memory_bytes},\"log_lines_dropped\":$log_drop,\"process_rss_bytes\":$rss$aq_pub}"
 }
 
 /// Bucket bounds of the queue wait and execution histograms: OXIDE_TIME_BOUNDS_US in blood_php_host.h.
@@ -562,6 +563,7 @@ pub fn build_prometheus_metrics_body(st: RuntimeShared) -> str needs { PhpHost, 
     let (s2, s3, s4, s5) = sum_shard_statuses(st)
     let infl: u64 = PhpHost.in_flight(st.pool_handle)
     let rss: u64 = process_rss_bytes()
+    let log_drop: u64 = PhpHost.log_dropped()
     let lc: u8 = st.lifecycle.value.load(std.sync.Ordering.Relaxed)
     let up: u64 = if lc == LIFECYCLE_READY && ps.active_workers > 0u64 { 1u64 } else { 0u64 }
     let ver: str = st.php_version.clone()
@@ -592,7 +594,7 @@ pub fn build_prometheus_metrics_body(st: RuntimeShared) -> str needs { PhpHost, 
         ""
     }
 
-    "# TYPE oxide_info gauge\noxide_info{php_version=\"$ver\"} 1\n# TYPE oxide_up gauge\noxide_up $up\n# TYPE oxide_requests_total counter\noxide_requests_total $tot\n# TYPE oxide_http_responses_total counter\noxide_http_responses_total{status_class=\"2xx\"} $s2\noxide_http_responses_total{status_class=\"3xx\"} $s3\noxide_http_responses_total{status_class=\"4xx\"} $s4\noxide_http_responses_total{status_class=\"5xx\"} $s5\n# TYPE oxide_request_duration_seconds histogram\noxide_request_duration_seconds_bucket{le=\"0.001\"} $c0\noxide_request_duration_seconds_bucket{le=\"0.005\"} $c1\noxide_request_duration_seconds_bucket{le=\"0.01\"} $c2\noxide_request_duration_seconds_bucket{le=\"0.025\"} $c3\noxide_request_duration_seconds_bucket{le=\"0.05\"} $c4\noxide_request_duration_seconds_bucket{le=\"0.1\"} $c5\noxide_request_duration_seconds_bucket{le=\"0.25\"} $c6\noxide_request_duration_seconds_bucket{le=\"0.5\"} $c7\noxide_request_duration_seconds_bucket{le=\"1\"} $c8\noxide_request_duration_seconds_bucket{le=\"2.5\"} $c9\noxide_request_duration_seconds_bucket{le=\"5\"} $c10\noxide_request_duration_seconds_bucket{le=\"10\"} $c11\noxide_request_duration_seconds_bucket{le=\"+Inf\"} $hcnt\noxide_request_duration_seconds_sum $hsum_fmt\noxide_request_duration_seconds_count $hcnt\n# TYPE oxide_in_flight_requests gauge\noxide_in_flight_requests $infl\n# TYPE oxide_active_connections gauge\noxide_active_connections $active_c\n# TYPE oxide_edge_hits_total counter\noxide_edge_hits_total $edge_h\n# TYPE oxide_cache_hits_total counter\noxide_cache_hits_total $hits\n# TYPE oxide_cache_misses_total counter\noxide_cache_misses_total $misses\n# TYPE oxide_compressed_responses_total counter\noxide_compressed_responses_total $comp\n# TYPE oxide_streamed_responses_total counter\noxide_streamed_responses_total $stream_r\n# TYPE oxide_timed_out_requests_total counter\noxide_timed_out_requests_total $timed_o\n# TYPE oxide_rejected_body_too_large_total counter\noxide_rejected_body_too_large_total $rej_413\n# TYPE oxide_rejected_requests_total counter\noxide_rejected_requests_total{reason=\"overloaded\"} $rej_over\noxide_rejected_requests_total{reason=\"shutting_down\"} $rej_shut\noxide_rejected_requests_total{reason=\"body_too_large\"} $rej_413\noxide_rejected_requests_total{reason=\"headers_too_large\"} $rej_hdr\noxide_rejected_requests_total{reason=\"request_timeout\"} $rej_408\noxide_rejected_requests_total{reason=\"unsupported\"} $rej_unsup\noxide_rejected_requests_total{reason=\"bad_request\"} $rej_bad\n# TYPE oxide_rejected_connections_total counter\noxide_rejected_connections_total $rej_conn\n# TYPE oxide_client_aborts_total counter\noxide_client_aborts_total{phase=\"waiting\"} $ab_wait\noxide_client_aborts_total{phase=\"streaming\"} $ab_stream\n# TYPE oxide_php_workers_active gauge\noxide_php_workers_active ${ps.active_workers}\n# TYPE oxide_php_workers_busy gauge\noxide_php_workers_busy ${ps.busy_workers}\n# TYPE oxide_php_queue_depth gauge\noxide_php_queue_depth ${ps.queue_depth}\n# TYPE oxide_php_requests_total counter\noxide_php_requests_total ${ps.php_requests}\n# TYPE oxide_php_errors_total counter\noxide_php_errors_total ${ps.php_errors}\n# TYPE oxide_php_async_io_ops_total counter\noxide_php_async_io_ops_total ${ps.async_io_ops}\n# TYPE oxide_php_worker_recycles_total counter\noxide_php_worker_recycles_total ${ps.worker_recycles}\n# TYPE oxide_php_worker_restarts_total counter\noxide_php_worker_restarts_total ${ps.worker_restarts}\n# TYPE oxide_php_gc_runs_total counter\noxide_php_gc_runs_total ${ps.gc_runs}\n# TYPE oxide_php_memory_bytes gauge\noxide_php_memory_bytes ${ps.current_php_memory_bytes}\n# TYPE oxide_php_worker_max_memory_bytes gauge\noxide_php_worker_max_memory_bytes ${ps.worker_max_php_memory_bytes}\n# TYPE oxide_php_peak_memory_bytes gauge\noxide_php_peak_memory_bytes ${ps.peak_php_memory_bytes}\n# TYPE oxide_process_resident_memory_bytes gauge\noxide_process_resident_memory_bytes $rss\n# TYPE oxide_process_rss_bytes gauge\noxide_process_rss_bytes $rss\n$time_sec$amqp_sec"
+    "# TYPE oxide_info gauge\noxide_info{php_version=\"$ver\"} 1\n# TYPE oxide_up gauge\noxide_up $up\n# TYPE oxide_requests_total counter\noxide_requests_total $tot\n# TYPE oxide_http_responses_total counter\noxide_http_responses_total{status_class=\"2xx\"} $s2\noxide_http_responses_total{status_class=\"3xx\"} $s3\noxide_http_responses_total{status_class=\"4xx\"} $s4\noxide_http_responses_total{status_class=\"5xx\"} $s5\n# TYPE oxide_request_duration_seconds histogram\noxide_request_duration_seconds_bucket{le=\"0.001\"} $c0\noxide_request_duration_seconds_bucket{le=\"0.005\"} $c1\noxide_request_duration_seconds_bucket{le=\"0.01\"} $c2\noxide_request_duration_seconds_bucket{le=\"0.025\"} $c3\noxide_request_duration_seconds_bucket{le=\"0.05\"} $c4\noxide_request_duration_seconds_bucket{le=\"0.1\"} $c5\noxide_request_duration_seconds_bucket{le=\"0.25\"} $c6\noxide_request_duration_seconds_bucket{le=\"0.5\"} $c7\noxide_request_duration_seconds_bucket{le=\"1\"} $c8\noxide_request_duration_seconds_bucket{le=\"2.5\"} $c9\noxide_request_duration_seconds_bucket{le=\"5\"} $c10\noxide_request_duration_seconds_bucket{le=\"10\"} $c11\noxide_request_duration_seconds_bucket{le=\"+Inf\"} $hcnt\noxide_request_duration_seconds_sum $hsum_fmt\noxide_request_duration_seconds_count $hcnt\n# TYPE oxide_in_flight_requests gauge\noxide_in_flight_requests $infl\n# TYPE oxide_active_connections gauge\noxide_active_connections $active_c\n# TYPE oxide_edge_hits_total counter\noxide_edge_hits_total $edge_h\n# TYPE oxide_cache_hits_total counter\noxide_cache_hits_total $hits\n# TYPE oxide_cache_misses_total counter\noxide_cache_misses_total $misses\n# TYPE oxide_compressed_responses_total counter\noxide_compressed_responses_total $comp\n# TYPE oxide_streamed_responses_total counter\noxide_streamed_responses_total $stream_r\n# TYPE oxide_timed_out_requests_total counter\noxide_timed_out_requests_total $timed_o\n# TYPE oxide_rejected_body_too_large_total counter\noxide_rejected_body_too_large_total $rej_413\n# TYPE oxide_rejected_requests_total counter\noxide_rejected_requests_total{reason=\"overloaded\"} $rej_over\noxide_rejected_requests_total{reason=\"shutting_down\"} $rej_shut\noxide_rejected_requests_total{reason=\"body_too_large\"} $rej_413\noxide_rejected_requests_total{reason=\"headers_too_large\"} $rej_hdr\noxide_rejected_requests_total{reason=\"request_timeout\"} $rej_408\noxide_rejected_requests_total{reason=\"unsupported\"} $rej_unsup\noxide_rejected_requests_total{reason=\"bad_request\"} $rej_bad\n# TYPE oxide_rejected_connections_total counter\noxide_rejected_connections_total $rej_conn\n# TYPE oxide_client_aborts_total counter\noxide_client_aborts_total{phase=\"waiting\"} $ab_wait\noxide_client_aborts_total{phase=\"streaming\"} $ab_stream\n# TYPE oxide_php_workers_active gauge\noxide_php_workers_active ${ps.active_workers}\n# TYPE oxide_php_workers_busy gauge\noxide_php_workers_busy ${ps.busy_workers}\n# TYPE oxide_php_queue_depth gauge\noxide_php_queue_depth ${ps.queue_depth}\n# TYPE oxide_php_requests_total counter\noxide_php_requests_total ${ps.php_requests}\n# TYPE oxide_php_errors_total counter\noxide_php_errors_total ${ps.php_errors}\n# TYPE oxide_php_async_io_ops_total counter\noxide_php_async_io_ops_total ${ps.async_io_ops}\n# TYPE oxide_php_worker_recycles_total counter\noxide_php_worker_recycles_total ${ps.worker_recycles}\n# TYPE oxide_php_worker_restarts_total counter\noxide_php_worker_restarts_total ${ps.worker_restarts}\n# TYPE oxide_php_gc_runs_total counter\noxide_php_gc_runs_total ${ps.gc_runs}\n# TYPE oxide_php_memory_bytes gauge\noxide_php_memory_bytes ${ps.current_php_memory_bytes}\n# TYPE oxide_php_worker_max_memory_bytes gauge\noxide_php_worker_max_memory_bytes ${ps.worker_max_php_memory_bytes}\n# TYPE oxide_php_peak_memory_bytes gauge\noxide_php_peak_memory_bytes ${ps.peak_php_memory_bytes}\n# TYPE oxide_process_resident_memory_bytes gauge\noxide_process_resident_memory_bytes $rss\n# TYPE oxide_process_rss_bytes gauge\noxide_process_rss_bytes $rss\n# TYPE oxide_log_lines_dropped_total counter\noxide_log_lines_dropped_total $log_drop\n$time_sec$amqp_sec"
 }
 
 priv layer AdminExchange(shared: std.sync.Shared<RuntimeShared>): http.Exchange needs { PhpHost, Posix, std.sys.Fs } {
@@ -683,14 +685,23 @@ priv fn run_php_pool(
 priv fn run_admin_server(
     move srv: http.BoundServer,
     shared: std.sync.Shared<RuntimeShared>,
-) needs { PhpHost, Posix, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+) needs { PhpHost, Posix, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     provide { AdminExchange(shared), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
         try {
             srv.run()?
         } catch {
-            std.sys.IoError { .. } => std.sys.Stdio.eprintln("admin server io error"),
-            _ => std.sys.Stdio.eprintln("admin server route conflict"),
+            std.sys.IoError { .. } => log_runtime(LOG_LEVEL_ERROR, "admin server io error"),
+            _ => log_runtime(LOG_LEVEL_ERROR, "admin server route conflict"),
         }
+    }
+}
+
+/// The startup line goes to stdout, unless the log is JSON: then it is a log line like any other.
+priv fn announce_ready(log_format: u8, msg: str) needs { PhpHost, std.sys.Stdio } {
+    if log_format == LOG_FMT_JSON {
+        log_runtime(LOG_LEVEL_INFO, msg)
+    } else {
+        let _ = std.sys.Stdio.write_out("$msg\n") ?? ()
     }
 }
 
@@ -716,18 +727,22 @@ pub fn main() -> u8 needs { std.sys.Host } {
             return run_mock_upstream_server(cfg.listen_addr, cfg.listen_port, cfg.mock_upstream_delay_ms)
         }
 
+        // First in, last out: everything below can still log while it shuts down
+        PhpHost.log_start(if cfg.log_format == LOG_FMT_JSON { 1i32 } else { 0i32 })
+        defer PhpHost.log_stop()
+
         // Fail-fast AMQP validation before booting libphp workers
         if cfg.mode == MODE_AMQP {
             if cfg.amqp.url.len() == 0u64 {
-                std.sys.Stdio.eprintln("AMQP mode requires --amqp-url / OXIDE_AMQP_URL")
+                log_runtime(LOG_LEVEL_ERROR, "AMQP mode requires --amqp-url / OXIDE_AMQP_URL")
                 return 1u8
             }
             if !cfg.amqp.url.starts_with("amqp://") && !cfg.amqp.url.starts_with("amqps://") {
-                std.sys.Stdio.eprintln("Invalid AMQP URL scheme: expected amqp:// or amqps://")
+                log_runtime(LOG_LEVEL_ERROR, "Invalid AMQP URL scheme: expected amqp:// or amqps://")
                 return 1u8
             }
             if cfg.amqp.queues.len() == 0u64 {
-                std.sys.Stdio.eprintln("AMQP mode requires at least one queue via --amqp-queue / OXIDE_AMQP_QUEUE")
+                log_runtime(LOG_LEVEL_ERROR, "AMQP mode requires at least one queue via --amqp-queue / OXIDE_AMQP_QUEUE")
                 return 1u8
             }
         }
@@ -757,7 +772,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             if cfg.expose_errors { 1i32 } else { 0i32 },
         )
         if pool_handle == 0u64 {
-            std.sys.Stdio.eprintln("Failed to initialize embedded ZTS libphp runtime for ${cfg.script_path}")
+            log_runtime(LOG_LEVEL_ERROR, "Failed to initialize embedded ZTS libphp runtime for ${cfg.script_path}")
             if move sig_watcher_opt is .Some(w) { close_signals_quiet(move w) }
             return 1u8
         }
@@ -811,7 +826,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 cfg.amqp.reconnect_max_ms,
                 cfg.drain_timeout_secs,
             ) != 0i32 {
-                std.sys.Stdio.eprintln("Failed to initialize AMQP consumer")
+                log_runtime(LOG_LEVEL_ERROR, "Failed to initialize AMQP consumer")
                 if move sig_watcher_opt is .Some(w) { close_signals_quiet(move w) }
                 return 1u8
             }
@@ -824,7 +839,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         }
         let edge_cache: cache.ShardedCache<str, CachedEntry> = cache.ShardedCache.new<str, CachedEntry>(cache_cfg, 16u64) catch {
             _ => {
-                std.sys.Stdio.eprintln("Failed to initialize ShardedCache")
+                log_runtime(LOG_LEVEL_ERROR, "Failed to initialize ShardedCache")
                 if move sig_watcher_opt is .Some(w) { close_signals_quiet(move w) }
                 return 1u8
             },
@@ -899,7 +914,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                     }
                     has_admin = true
                 } else {
-                    std.sys.Stdio.eprintln("Failed to bind the admin listener on port ${cfg.admin_port}: /metrics and /_oxide/stats are unavailable")
+                    log_runtime(LOG_LEVEL_WARN, "Failed to bind the admin listener on port ${cfg.admin_port}: /metrics and /_oxide/stats are unavailable")
                 }
             }
             let has_sig: bool = false
@@ -933,16 +948,16 @@ pub fn main() -> u8 needs { std.sys.Host } {
 
                 let ready_rc: i32 = PhpHost.wait_ready(pool_handle, cfg.startup_timeout_secs)
                 if ready_rc != 0i32 {
-                    std.sys.Stdio.eprintln("Failed to boot embedded ZTS libphp AMQP workers for ${cfg.script_path}")
+                    log_runtime(LOG_LEVEL_ERROR, "Failed to boot embedded ZTS libphp AMQP workers for ${cfg.script_path}")
                     exit_code_amqp = 1u8
                 } else if PhpHost.start_amqp_consumer(pool_handle) != 0i32 {
-                    std.sys.Stdio.eprintln("Failed to start AMQP consumer thread")
+                    log_runtime(LOG_LEVEL_ERROR, "Failed to start AMQP consumer thread")
                     exit_code_amqp = 1u8
                 } else {
                     set_lifecycle(shared, LIFECYCLE_READY)
-                    let _ = std.sys.Stdio.write_out(
-                        "OxidePHP AMQP consumer ready | php=${php_ver} | php_workers=${cfg.php_workers} | queues=${join_csv(cfg.amqp.queues.clone())} | prefetch=${cfg.amqp.prefetch}\n"
-                    ) ?? ()
+                    announce_ready(cfg.log_format,
+                        "OxidePHP AMQP consumer ready | php=${php_ver} | php_workers=${cfg.php_workers} | queues=${join_csv(cfg.amqp.queues.clone())} | prefetch=${cfg.amqp.prefetch}"
+                    )
                     if has_sig {
                         if sig_ch.try_recv() is .Ok(w) {
                             let _ = try { let _ = std.sys.Signals.wait(w, Option.None)?; () } catch { std.sys.IoError { .. } => () }
@@ -976,7 +991,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         if cfg.unix_socket.len() > 0u64 {
             unix_fd_shard0 = unix_socket_listen(cfg.unix_socket.clone(), 4096i32) ?? -1i32
             if unix_fd_shard0 < 0i32 {
-                std.sys.Stdio.eprintln("Failed to bind Unix domain socket at ${cfg.unix_socket}")
+                log_runtime(LOG_LEVEL_ERROR, "Failed to bind Unix domain socket at ${cfg.unix_socket}")
                 if move sig_watcher_opt is .Some(w) { close_signals_quiet(move w) }
                 return 1u8
             }
@@ -1028,7 +1043,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                     }
                 },
                 .None => {
-                    std.sys.Stdio.eprintln("Failed to bind HTTP shard $i on port ${cfg.listen_port}")
+                    log_runtime(LOG_LEVEL_ERROR, "Failed to bind HTTP shard $i on port ${cfg.listen_port}")
                     if unix_fd_shard0 >= 0i32 {
                         std.sys.Net.close_quiet(move std.os.from_raw(unix_fd_shard0))
                         std.os.unlink_quiet(cfg.unix_socket.clone())
@@ -1068,7 +1083,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 }
                 handles.push_linear(move ah)
             } else {
-                std.sys.Stdio.eprintln("Failed to bind the admin listener on port ${cfg.admin_port}: /metrics and /_oxide/stats are unavailable")
+                log_runtime(LOG_LEVEL_WARN, "Failed to bind the admin listener on port ${cfg.admin_port}: /metrics and /_oxide/stats are unavailable")
             }
         }
 
@@ -1256,7 +1271,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             let ready_rc: i32 = PhpHost.wait_ready(pool_handle, cfg.startup_timeout_secs)
 
             if ready_rc != 0i32 {
-                std.sys.Stdio.eprintln("Failed to boot embedded ZTS libphp workers for ${cfg.script_path}")
+                log_runtime(LOG_LEVEL_ERROR, "Failed to boot embedded ZTS libphp workers for ${cfg.script_path}")
                 exit_code = 1u8
                 set_lifecycle(shared, LIFECYCLE_DRAINING)
                 loop {
@@ -1272,9 +1287,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 }
             } else {
                 set_lifecycle(shared, LIFECYCLE_READY)
-                let _ = std.sys.Stdio.write_out(
-                    "OxidePHP ready (Blood + embedded ZTS libphp) | php=${php_ver} | php_workers=${cfg.php_workers} | http_shards=$shards | listen_port=${cfg.listen_port}\n"
-                ) ?? ()
+                announce_ready(cfg.log_format,
+                    "OxidePHP ready (Blood + embedded ZTS libphp) | php=${php_ver} | php_workers=${cfg.php_workers} | http_shards=$shards | listen_port=${cfg.listen_port}"
+                )
             }
 
             Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move http_tasks, |move t: std.tasks.Task<(), std.tasks.NoError>| {

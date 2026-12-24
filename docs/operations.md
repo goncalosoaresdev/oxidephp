@@ -31,6 +31,7 @@ Key Prometheus metrics include:
 - `oxide_php_errors_total`: uncaught exceptions and fatal errors. Exceptions that Laravel or a Fiber worker script catches and turns into a response are not included.
 - `oxide_php_workers_active`, `oxide_php_worker_recycles_total`, `oxide_php_worker_restarts_total`, `oxide_php_gc_runs_total`
 - `oxide_php_memory_bytes`, `oxide_php_peak_memory_bytes`, `oxide_process_resident_memory_bytes`
+- `oxide_log_lines_dropped_total`: log lines lost because stderr was read too slowly. Should stay at 0.
 - AMQP metrics (when enabled): `oxide_amqp_connected`, `oxide_amqp_messages_received_total`, `oxide_amqp_messages_handled_total{outcome}`, `oxide_amqp_in_flight`, `oxide_amqp_reconnects_total`, `oxide_amqp_published_total`, `oxide_amqp_publish_errors_total`
 
 Every request ends up in exactly one place, so `oxide_requests_total` equals the sum of `oxide_http_responses_total` plus `oxide_client_aborts_total{phase="waiting"}` plus the requests still in flight. Health checks on the main listener are included. In the same way, a settled AMQP message counts under exactly one `outcome`.
@@ -46,9 +47,53 @@ Every request ends up in exactly one place, so `oxide_requests_total` equals the
 histogram_quantile(0.95, sum by (le) (rate(oxide_php_queue_wait_seconds_bucket[5m])))
 ```
 
+## Logs
+
+OxidePHP logs to stderr. Set `OXIDE_LOG_FORMAT=json` in production: every line is then one JSON object, including PHP errors with line breaks in them.
+
+```json
+{"timestamp":"2026-01-31T12:00:00.123Z","level":"ERROR","event":"php","message":"PHP request handler: Uncaught ...","worker":3,"request_id":"5f1c02aa-1f","trace_id":"0af7651916cd43dd8448eb211c80319c"}
+{"timestamp":"2026-01-31T12:00:00.124Z","level":"ERROR","event":"http_access","method":"GET","path":"/orders","status":500,"latency_ms":12.40,"client_ip":"10.0.0.7","request_id":"5f1c02aa-1f","trace_id":"0af7651916cd43dd8448eb211c80319c"}
+```
+
+| `event` | Content |
+| --- | --- |
+| `http_access` | One request. See [Access Log](#access-log) |
+| `php` | PHP errors, warnings and `error_log()`. Fatal errors and uncaught exceptions are `ERROR`, warnings `WARN`, everything else `INFO` |
+| `runtime`, `amqp` | Startup, worker restarts, broker connection |
+| `overloaded` | Number of requests `rejected` with `503` since the last such line |
+| `log_dropped` | Number of log lines lost because stderr was read too slowly |
+
+- Messages longer than about 15 KB are cut and marked with `"truncated":true`, because Docker splits lines at 16 KB.
+- Lines are written by a background thread, so a slow log collector does not slow down requests. If it falls more than 1 MB behind, lines are dropped, access log lines first. `oxide_log_lines_dropped_total` counts them.
+
 ### Access Log
 
-`OXIDE_ACCESS_LOG=all` logs every request except health checks, including static files, edge cache hits and rejected requests. A client that disconnected before its response is logged with status `499`. With `errors` (the default), requests rejected because of overload are summed up in one line per second instead of one line each.
+`OXIDE_ACCESS_LOG=all` logs every request except health checks, including static files, edge cache hits and rejected requests. A client that disconnected before its response is logged with status `499`. With `errors` (the default), only `5xx` responses are logged, and requests rejected because of overload are summed up in one line per second instead of one line each.
+
+### Request IDs
+
+Each request that reaches PHP has one ID, which is the same in the access log, in the PHP log lines, in the `X-Request-Id` response header and in the `X-Request-Id` request header that PHP sees. A valid ID sent by the client is kept (up to 128 letters, digits, `-`, `_` and `.`). Otherwise OxidePHP generates one. If the client sends a W3C `traceparent` header, its trace ID is logged as `trace_id`.
+
+- With `OXIDE_ACCESS_LOG=off` no IDs are generated, except in gateway mode.
+- Static files and edge cache hits log the client's ID, but do not generate one.
+- In AMQP mode, PHP log lines have the `correlation_id` of the message as `request_id`, and the trace ID from its `traceparent` header.
+
+### Laravel
+
+Laravel's `stderr` channel writes to stderr itself, so OxidePHP does not format those lines. Give them JSON and the request ID in two steps:
+
+1. Set `LOG_CHANNEL=stderr` and `LOG_STDERR_FORMATTER=Monolog\Formatter\JsonFormatter`. If you use `php artisan config:cache`, set them before it runs.
+2. Add the ID to Laravel's log context in a global middleware (Laravel 11 or later):
+
+```php
+public function handle(Request $request, Closure $next): Response
+{
+    Context::add('request_id', $request->header('X-Request-Id'));
+
+    return $next($request);
+}
+```
 
 ## Worker Lifecycle & Hardening
 
@@ -57,7 +102,6 @@ histogram_quantile(0.95, sum by (le) (rate(oxide_php_queue_wait_seconds_bucket[5
 - **Memory & request recycling**: Workers recycle cleanly when exceeding `OXIDE_MAX_MEMORY_MB` or `OXIDE_MAX_REQUESTS`, and run cycle GC every `OXIDE_GC_INTERVAL` requests.
 - **Watchdog timeout**: `OXIDE_REQUEST_TIMEOUT` aborts runaway PHP requests and returns `504 Gateway Timeout` without per-request syscalls. For streamed responses the timeout restarts with every chunk.
 - **Graceful shutdown**: On `SIGTERM` or `SIGINT`, `/healthz` switches to `503` (`draining`) and OxidePHP waits up to `OXIDE_DRAIN_TIMEOUT` seconds for in-flight HTTP requests or AMQP deliveries to finish.
-- **Structured logging**: Use `OXIDE_LOG_FORMAT=json` and `OXIDE_ACCESS_LOG=all` (or `errors` for 5xx only) in production.
 
 ## Repository Layout
 

@@ -208,7 +208,8 @@ typedef struct {
     /* The worker script ended without asking for a recycle (RUNTIME_WORKER_*, or -1 if PHP could not
      * start a request). Return 1 to run it again on this thread, 0 to stop the worker. */
     int (*worker_stopped)(void *host_ctx, int reason);
-    void (*log_message)(void *host_ctx, const char *message, size_t len);
+    /* level: OXIDE_LOG_* */
+    void (*log_message)(void *host_ctx, int level, const char *message, size_t len);
     /* Something went wrong in the current request (RUNTIME_REQ_*). Called before its error response. */
     void (*request_event)(void *host_ctx, int kind);
 
