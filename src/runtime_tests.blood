@@ -153,3 +153,22 @@ test "parse_statm_rss_pages reads the second field" {
     assert parse_statm_rss_pages(b"12345") == 0u64
     assert parse_statm_rss_pages(b"") == 0u64
 }
+
+test "patch_entry_dates updates every encoding" {
+    let old: str = "date: Thu, 01 Jan 1970 00:00:00 GMT\r\n"
+    let new: str = "date: Fri, 02 Jan 1970 00:00:00 GMT\r\n"
+    let e: CachedEntry = CachedEntry {
+        date_off: 0u64,
+        raw_head_len: 0u64,
+        raw_wire: std.bytes.of_str(old),
+        gzip_head_len: 0u64,
+        gzip_wire: Option.Some(std.bytes.of_str(old)),
+        zstd_head_len: 0u64,
+        zstd_wire: Option.Some(std.bytes.of_str(old)),
+        expires_at_ns: 0u64,
+    }
+    patch_entry_dates(mut e, new)
+    assert std.bytes.eq(e.raw_wire.view_of(), new)
+    match e.gzip_wire { .Some(w) => assert std.bytes.eq(w.view_of(), new), .None => assert false }
+    match e.zstd_wire { .Some(w) => assert std.bytes.eq(w.view_of(), new), .None => assert false }
+}

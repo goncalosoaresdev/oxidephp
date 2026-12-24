@@ -661,14 +661,15 @@ priv fn try_serve_fast_cache_hit(
 
     // 1. ZERO-ALLOC, ZERO-COPY shard-local L1 wire cache hit!
     if host_b.len() > 0u64 && fast_bytes_eq(l1.target_bytes.view_of(), target_b) && fast_bytes_eq(l1.host_bytes.view_of(), host_b) {
+        if l1.date_ms_sec != cur_sec {
+            if move std.Option.take(mut l1.entry) is .Some(e) {
+                patch_entry_dates(mut e, date_37)
+                l1.entry = Option.Some(move e)
+            }
+            l1.date_ms_sec = cur_sec
+        }
         if l1.entry is .Some(ev) {
             if now_ns < ev.expires_at_ns {
-                if l1.date_ms_sec != cur_sec {
-                    patch_wire_date(mut ev.raw_wire, ev.date_off, date_37)
-                    if ev.gzip_wire is .Some(gw) { patch_wire_date(mut gw, ev.date_off, date_37) }
-                    if ev.zstd_wire is .Some(zw) { patch_wire_date(mut zw, ev.date_off, date_37) }
-                    l1.date_ms_sec = cur_sec
-                }
                 std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| {
                     bump_shard_hit(st, shard_idx)
                 })
@@ -698,9 +699,7 @@ priv fn try_serve_fast_cache_hit(
         |st: RuntimeShared| -> Option<CachedEntry> { shard_get_entry(st, shard_idx, key, now_ns) },
     )
     if move promoted is .Some(entry) {
-        patch_wire_date(mut entry.raw_wire, entry.date_off, date_37)
-        if entry.gzip_wire is .Some(gw) { patch_wire_date(mut gw, entry.date_off, date_37) }
-        if entry.zstd_wire is .Some(zw) { patch_wire_date(mut zw, entry.date_off, date_37) }
+        patch_entry_dates(mut entry, date_37)
         let wire_v: [u8] = match enc {
             Encoding.Zstd => match entry.zstd_wire {
                 .Some(zw) => if is_head { zw.view_of()[0u64..entry.zstd_head_len] } else { zw.view_of() },

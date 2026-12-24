@@ -5,7 +5,7 @@ ARG DEBIAN_SUITE=bookworm
 ARG ENABLE_PGO=1
 ARG TARGET_CPU=
 ARG PHPREDIS_VERSION=
-ARG BLOOD_VERSION=0.0.20
+ARG BLOOD_VERSION=0.0.22
 
 # Stage 0: Grab official PHP ZTS source tarball (supports PHP 8.2, 8.3, 8.4, 8.5, 8.6)
 FROM php:${PHP_VERSION}-zts-${DEBIAN_SUITE} AS php-src

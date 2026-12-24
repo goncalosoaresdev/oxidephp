@@ -7,7 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Edge cache hits served with gzip or zstd now have a current `Date` header. Before, they repeated the date from when the response was cached.
+
 ### Changed
+- Blood toolchain and packages updated from 0.0.20 to 0.0.22.
 - The Unix socket, connection accept, `sendfile()`, static file lookup and process memory helpers are now written in Blood instead of C. Behavior is unchanged.
 - Gzip compression of static files and edge cache entries uses Blood's own encoder, which is faster and usually produces smaller output. PHP responses are still compressed with zlib.
 
