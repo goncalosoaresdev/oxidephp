@@ -11,10 +11,10 @@
 
 <p align="center">
   <a href="https://github.com/goncalosoaresdev/oxidephp/actions/workflows/ci.yml"><img src="https://github.com/goncalosoaresdev/oxidephp/actions/workflows/ci.yml/badge.svg" alt="CI status" /></a>
-  <a href="https://github.com/goncalosoaresdev/oxidephp/releases"><img src="https://img.shields.io/github/v/release/goncalosoaresdev/oxidephp?color=DC1832&label=release" alt="Latest release" /></a>
-  <a href="#supported-versions"><img src="https://img.shields.io/badge/PHP-8.2%20to%208.6-5B61E6" alt="PHP 8.2 to 8.6" /></a>
-  <a href="#supported-versions"><img src="https://img.shields.io/badge/Laravel-12%20%7C%2013-DC1832" alt="Laravel 12 and 13" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-5B61E6" alt="MIT license" /></a>
+  <a href="https://github.com/goncalosoaresdev/oxidephp/releases"><img src="https://img.shields.io/github/v/release/goncalosoaresdev/oxidephp?color=FF6A2B&label=release" alt="Latest release" /></a>
+  <a href="#supported-versions"><img src="https://img.shields.io/badge/PHP-8.2%20to%208.6-2B0B3A" alt="PHP 8.2 to 8.6" /></a>
+  <a href="#supported-versions"><img src="https://img.shields.io/badge/Laravel-12%20%7C%2013-FF6A2B" alt="Laravel 12 and 13" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2B0B3A" alt="MIT license" /></a>
 </p>
 
 <p align="center">
