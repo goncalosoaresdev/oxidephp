@@ -173,26 +173,6 @@ test "patch_entry_dates updates every encoding" {
     match e.zstd_wire { .Some(w) => assert std.bytes.eq(w.view_of(), new), .None => assert false }
 }
 
-test "latency histogram puts each duration in the right bucket" {
-    let hb: HistogramBatch = new_histogram_batch()
-    histogram_batch_observe(mut hb, 0u64)
-    histogram_batch_observe(mut hb, 1_000u64)
-    histogram_batch_observe(mut hb, 1_001u64)
-    histogram_batch_observe(mut hb, 10_000_000u64)
-    histogram_batch_observe(mut hb, 10_000_001u64)
-    assert hb.b0 == 2u64
-    assert hb.b1 == 1u64
-    assert hb.b11 == 1u64
-    // Above the last bucket: only in the total, which is what le="+Inf" reports
-    assert hb.count == 5u64
-    assert hb.sum_us == 20_002_002u64
-    let h: LatencyHistogram = new_latency_histogram()
-    histogram_flush_batch(h, hb)
-    histogram_flush_batch(h, hb)
-    assert h.b0.load(std.sync.Ordering.Relaxed) == 4u64
-    assert h.count.load(std.sync.Ordering.Relaxed) == 10u64
-}
-
 test "access log levels and line format" {
     assert !access_log_wants(ACCESS_LOG_OFF, 500u16)
     assert !access_log_wants(ACCESS_LOG_ERRORS, 499u16)
@@ -228,7 +208,14 @@ test "time histograms are cumulative and include values above the last bound" {
     raw[3u64] = 1u64
     raw[16u64] = 1u64
     raw[17u64] = 12_000_050u64
-    let t: str = format_time_histogram("x_seconds", raw.view_of())
-    assert t.starts_with("# TYPE x_seconds histogram\nx_seconds_bucket{le=\"0.0001\"} 2\n")
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_time_histogram(mut out, "x_seconds", "", raw.view_of())
+    let t: str = std.text.from_utf8_lossy(out.view_of())
+    assert t.starts_with("x_seconds_bucket{le=\"0.0001\"} 2\n")
     assert t.ends_with("x_seconds_bucket{le=\"10\"} 3\nx_seconds_bucket{le=\"+Inf\"} 4\nx_seconds_sum 12.000050\nx_seconds_count 4\n")
+    let lab: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_time_histogram(mut lab, "x_seconds", "source=\"php\"", raw.view_of())
+    let l: str = std.text.from_utf8_lossy(lab.view_of())
+    assert l.starts_with("x_seconds_bucket{source=\"php\",le=\"0.0001\"} 2\n")
+    assert l.ends_with("x_seconds_sum{source=\"php\"} 12.000050\nx_seconds_count{source=\"php\"} 4\n")
 }

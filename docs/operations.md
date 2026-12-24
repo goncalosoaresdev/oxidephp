@@ -18,8 +18,8 @@ Key Prometheus metrics include:
 
 - `oxide_up`, `oxide_info{php_version}`
 - `oxide_requests_total`, `oxide_http_responses_total{status_class}`
-- `oxide_request_duration_seconds` (12-bucket histogram from 1 ms to 10 s; PHP responses only, until the headers are ready)
-- `oxide_php_queue_wait_seconds`, `oxide_php_execution_seconds`: how long requests waited for a free worker, and how long PHP then worked on them (16-bucket histograms from 0.1 ms to 10 s). For streams, execution lasts until the last chunk. In Fiber workers it includes the time a request was suspended.
+- `oxide_request_duration_seconds{source}`: time until the response headers are ready, by who answered: `php`, `cache` (edge cache) or `static` (static files and the public `/_oxide/stats`). Health checks and rejected requests are not included.
+- `oxide_php_queue_wait_seconds`, `oxide_php_execution_seconds`: how long requests waited for a free worker, and how long PHP then worked on them. For streams, execution lasts until the last chunk. In Fiber workers it includes the time a request was suspended.
 - `oxide_php_queue_depth`, `oxide_php_workers_busy`: requests waiting for a worker right now, and workers that have at least one request or AMQP message
 - `oxide_active_connections`, `oxide_in_flight_requests`
 - `oxide_edge_hits_total`, `oxide_cache_hits_total`, `oxide_cache_misses_total`
@@ -32,9 +32,18 @@ Key Prometheus metrics include:
 - `oxide_php_workers_active`, `oxide_php_worker_recycles_total`, `oxide_php_worker_restarts_total`, `oxide_php_gc_runs_total`
 - `oxide_php_memory_bytes`, `oxide_php_peak_memory_bytes`, `oxide_process_resident_memory_bytes`
 - `oxide_log_lines_dropped_total`: log lines lost because stderr was read too slowly. Should stay at 0.
-- AMQP metrics (when enabled): `oxide_amqp_connected`, `oxide_amqp_messages_received_total`, `oxide_amqp_messages_handled_total{outcome}`, `oxide_amqp_in_flight`, `oxide_amqp_reconnects_total`, `oxide_amqp_published_total`, `oxide_amqp_publish_errors_total`
+- AMQP metrics (when enabled): `oxide_amqp_connected`, `oxide_amqp_messages_received_total`, `oxide_amqp_messages_handled_total{outcome}`, `oxide_amqp_processing_seconds` (time PHP worked on a message, consumers only), `oxide_amqp_in_flight`, `oxide_amqp_reconnects_total`, `oxide_amqp_published_total`, `oxide_amqp_publish_errors_total`
+
+All `_seconds` metrics are histograms with 16 buckets from 0.1 ms to 10 s.
 
 Every request ends up in exactly one place, so `oxide_requests_total` equals the sum of `oxide_http_responses_total` plus `oxide_client_aborts_total{phase="waiting"}` plus the requests still in flight. Health checks on the main listener are included. In the same way, a settled AMQP message counts under exactly one `outcome`.
+
+### Grafana Dashboard & Alerts
+
+- [`monitoring/grafana-dashboard.json`](monitoring/grafana-dashboard.json): import it in Grafana under **Dashboards > New > Import** and pick your Prometheus data source.
+- [`monitoring/prometheus-alerts.yml`](monitoring/prometheus-alerts.yml): example alert rules. Add the file to `rule_files` in `prometheus.yml` and adjust the thresholds.
+
+Prometheus has to reach the admin listener, which only accepts local connections by default. Set `OXIDE_ADMIN_LISTEN=0.0.0.0:9090` in a container, and do not publish that port to the internet.
 
 ### Slow Application or Too Few Workers?
 

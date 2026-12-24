@@ -495,7 +495,7 @@ def responses(cls, n=1):
 
 
 PHP_RAN = {"php_requests_total": 1, "php_queue_wait_seconds_count": 1, "php_execution_seconds_count": 1}
-PHP_OK = {**PHP_RAN, "request_duration_seconds_count": 1}
+PHP_OK = {**PHP_RAN, 'request_duration_seconds_count{source="php"}': 1}
 
 
 def every_request_has_one_response(a):
@@ -525,7 +525,7 @@ def runtime_timeouts_are_counted(a):
     after = a.metrics()
     time.sleep(3)  # the worker comes back late: that must not count the request again
     late = a.metrics()
-    for k in ("oxide_timed_out_requests_total", "oxide_request_duration_seconds_count", 'oxide_http_responses_total{status_class="5xx"}'):
+    for k in ("oxide_timed_out_requests_total", 'oxide_request_duration_seconds_count{source="php"}', 'oxide_http_responses_total{status_class="5xx"}'):
         eq((after[k] - before[k], late[k] - after[k]), (1, 0), k)
     eq([x["status"] for x in access_lines(a, "/blocked")], [504], "access log")
 
@@ -555,8 +555,14 @@ def client_aborts_are_counted(a):
 
 def cache_and_static_are_logged(a):
     a.get("/api/cached/h")
+    before = a.metrics()
     a.get("/api/cached/h", headers={"X-Request-Id": "hit-1"})
     a.get("/css/app.css", "HEAD", headers={"X-Request-Id": "static-1"})
+    after = a.metrics()
+    for source, count in ("php", 0), ("cache", 1), ("static", 1):
+        k = f'oxide_request_duration_seconds_count{{source="{source}"}}'
+        eq(after[k] - before[k], count, k)
+    ok(after['oxide_request_duration_seconds_sum{source="static"}'] < 0.5, "time of a static file")
     hit, static = access_lines(a, "/api/cached/h")[-1], access_lines(a, "/css/app.css")[-1]
     eq((hit["method"], hit["status"], hit["request_id"]), ("GET", 200, "hit-1"), "cache hit")
     eq((static["method"], static["status"], static["request_id"]), ("HEAD", 200, "static-1"), "static file")

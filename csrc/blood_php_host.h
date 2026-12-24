@@ -186,14 +186,25 @@ uint64_t oxide_blood_php_in_flight(uint64_t pool_handle);
  */
 void oxide_blood_php_stats(uint64_t pool_handle, uint64_t *out_stats, size_t out_stats_len);
 
-/* Upper bounds of the queue wait and execution time histograms, in microseconds.
- * PHP_TIME_LE in src/main.blood holds the same bounds as Prometheus labels. */
+/* Upper bounds of all time histograms, in microseconds.
+ * TIME_LE in src/main.blood holds the same bounds as Prometheus labels. */
 #define OXIDE_TIME_BUCKETS 16
 #define OXIDE_TIME_BOUNDS_US { 100, 250, 500, 1000, 2500, 5000, 10000, 25000, 50000, 100000, \
                                250000, 500000, 1000000, 2500000, 5000000, 10000000 }
 
-/* Queue wait, then execution time. Each is OXIDE_TIME_BUCKETS + 1 plain (not cumulative) counts, the
+/* Who answered an HTTP request. TIME_SRC_* in src/php_ffi.blood. */
+#define OXIDE_SRC_PHP    0
+#define OXIDE_SRC_CACHE  1
+#define OXIDE_SRC_STATIC 2
+#define OXIDE_SRC_COUNT  3
+
+/* Record how long a request took. Only the shard's own HTTP thread may call this. */
+void oxide_blood_php_observe_http(uint64_t pool_handle, uint32_t shard_idx, uint32_t source, uint64_t from_ns, uint64_t to_ns);
+
+/* OXIDE_TIME_HISTS histograms: queue wait, execution, AMQP processing, then HTTP requests by source.
+ * Each is OXIDE_TIME_BUCKETS + 1 plain (not cumulative) counts, the
  * last one for everything above the largest bound, followed by the sum in microseconds. */
+#define OXIDE_TIME_HISTS (3 + OXIDE_SRC_COUNT)
 void oxide_blood_php_time_stats(uint64_t pool_handle, uint64_t *out_stats, size_t out_stats_len);
 
 /* ---------------- AMQP Consumer & Publisher Pool FFI ---------------- */

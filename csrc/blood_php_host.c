@@ -159,6 +159,12 @@ typedef struct {
     PhpJob *job;
 } RingSlot;
 
+/* Duration histogram. Only its own thread writes to it, so plain load + store is enough. */
+typedef struct {
+    _Atomic uint64_t buckets[OXIDE_TIME_BUCKETS + 1];
+    _Atomic uint64_t sum_ns;
+} TimeHist;
+
 /* Per-shard 128-byte aligned state:
  * 100% LOCK-FREE submission ring (Vyukov MPMC), completion ring (Vyukov MPSC),
  * and single-threaded shard reactor freelist! Zero mutex locks on the entire hot path!
@@ -187,15 +193,11 @@ typedef struct __attribute__((aligned(128))) {
     _Atomic int reactor_armed __attribute__((aligned(128)));
     _Atomic int closed;
     RingSlot done_slots[SHARD_SLAB_JOBS] __attribute__((aligned(128)));
+
+    TimeHist http_time[OXIDE_SRC_COUNT] __attribute__((aligned(128))); /* written by the HTTP thread */
 } ShardState;
 
 typedef struct BloodPhpPool BloodPhpPool;
-
-/* Duration histogram. Only its own worker writes to it, so plain load + store is enough. */
-typedef struct {
-    _Atomic uint64_t buckets[OXIDE_TIME_BUCKETS + 1];
-    _Atomic uint64_t sum_ns;
-} TimeHist;
 
 /* Per-worker 128-byte aligned context: ZERO cross-core false sharing or shared atomic RMWs! */
 typedef struct __attribute__((aligned(128))) {
@@ -228,6 +230,7 @@ typedef struct __attribute__((aligned(128))) {
     _Atomic int busy;          /* has a request or message to work on */
     TimeHist queue_wait;
     TimeHist execution;
+    TimeHist amqp_time;
     _Atomic uint64_t current_memory_bytes;
     _Atomic uint64_t peak_memory_bytes;
     _Atomic uint64_t async_io_ops;
@@ -272,6 +275,7 @@ typedef struct __attribute__((aligned(128))) {
     /* Per-worker AMQP consumer job state */
     OxideAmqpJob *current_amqp_job;
     int amqp_outcome_sent;
+    uint64_t amqp_started_ns;
 
     /* The request or message PHP is working on, for its log lines. NULL: none. It outlives the
      * response, so what the application logs after sending it is still attributed. */
@@ -2004,15 +2008,20 @@ static uint64_t cb_submit_redis(
 
 /* ---------------- AMQP Consumer & Publisher SAPI Callbacks ---------------- */
 
+static void finish_current_amqp_job(BloodWorkerCtx *w, int outcome, const char *error_msg, size_t error_len) {
+    OxideAmqpJob *job = w->current_amqp_job;
+    if (!job) return;
+    w->current_amqp_job = NULL;
+    time_hist_observe(&w->amqp_time, w->amqp_started_ns, host_monotonic_ns());
+    oxide_amqp_consumer_finish_job(w->pool->amqp_cons, job, outcome, error_msg, error_len);
+}
+
 static int cb_next_amqp_delivery(void *ctx, RuntimeCAmqpDelivery *out_delivery) {
     BloodWorkerCtx *w = (BloodWorkerCtx *)ctx;
     if (__builtin_expect(!w->run_active, 0)) {
         signal_worker_ready(w);
     }
-    if (w->current_amqp_job) {
-        oxide_amqp_consumer_finish_job(w->pool->amqp_cons, w->current_amqp_job, RUNTIME_AMQP_ERROR, NULL, 0);
-        w->current_amqp_job = NULL;
-    }
+    finish_current_amqp_job(w, RUNTIME_AMQP_ERROR, NULL, 0);
     if (!w->pool->amqp_cons) return 0;
     worker_set_busy(w, 0);
     w->log_ctx = NULL;
@@ -2020,6 +2029,7 @@ static int cb_next_amqp_delivery(void *ctx, RuntimeCAmqpDelivery *out_delivery) 
     if (!job) return 0;
     worker_set_busy(w, 1);
     w->current_amqp_job = job;
+    w->amqp_started_ns = host_monotonic_ns();
     oxide_log_set_request_id(&w->sync_log, out_delivery->correlation_id, out_delivery->correlation_id_len);
     w->sync_log.trace_id[0] = '\0';
     for (size_t i = 0; i < out_delivery->headers_len; i++) {
@@ -2047,11 +2057,7 @@ static void cb_finish_amqp_delivery(
     w->request_counted = 1;
     w->php_requests_local++;
     atomic_store_explicit(&w->php_requests, w->php_requests_local, memory_order_relaxed);
-    if (w->current_amqp_job) {
-        OxideAmqpJob *job = w->current_amqp_job;
-        w->current_amqp_job = NULL;
-        oxide_amqp_consumer_finish_job(w->pool->amqp_cons, job, outcome, error_msg, error_len);
-    }
+    finish_current_amqp_job(w, outcome, error_msg, error_len);
 }
 
 static int cb_publish_amqp(
@@ -2244,10 +2250,7 @@ static int cb_worker_stopped(void *ctx, int rc) {
     }
 
     if (w->current_job) finish_current_job(w, -1);
-    if (w->current_amqp_job) {
-        oxide_amqp_consumer_finish_job(p->amqp_cons, w->current_amqp_job, RUNTIME_AMQP_ERROR, NULL, 0);
-        w->current_amqp_job = NULL;
-    }
+    finish_current_amqp_job(w, RUNTIME_AMQP_ERROR, NULL, 0);
     int failed_fibers = 0;
     for (int fi = 0; fi < MAX_WORKER_FIBERS; fi++) {
         if (w->fiber_jobs[fi]) {
@@ -2958,17 +2961,26 @@ static void time_hist_sum(const TimeHist *h, uint64_t *out) {
     out[OXIDE_TIME_BUCKETS + 1] += atomic_load_explicit(&h->sum_ns, memory_order_relaxed);
 }
 
+void oxide_blood_php_observe_http(uint64_t pool_handle, uint32_t shard_idx, uint32_t source, uint64_t from_ns, uint64_t to_ns) {
+    BloodPhpPool *p = (BloodPhpPool *)(uintptr_t)pool_handle;
+    if (!p || shard_idx >= p->num_shards || source >= OXIDE_SRC_COUNT) return;
+    time_hist_observe(&p->shards[shard_idx].http_time[source], from_ns, to_ns);
+}
+
 void oxide_blood_php_time_stats(uint64_t pool_handle, uint64_t *out_stats, size_t out_stats_len) {
     enum { N = OXIDE_TIME_BUCKETS + 2 };
-    if (!pool_handle || !out_stats || out_stats_len < 2 * N) return;
+    if (!pool_handle || !out_stats || out_stats_len < OXIDE_TIME_HISTS * N) return;
     BloodPhpPool *p = (BloodPhpPool *)(uintptr_t)pool_handle;
-    memset(out_stats, 0, 2 * N * sizeof(uint64_t));
+    memset(out_stats, 0, OXIDE_TIME_HISTS * N * sizeof(uint64_t));
     for (uint32_t i = 0; i < p->num_workers; i++) {
         time_hist_sum(&p->ctxs[i].queue_wait, out_stats);
         time_hist_sum(&p->ctxs[i].execution, out_stats + N);
+        time_hist_sum(&p->ctxs[i].amqp_time, out_stats + 2 * N);
     }
-    out_stats[N - 1] /= 1000ULL;
-    out_stats[2 * N - 1] /= 1000ULL;
+    for (uint32_t s = 0; s < p->num_shards; s++) {
+        for (int k = 0; k < OXIDE_SRC_COUNT; k++) time_hist_sum(&p->shards[s].http_time[k], out_stats + (3 + k) * N);
+    }
+    for (int h = 0; h < OXIDE_TIME_HISTS; h++) out_stats[(h + 1) * N - 1] /= 1000ULL; /* ns -> us */
 }
 
 /* ---------------- AMQP FFI Bridges ---------------- */

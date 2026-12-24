@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Latency of edge cache hits and static files, RabbitMQ processing time (`oxide_amqp_processing_seconds`), and a `HELP` text for every metric.
+- A Grafana dashboard and example Prometheus alerts in `docs/monitoring`.
 - Metrics that tell a slow application from a lack of workers: `oxide_php_queue_wait_seconds`, `oxide_php_execution_seconds`, `oxide_php_queue_depth` and `oxide_php_workers_busy`.
 - Metrics `oxide_rejected_requests_total{reason}`, `oxide_rejected_connections_total`, `oxide_client_aborts_total{phase}` and `oxide_php_errors_total`, also in `/_oxide/stats`.
 - PHP sees the request ID in the `X-Request-Id` header, also when OxidePHP generated it. PHP log lines have the request ID and the worker, and all lines have the trace ID of a W3C `traceparent` header.
@@ -30,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Edge cache hits served with gzip or zstd now have a current `Date` header. Before, they repeated the date from when the response was cached.
 
 ### Changed
+- `oxide_request_duration_seconds` has a `source` label (`php`, `cache`, `static`) and four more buckets, three of them below 1 ms. Before, it only covered PHP responses: add `source="php"` to existing queries to keep their meaning.
 - Log lines are written by a background thread, so a slow log collector no longer blocks requests. Lines that do not fit into its buffer are dropped and counted.
 - JSON logs: `5xx` access log lines have the level `ERROR` instead of `INFO`, and the startup line goes to stderr like the rest of the log.
 - An invalid `X-Request-Id` from a client is replaced before PHP sees it.
