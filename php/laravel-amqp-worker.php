@@ -37,11 +37,23 @@ $app = require $appDir . '/bootstrap/app.php';
 $consoleKernel = $app->make(ConsoleKernel::class);
 $consoleKernel->bootstrap();
 
-$defaultLocale = $app->getLocale();
-
 // Static per ZTS worker thread — bind once at boot instead of per message
 Container::setInstance($app);
 Facade::setFacadeApplication($app);
+
+// With the oxidephp/laravel package installed, let it run the consumer: it adds queued jobs, #[Consume]
+// handlers and retries. OXIDE_AMQP_HANDLER and event listeners keep working as described above.
+$packageDispatcher = 'OxidePhp\\Laravel\\Queue\\DeliveryDispatcher';
+if ($app->bound($packageDispatcher) && method_exists($packageDispatcher, 'withArrayDeliveries')) {
+    $dispatcher = $app->make($packageDispatcher)->withArrayDeliveries();
+    while (oxide_handle_amqp_delivery([$dispatcher, 'handle'])) {
+        // Persistent worker loop; exits cleanly on SIGTERM or memory/request recycle
+    }
+
+    return;
+}
+
+$defaultLocale = $app->getLocale();
 
 $cachedConfig = $app->resolved('config') ? $app->make('config') : null;
 $cachedEvents = $app->make('events');

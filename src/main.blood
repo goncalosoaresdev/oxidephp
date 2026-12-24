@@ -683,6 +683,8 @@ pub fn build_prometheus_metrics_body(st: RuntimeShared) -> str needs { PhpHost, 
         metric_head(mut out, "oxide_amqp_publish_errors_total", "counter", "Messages that could not be published.")
         out.push_str("oxide_amqp_publish_errors_total ${aq.publish_errors}\n")
     }
+    let user_sec: str = php_user_metrics()
+    out.push_str(user_sec)
     std.text.from_utf8_lossy(out.view_of())
 }
 
