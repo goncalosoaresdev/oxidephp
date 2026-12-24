@@ -76,15 +76,12 @@ if ($handlerSpec !== '') {
 }
 
 // Facades keep the object they resolved. For a scoped binding, such as Laravel's Context, that would be
-// the object of an earlier message, so they have to be reset together.
-$forgetScoped = \Closure::bind(static function (Application $app): void {
+// the object of an earlier message, so they have to be reset together. Clear all of them: a facade can use
+// an alias, so its name need not match the binding.
+$forgetScoped = static function (Application $app): void {
     $app->forgetScopedInstances();
-    foreach ($app->scopedInstances as $abstract) {
-        if (is_string($abstract)) {
-            Facade::clearResolvedInstance($abstract);
-        }
-    }
-}, null, Container::class);
+    Facade::clearResolvedInstances();
+};
 
 $flushDeliveryState = static function () use (
     $app,

@@ -356,22 +356,20 @@ if (is_string($flushHookPath) && $flushHookPath !== '') {
     $customFlushHook = $loadedHook;
 }
 
-// Facades keep the object they resolved. For a scoped binding, such as Laravel's Context, that would be
-// the object of whichever request ran before.
-$clearScopedFacades = \Closure::bind(static function (\Illuminate\Foundation\Application $app): void {
-    foreach ($app->scopedInstances as $abstract) {
-        if (is_string($abstract)) {
-            \Illuminate\Support\Facades\Facade::clearResolvedInstance($abstract);
-        }
-    }
-}, null, \Illuminate\Container\Container::class);
+// Facades keep the object they resolved, in one list for the whole thread. Each request gets its own list,
+// which is put aside while the request waits for I/O: otherwise it would use objects of another request.
+$swapFacades = \Closure::bind(static function (array $resolved): array {
+    $previous = \Illuminate\Support\Facades\Facade::$resolvedInstance;
+    \Illuminate\Support\Facades\Facade::$resolvedInstance = $resolved;
+    return $previous;
+}, null, \Illuminate\Support\Facades\Facade::class);
 
-$activateSandbox = static function (\Illuminate\Foundation\Application $sandbox, \Illuminate\Http\Request $req) use ($clearScopedFacades): void {
+$activateSandbox = static function (\Illuminate\Foundation\Application $sandbox, \Illuminate\Http\Request $req, array $facades = []) use ($swapFacades): void {
     \Illuminate\Container\Container::setInstance($sandbox);
     \Illuminate\Support\Facades\Facade::setFacadeApplication($sandbox);
+    $swapFacades($facades);
     $sandbox->instance('request', $req);
     \Illuminate\Support\Facades\Facade::clearResolvedInstance('request');
-    $clearScopedFacades($sandbox);
     if ($sandbox->resolved('url')) {
         $sandbox->make('url')->setRequest($req);
     }
@@ -491,7 +489,7 @@ $handler = static function (int $reqId, \Illuminate\Http\Request $laravelRequest
     }
 };
 
-/** @var array<int, array{fiber: Fiber, req_id: int, ctx: array, req: \Illuminate\Http\Request}> $waiting */
+/** @var array<int, array{fiber: Fiber, req_id: int, ctx: array, req: \Illuminate\Http\Request, facades: array<string, mixed>}> $waiting */
 $waiting = [];
 $activeCount = 0;
 
@@ -516,6 +514,7 @@ while (($event = oxide_poll_laravel_event($activeCount, $maxFibers)) !== null) {
                     'req_id' => $reqId,
                     'ctx' => $ctx,
                     'req' => $laravelReq,
+                    'facades' => $swapFacades([]),
                 ];
             }
         } catch (\Throwable $e) {
@@ -541,12 +540,13 @@ while (($event = oxide_poll_laravel_event($activeCount, $maxFibers)) !== null) {
         $ctx = $entry['ctx'];
 
         try {
-            $activateSandbox($ctx['app'], $entry['req']);
+            $activateSandbox($ctx['app'], $entry['req'], $entry['facades']);
             $nextOp = $fiber->resume($event);
             if ($fiber->isTerminated()) {
                 $releaseSandbox($ctx);
                 $activeCount--;
             } else {
+                $entry['facades'] = $swapFacades([]);
                 $waiting[(int) $nextOp] = $entry;
             }
         } catch (\Throwable $e) {

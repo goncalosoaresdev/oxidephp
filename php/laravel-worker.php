@@ -32,15 +32,12 @@ $app = require $appDir . '/bootstrap/app.php';
 $kernel = $app->make(Kernel::class);
 
 // Facades keep the object they resolved. For a scoped binding, such as Laravel's Context, that would be
-// the object of an earlier request, so they have to be reset together.
-$forgetScoped = \Closure::bind(static function (Application $app): void {
+// the object of an earlier request, so they have to be reset together. Clear all of them: a facade can use
+// an alias, so its name need not match the binding.
+$forgetScoped = static function (Application $app): void {
     $app->forgetScopedInstances();
-    foreach ($app->scopedInstances as $abstract) {
-        if (is_string($abstract)) {
-            Facade::clearResolvedInstance($abstract);
-        }
-    }
-}, null, Container::class);
+    Facade::clearResolvedInstances();
+};
 
 // Warm up Laravel bootstrappers once before serving live traffic
 $warmupReq = Request::create('/up', 'GET');
