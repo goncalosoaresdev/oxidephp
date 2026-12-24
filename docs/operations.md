@@ -18,14 +18,26 @@ Key Prometheus metrics include:
 
 - `oxide_up`, `oxide_info{php_version}`
 - `oxide_requests_total`, `oxide_http_responses_total{status_class}`
-- `oxide_request_duration_seconds` (12-bucket histogram from 1 ms to 10 s)
+- `oxide_request_duration_seconds` (12-bucket histogram from 1 ms to 10 s; PHP responses only, until the headers are ready)
 - `oxide_active_connections`, `oxide_in_flight_requests`
 - `oxide_edge_hits_total`, `oxide_cache_hits_total`, `oxide_cache_misses_total`
 - `oxide_compressed_responses_total`, `oxide_streamed_responses_total`
-- `oxide_timed_out_requests_total`, `oxide_rejected_body_too_large_total`
+- `oxide_timed_out_requests_total`: requests ended by `OXIDE_REQUEST_TIMEOUT`. A `504` your application returns is not included.
+- `oxide_rejected_requests_total{reason}`: requests answered without PHP: `overloaded` (the PHP queue is full), `shutting_down`, `body_too_large`, `headers_too_large`, `request_timeout`, `unsupported`, `bad_request`. `oxide_rejected_body_too_large_total` is kept for existing dashboards.
+- `oxide_rejected_connections_total`: connections closed because of `OXIDE_MAX_CONNECTIONS`
+- `oxide_client_aborts_total{phase}`: clients that disconnected while `waiting` for the response or while it was `streaming`
+- `oxide_php_errors_total`: uncaught exceptions and fatal errors. Exceptions that Laravel or a Fiber worker script catches and turns into a response are not included.
 - `oxide_php_workers_active`, `oxide_php_worker_recycles_total`, `oxide_php_worker_restarts_total`, `oxide_php_gc_runs_total`
 - `oxide_php_memory_bytes`, `oxide_php_peak_memory_bytes`, `oxide_process_resident_memory_bytes`
 - AMQP metrics (when enabled): `oxide_amqp_connected`, `oxide_amqp_messages_received_total`, `oxide_amqp_messages_handled_total{outcome}`, `oxide_amqp_in_flight`, `oxide_amqp_reconnects_total`, `oxide_amqp_published_total`, `oxide_amqp_publish_errors_total`
+
+Every request ends up in exactly one place, so `oxide_requests_total` equals the sum of `oxide_http_responses_total` plus `oxide_client_aborts_total{phase="waiting"}` plus the requests still in flight. Health checks on the main listener are included. In the same way, a settled AMQP message counts under exactly one `outcome`.
+
+A rising `oxide_rejected_requests_total{reason="overloaded"}` means that PHP cannot keep up: add workers or raise `OXIDE_MAX_QUEUE`.
+
+### Access Log
+
+`OXIDE_ACCESS_LOG=all` logs every request except health checks, including static files, edge cache hits and rejected requests. A client that disconnected before its response is logged with status `499`. With `errors` (the default), requests rejected because of overload are summed up in one line per second instead of one line each.
 
 ## Worker Lifecycle & Hardening
 

@@ -35,6 +35,9 @@ priv const READ_CHUNK_BYTES: u64 = 8192u64
 priv const RX_COMPACT_CAP: u64 = 65536u64
 priv const ACCEPT_BUDGET: u64 = 256u64
 
+/// PhpHost.submit_async() result while the pool is closing; any other failure means the queue is full
+priv const SUBMIT_SHUTTING_DOWN: i32 = -1i32
+
 priv const REQ_FLAG_ACCEPT_ENC: i32 = 1i32
 priv const REQ_FLAG_HEAD: i32 = 2i32
 priv const REQ_FLAG_KEEP_ALIVE: i32 = 4i32
@@ -593,16 +596,108 @@ priv fn format_simple_error_wire(status: u16, reason: str, body: str, extra: str
     out.view_of().to_vec()
 }
 
+priv fn method_name(m: http.Method) -> str {
+    match m {
+        http.Method.Get => "GET",
+        http.Method.Head => "HEAD",
+        http.Method.Post => "POST",
+        http.Method.Put => "PUT",
+        http.Method.Delete => "DELETE",
+        http.Method.Patch => "PATCH",
+        http.Method.Options => "OPTIONS",
+        _ => "-",
+    }
+}
+
+/// Path of a parsed request, for the access log.
+priv fn head_path(rx_req: [u8], head: http.RequestHead) -> str {
+    let t: [u8] = span_slice(rx_req, head.target)
+    let plen: u64 = std.num.min<u64>(head.path_len.to_u64(), t.len())
+    std.text.from_utf8_lossy(t[0u64..plen])
+}
+
+/// The client's own X-Request-Id, or "" if it sent none or an invalid one.
+priv fn client_request_id(raw_hdrs: [u8]) -> str {
+    match find_header_val_slice(raw_hdrs, HDR_XREQID_BYTES[0u64..12u64]) {
+        .Some(v) => if is_valid_request_id_bytes(v) { std.text.from_utf8_lossy(v) } else { "" },
+        .None => "",
+    }
+}
+
+/// Client IP after resolving X-Forwarded-For from trusted proxies.
+priv fn slot_client_ip(opts: ShardOpts, slot: FastConn, raw_hdrs: [u8]) -> str {
+    if !opts.has_trusted_proxies { return slot.peer_ip.clone() }
+    let xff_s: str = match find_header_val_slice(raw_hdrs, HDR_XFF_BYTES[0u64..15u64]) {
+        .Some(v) => std.text.from_utf8_lossy(v),
+        .None => "",
+    }
+    resolve_client_ip(opts.trusted_proxies, slot.peer_ip.clone(), xff_s)
+}
+
+/// Access log for a response served without PHP (static file, edge cache, stats).
+priv fn log_edge_response(
+    opts: ShardOpts,
+    slot: FastConn,
+    raw_hdrs: [u8],
+    method: http.Method,
+    path_b: [u8],
+    status: u16,
+    start_ns: u64,
+) needs { std.sys.Clock, std.sys.Stdio } {
+    if !access_log_wants(opts.access_log, status) { return }
+    let end_ns: u64 = std.sys.Clock.now()
+    let lat_us: u64 = if end_ns > start_ns { (end_ns - start_ns) / 1000u64 } else { 0u64 }
+    emit_access_log(opts.access_log, opts.log_format, method_name(method), std.text.from_utf8_lossy(path_b), status, lat_us, slot_client_ip(opts, slot, raw_hdrs), client_request_id(raw_hdrs))
+}
+
+/// The client closed the connection before its response was complete. Call before closing the slot.
+/// Every request ends up in exactly one of oxide_http_responses_total or
+/// oxide_client_aborts_total{phase="waiting"}.
+priv fn record_client_abort(
+    slot: FastConn,
+    shared: std.sync.Shared<RuntimeShared>,
+    opts: ShardOpts,
+    now_ns: u64,
+) needs { std.sys.Stdio } {
+    if slot.state == CONN_WAITING_PHP {
+        std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| {
+            let _ = st.aborted_waiting.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        })
+        if access_log_wants(opts.access_log, 499u16) {
+            // 499 is nginx's "client closed request". Nothing was sent, so it is not a counted status.
+            let lat_us: u64 = if now_ns > slot.req_start_ns { (now_ns - slot.req_start_ns) / 1000u64 } else { 0u64 }
+            emit_access_log(opts.access_log, opts.log_format, slot.req_method.clone(), slot.req_path.clone(), 499u16, lat_us, slot.req_client_ip.clone(), slot.req_id.clone())
+        }
+    } else if slot.state == CONN_STREAMING && slot.stream_job != 0u64 {
+        std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| {
+            let _ = st.aborted_streaming.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        })
+    }
+}
+
+/// Refuse a request that never reaches PHP. The only place that sends these responses, so each one is
+/// counted (request, status, reason) and logged exactly once.
 priv fn send_rejected_status(
     mut poller: std.sys.Poller,
     mut slot: FastConn,
     slot_idx: u32,
+    shard_idx: u32,
+    shared: std.sync.Shared<RuntimeShared>,
+    opts: ShardOpts,
+    method: str,
+    path: str,
     status: u16,
     date_37: [u8],
     now_ms: u64,
     idle_ms: u64,
     write_ms: u64,
-) -> bool needs { std.sys.Net, std.sys.Poll } {
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| {
+        bump_shard_req(st, shard_idx)
+        record_shard_status(st, shard_idx, status)
+        record_reject(st.rejected, status)
+    })
+    emit_access_log(opts.access_log, opts.log_format, method, path, status, 0u64, slot.peer_ip.clone(), "")
     let (reason, body) = if status == 413u16 {
         ("Content Too Large", "{\"error\":\"payload_too_large\"}")
     } else if status == 414u16 {
@@ -773,11 +868,7 @@ priv fn dispatch_parsed_request(
         http.Method.Options => METHOD_OPTIONS_BYTES[0u64..7u64],
         _ => {
             // TRACE & co: never hand PHP a method the client did not send
-            std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| {
-                bump_shard_req(st, shard_idx)
-                record_shard_status(st, shard_idx, 501u16)
-            })
-            return send_rejected_status(mut poller, mut slot, slot_idx, 501u16, date_37, now_ms, idle_ms, write_ms)
+            return send_rejected_status(mut poller, mut slot, slot_idx, shard_idx, shared, opts, "-", std.text.from_utf8_lossy(path_b), 501u16, date_37, now_ms, idle_ms, write_ms)
         },
     }
 
@@ -785,11 +876,14 @@ priv fn dispatch_parsed_request(
     if (head.method == http.Method.Get || head.method == http.Method.Head)
         && (fast_bytes_eq(path_b, PATH_HEALTHZ_BYTES[0u64..8u64]) || fast_bytes_eq(path_b, PATH_UP_BYTES[0u64..3u64]))
     {
+        let php_ok: bool = PhpHost.healthy(pool_handle) != 0i32
         let lc: u8 = std.sync.Shared.with<RuntimeShared, u8>(shared, |st: RuntimeShared| -> u8 {
+            let cur: u8 = st.lifecycle.value.load(std.sync.Ordering.Relaxed)
             bump_shard_req(st, shard_idx)
-            st.lifecycle.value.load(std.sync.Ordering.Relaxed)
+            record_shard_status(st, shard_idx, if cur == LIFECYCLE_READY && php_ok { 200u16 } else { 503u16 })
+            cur
         })
-        let unhealthy: bool = lc == LIFECYCLE_READY && PhpHost.healthy(pool_handle) == 0i32
+        let unhealthy: bool = lc == LIFECYCLE_READY && !php_ok
         if !keep_alive || unhealthy || head.method == http.Method.Head {
             let (st_code, st_body) = if unhealthy {
                 (503u16, HEALTHZ_UNHEALTHY_JSON)
@@ -824,6 +918,7 @@ priv fn dispatch_parsed_request(
             record_shard_status(st, shard_idx, 200u16)
             build_stats_json_body(st)
         })
+        log_edge_response(opts, slot, span_slice(rx_req, head.headers), head.method, path_b, 200u16, now_ns)
         let (w, _, _) = format_wire_response_vec(200u16, "application/json", "", std.bytes.of_str(stats_json).view_of(), date_37, !keep_alive, head.method == http.Method.Head)
         return send_wire_direct(mut poller, mut slot, slot_idx, w.view_of(), !keep_alive, now_ms, idle_ms, write_ms)
     }
@@ -866,9 +961,7 @@ priv fn dispatch_parsed_request(
                 let _ = st.edge_hits.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
                 record_shard_status(st, shard_idx, st_code)
             })
-            if opts.access_log != ACCESS_LOG_OFF {
-                emit_access_log(opts.access_log, opts.log_format, "GET", std.text.from_utf8_lossy(path_b), st_code, 0u64, slot.peer_ip.clone(), "")
-            }
+            log_edge_response(opts, slot, raw_hdrs, head.method, path_b, st_code, now_ns)
             if reply.file_fd < 0i32 {
                 return send_wire_direct(mut poller, mut slot, slot_idx, reply.wire.view_of(), !keep_alive, now_ms, idle_ms, write_ms)
             }
@@ -920,6 +1013,7 @@ priv fn dispatch_parsed_request(
             write_ms,
         )
         if hit {
+            log_edge_response(opts, slot, raw_hdrs, head.method, path_b, 200u16, now_ns)
             return closed
         }
         // Only a GET may fill the cache: a HEAD response has no body to store
@@ -945,12 +1039,7 @@ priv fn dispatch_parsed_request(
     // Optional trusted proxy client IP resolution (zero cost when trusted_proxies is empty!)
     let resolved_ip_owned: Vec<u8> = Vec.new()
     if opts.has_trusted_proxies {
-        let xff_s: str = match find_header_val_slice(raw_hdrs, HDR_XFF_BYTES[0u64..15u64]) {
-            .Some(v) => std.text.from_utf8_lossy(v),
-            .None => "",
-        }
-        let cip: str = resolve_client_ip(opts.trusted_proxies, slot.peer_ip.clone(), xff_s)
-        resolved_ip_owned = std.bytes.of_str(cip)
+        resolved_ip_owned = std.bytes.of_str(slot_client_ip(opts, slot, raw_hdrs))
     } else if slot.peer_ip != "127.0.0.1" {
         resolved_ip_owned = std.bytes.of_str(slot.peer_ip.clone())
     }
@@ -1017,9 +1106,19 @@ priv fn dispatch_parsed_request(
     }
 
     // Overloaded backpressure: 503 Service Unavailable + Retry-After: 1
+    let full: bool = rc != SUBMIT_SHUTTING_DOWN
     std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| {
         record_shard_status(st, shard_idx, 503u16)
+        let _ = if full {
+            st.rejected.overloaded.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        } else {
+            st.rejected.shutting_down.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        }
     })
+    // At the default `errors` level the shard loop writes one summary line per second instead
+    if opts.access_log == ACCESS_LOG_ALL || !full {
+        emit_access_log(opts.access_log, opts.log_format, slot.req_method.clone(), slot.req_path.clone(), 503u16, 0u64, slot.req_client_ip.clone(), slot.req_id.clone())
+    }
     send_wire_direct(mut poller, mut slot, slot_idx, overloaded_wire, !keep_alive, now_ms, idle_ms, write_ms)
 }
 
@@ -1085,15 +1184,12 @@ priv fn process_slot_rx(
                 Option.Some(slot.chunk_dec.feed_bounded(rem, mut slot.chunk_body, max_body)?)
             } catch {
                 http.BodyTooLarge { .. } => {
-                    std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| {
-                        let _ = st.rejected_body_too_large.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
-                        record_shard_status(st, shard_idx, 413u16)
-                    })
-                    return send_rejected_status(mut poller, mut slot, slot_idx, 413u16, date_37, now_ms, idle_ms, write_ms)
+                    let (m, pa): (str, str) = (method_name(slot.chunk_head.method), head_path(slot.chunk_head_rx.view_of(), slot.chunk_head))
+                    return send_rejected_status(mut poller, mut slot, slot_idx, shard_idx, shared, opts, m, pa, 413u16, date_37, now_ms, idle_ms, write_ms)
                 },
                 _ => {
-                    std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| { record_shard_status(st, shard_idx, 400u16) })
-                    return send_rejected_status(mut poller, mut slot, slot_idx, 400u16, date_37, now_ms, idle_ms, write_ms)
+                    let (m, pa): (str, str) = (method_name(slot.chunk_head.method), head_path(slot.chunk_head_rx.view_of(), slot.chunk_head))
+                    return send_rejected_status(mut poller, mut slot, slot_idx, shard_idx, shared, opts, m, pa, 400u16, date_37, now_ms, idle_ms, write_ms)
                 },
             }
             if consumed_res is .Some(used) {
@@ -1149,7 +1245,7 @@ priv fn process_slot_rx(
         let .Some(head_end_abs) = head_end_opt else {
             let buffered: u64 = rx_v.len() - slot.rx_at
             if buffered > MAX_HEAD_BYTES {
-                return send_rejected_status(mut poller, mut slot, slot_idx, 431u16, date_37, now_ms, idle_ms, write_ms)
+                return send_rejected_status(mut poller, mut slot, slot_idx, shard_idx, shared, opts, "-", "-", 431u16, date_37, now_ms, idle_ms, write_ms)
             }
             if slot.rx_phase == RX_IDLE {
                 slot.rx_phase = RX_HEAD
@@ -1161,7 +1257,7 @@ priv fn process_slot_rx(
 
         let head_len: u64 = head_end_abs - slot.rx_at
         if head_len > MAX_HEAD_BYTES {
-            return send_rejected_status(mut poller, mut slot, slot_idx, 431u16, date_37, now_ms, idle_ms, write_ms)
+            return send_rejected_status(mut poller, mut slot, slot_idx, shard_idx, shared, opts, "-", "-", 431u16, date_37, now_ms, idle_ms, write_ms)
         }
 
         // Strict RFC 9112 parsing + request smuggling rejection via pkg/http's battle-tested parser!
@@ -1174,18 +1270,13 @@ priv fn process_slot_rx(
         let head: http.RequestHead = match head_res {
             .Ok(h) => h,
             .Err(http.Rejected { status, at: _ }) => {
-                std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| { record_shard_status(st, shard_idx, status) })
-                return send_rejected_status(mut poller, mut slot, slot_idx, status, date_37, now_ms, idle_ms, write_ms)
+                return send_rejected_status(mut poller, mut slot, slot_idx, shard_idx, shared, opts, "-", "-", status, date_37, now_ms, idle_ms, write_ms)
             },
         }
 
         // Enforce body size limit before reading body
         if !head.chunked && head.content_length > max_body {
-            std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| {
-                let _ = st.rejected_body_too_large.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
-                record_shard_status(st, shard_idx, 413u16)
-            })
-            return send_rejected_status(mut poller, mut slot, slot_idx, 413u16, date_37, now_ms, idle_ms, write_ms)
+            return send_rejected_status(mut poller, mut slot, slot_idx, shard_idx, shared, opts, method_name(head.method), head_path(req_slice, head), 413u16, date_37, now_ms, idle_ms, write_ms)
         }
 
         // Send 100 Continue if requested and body isn't already buffered
@@ -1270,6 +1361,7 @@ priv fn record_php_response(
     opts: ShardOpts,
     resp_status: u16,
     is_stream: bool,
+    timed_out: bool,
     now_ns: u64,
 ) needs { std.sys.Stdio } {
     let lat_us: u64 = if now_ns > slot.req_start_ns { (now_ns - slot.req_start_ns) / 1000u64 } else { 0u64 }
@@ -1277,7 +1369,7 @@ priv fn record_php_response(
     std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| {
         record_shard_status(st, shard_idx, resp_status)
         if is_stream { let _ = st.streamed_responses.value.fetch_add(1u64, std.sync.Ordering.Relaxed) }
-        if resp_status == 504u16 { let _ = st.timed_out_requests.value.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+        if timed_out { let _ = st.timed_out_requests.value.fetch_add(1u64, std.sync.Ordering.Relaxed) }
     })
     if opts.access_log != ACCESS_LOG_OFF {
         emit_access_log(opts.access_log, opts.log_format, slot.req_method.clone(), slot.req_path.clone(), resp_status, lat_us, slot.req_client_ip.clone(), slot.req_id.clone())
@@ -1338,6 +1430,7 @@ priv fn complete_php_slot(
     wire_bytes: [u8],
     resp_status: u16,
     is_stream: bool,
+    timed_out: bool,
     close_after: bool,
     date_37: [u8],
     healthz_ok_wire: [u8],
@@ -1353,7 +1446,7 @@ priv fn complete_php_slot(
     mut req_seq: u64,
     mut hbatch: HistogramBatch,
 ) -> bool needs { PhpHost, Posix, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    record_php_response(mut hbatch, slot, shard_idx, shared, opts, resp_status, is_stream, now_ns)
+    record_php_response(mut hbatch, slot, shard_idx, shared, opts, resp_status, is_stream, timed_out, now_ns)
     let should_close: bool = send_wire_direct(mut poller, mut slot, sidx, wire_bytes, close_after, now_ms, idle_ms, write_ms)
     if should_close {
         return true
@@ -1389,7 +1482,6 @@ priv fn drain_fast_php_completions(
     healthz_draining_wire: [u8],
     overloaded_wire: [u8],
     now_ms: u64,
-    now_ns: u64,
     draining: bool,
     idle_ms: u64,
     write_ms: u64,
@@ -1413,6 +1505,8 @@ priv fn drain_fast_php_completions(
             mut wire_buf.view_of_mut(),
         )
         if count == 0u64 { break }
+        // The loop clock is from before these jobs ran: with it, fast requests would measure as 0 ms
+        let done_ns: u64 = std.sys.Clock.now()
         let wire_v: [u8] = wire_buf.view_of()
         let i: u64 = 0u64
         while i < count {
@@ -1428,6 +1522,7 @@ priv fn drain_fast_php_completions(
             let is_cacheable: bool = ((off_flags >> 50u64) & 1u64) != 0u64
             let enc_bits: u64 = (off_flags >> 51u64) & 3u64
             let is_head_req: bool = ((off_flags >> 53u64) & 1u64) != 0u64
+            let timed_out: bool = ((off_flags >> 54u64) & 1u64) != 0u64
             let wire_off: u64 = off_flags & 0xFFFF_FFFFu64
             let wire_len: u64 = meta[base + 2u64]
             let deferred_job: u64 = meta[base + 3u64]
@@ -1442,7 +1537,9 @@ priv fn drain_fast_php_completions(
                     if first {
                         slots[sidx_u64].state = CONN_STREAMING
                         slots[sidx_u64].stream_job = deferred_job
-                        record_php_response(mut hbatch, slots[sidx_u64], shard_idx, shared, opts, resp_status, true, now_ns)
+                        record_php_response(mut hbatch, slots[sidx_u64], shard_idx, shared, opts, resp_status, true, timed_out, done_ns)
+                    } else if timed_out {
+                        std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| { let _ = st.timed_out_requests.value.fetch_add(1u64, std.sync.Ordering.Relaxed) })
                     }
                     // Waiting for the socket already: the writable event pumps this data too
                     if first || slots[sidx_u64].poll_interest != INTEREST_WRITE {
@@ -1451,9 +1548,10 @@ priv fn drain_fast_php_completions(
                                 mut poller, mut slots[sidx_u64], sidx, shard_idx, pool_handle, shared, opts,
                                 cache_prefixes, mut l1, conn_limits, max_body, date_37,
                                 healthz_ok_wire, healthz_starting_wire, healthz_draining_wire, overloaded_wire,
-                                now_ms, now_ns, draining, idle_ms, write_ms, req_timeout_ms, mut req_seq,
+                                now_ms, done_ns, draining, idle_ms, write_ms, req_timeout_ms, mut req_seq,
                             )
                         if closed {
+                            record_client_abort(slots[sidx_u64], shared, opts, done_ns)
                             close_fast_slot(mut poller, mut slots[sidx_u64], sidx, mut free_slots, mut open_count)
                             std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| { let _ = st.active_connections.value.fetch_sub(1u64, std.sync.Ordering.Relaxed) })
                         }
@@ -1484,7 +1582,7 @@ priv fn drain_fast_php_completions(
                         ct_s,
                         hdr_s,
                         body_b.view_of()[0u64..body_len],
-                        now_ns + ttl_ns,
+                        done_ns + ttl_ns,
                         date_37,
                         req_enc,
                         close_after,
@@ -1498,7 +1596,7 @@ priv fn drain_fast_php_completions(
                     let target_s: str = std.text.from_utf8_lossy(slots[sidx_u64].cache_target.view_of())
                     let cache_key: str = "$host_s|$target_s"
                     std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| {
-                        shard_put_entry(st, cache_key, entry, ttl_ns, now_ns)
+                        shard_put_entry(st, cache_key, entry, ttl_ns, done_ns)
                         let _ = st.cache_misses.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
                         if did_comp {
                             let _ = st.compressed_responses.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
@@ -1515,9 +1613,9 @@ priv fn drain_fast_php_completions(
                     if complete_php_slot(
                         mut poller, mut slots[sidx_u64], sidx, shard_idx, pool_handle, shared, opts,
                         cache_prefixes, mut l1, conn_limits, max_body, miss_wire.view_of(),
-                        resp_status, is_stream, close_after, date_37,
+                        resp_status, is_stream, timed_out, close_after, date_37,
                         healthz_ok_wire, healthz_starting_wire, healthz_draining_wire, overloaded_wire,
-                        now_ms, now_ns, draining, idle_ms, write_ms, req_timeout_ms, mut req_seq, mut hbatch,
+                        now_ms, done_ns, draining, idle_ms, write_ms, req_timeout_ms, mut req_seq, mut hbatch,
                     ) {
                         close_fast_slot(mut poller, mut slots[sidx_u64], sidx, mut free_slots, mut open_count)
                         std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| { let _ = st.active_connections.value.fetch_sub(1u64, std.sync.Ordering.Relaxed) })
@@ -1538,9 +1636,9 @@ priv fn drain_fast_php_completions(
                     if complete_php_slot(
                         mut poller, mut slots[sidx_u64], sidx, shard_idx, pool_handle, shared, opts,
                         cache_prefixes, mut l1, conn_limits, max_body, big.view_of()[0u64..actual],
-                        resp_status, is_stream, close_after, date_37,
+                        resp_status, is_stream, timed_out, close_after, date_37,
                         healthz_ok_wire, healthz_starting_wire, healthz_draining_wire, overloaded_wire,
-                        now_ms, now_ns, draining, idle_ms, write_ms, req_timeout_ms, mut req_seq, mut hbatch,
+                        now_ms, done_ns, draining, idle_ms, write_ms, req_timeout_ms, mut req_seq, mut hbatch,
                     ) {
                         close_fast_slot(mut poller, mut slots[sidx_u64], sidx, mut free_slots, mut open_count)
                         std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| { let _ = st.active_connections.value.fetch_sub(1u64, std.sync.Ordering.Relaxed) })
@@ -1550,9 +1648,9 @@ priv fn drain_fast_php_completions(
                 if complete_php_slot(
                     mut poller, mut slots[sidx_u64], sidx, shard_idx, pool_handle, shared, opts,
                     cache_prefixes, mut l1, conn_limits, max_body, wire_v[wire_off..(wire_off + wire_len)],
-                    resp_status, is_stream, close_after, date_37,
+                    resp_status, is_stream, timed_out, close_after, date_37,
                     healthz_ok_wire, healthz_starting_wire, healthz_draining_wire, overloaded_wire,
-                    now_ms, now_ns, draining, idle_ms, write_ms, req_timeout_ms, mut req_seq, mut hbatch,
+                    now_ms, done_ns, draining, idle_ms, write_ms, req_timeout_ms, mut req_seq, mut hbatch,
                 ) {
                     close_fast_slot(mut poller, mut slots[sidx_u64], sidx, mut free_slots, mut open_count)
                     std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| { let _ = st.active_connections.value.fetch_sub(1u64, std.sync.Ordering.Relaxed) })
@@ -1706,6 +1804,8 @@ pub fn run_fast_http_shard(
     let req_seq: u64 = 0u64
     let last_sweep_ms: u64 = cur_now.ms
     let drain_deadline_ms: u64 = 0u64
+    let overload_seen: u64 = 0u64
+    let overload_log_ms: u64 = 0u64
 
     loop {
         let now_ms: u64 = cur_now.ms
@@ -1750,7 +1850,6 @@ pub fn run_fast_http_shard(
             healthz_drain_w.view_of(),
             overloaded_w.view_of(),
             now_ms,
-            now_ns,
             draining,
             idle_ms,
             write_ms,
@@ -1761,6 +1860,17 @@ pub fn run_fast_http_shard(
         // 2. Periodic timeout & drain sweep (every 500ms, or every turn while draining)
         if draining || (now_ms >= last_sweep_ms + 500u64) {
             last_sweep_ms = now_ms
+            // One shard reports for all of them, at most once per second
+            if shard_idx == 0u32 && opts.access_log != ACCESS_LOG_OFF && now_ms >= overload_log_ms + 1000u64 {
+                let total: u64 = std.sync.Shared.with<RuntimeShared, u64>(shared, |st: RuntimeShared| -> u64 {
+                    st.rejected.overloaded.load(std.sync.Ordering.Relaxed)
+                })
+                if total > overload_seen {
+                    emit_overload_log(opts.log_format, total - overload_seen)
+                    overload_seen = total
+                    overload_log_ms = now_ms
+                }
+            }
             let si: u64 = 0u64
             while si < slots.len() {
                 if slots[si].state != CONN_FREE {
@@ -1770,20 +1880,17 @@ pub fn run_fast_http_shard(
                         let was_php: bool = slots[si].state == CONN_WAITING_PHP
                         let was_rx_timeout: bool = timed_out && slots[si].state == CONN_READING && slots[si].rx_phase != RX_IDLE
                         if timed_out && was_php {
+                            let hb: HistogramBatch = new_histogram_batch()
+                            record_php_response(mut hb, slots[si], shard_idx, shared, opts, 504u16, false, true, now_ns)
+                            std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| { histogram_flush_batch(st.latency, hb) })
                             let w504: Vec<u8> = format_simple_error_wire(504u16, "Gateway Timeout", "{\"error\":\"gateway_timeout\"}", "", date_37)
                             let _ = send_wire_direct(mut poller, mut slots[si], si.to_u32(), w504.view_of(), true, now_ms, idle_ms, write_ms)
                         } else if was_rx_timeout {
-                            let _ = send_rejected_status(mut poller, mut slots[si], si.to_u32(), 408u16, date_37, now_ms, idle_ms, write_ms)
+                            let _ = send_rejected_status(mut poller, mut slots[si], si.to_u32(), shard_idx, shared, opts, "-", "-", 408u16, date_37, now_ms, idle_ms, write_ms)
                         }
                         close_fast_slot(mut poller, mut slots[si], si.to_u32(), mut free_slots, mut open_count)
                         std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| {
                             let _ = st.active_connections.value.fetch_sub(1u64, std.sync.Ordering.Relaxed)
-                            if timed_out && was_php {
-                                let _ = st.timed_out_requests.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
-                                record_shard_status(st, shard_idx, 504u16)
-                            } else if was_rx_timeout {
-                                record_shard_status(st, shard_idx, 408u16)
-                            }
                         })
                     }
                 }
@@ -1868,6 +1975,7 @@ pub fn run_fast_http_shard(
                     accepted += 1u64
 
                     if open_count >= max_conns {
+                        std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| { let _ = st.rejected_connections.value.fetch_add(1u64, std.sync.Ordering.Relaxed) })
                         std.sys.Net.close_quiet(move std.os.from_raw(cfd_raw))
                         continue
                     }
@@ -1924,6 +2032,7 @@ pub fn run_fast_http_shard(
             }
 
             if ev.error {
+                record_client_abort(slots[sidx_u64], shared, opts, now_ns2)
                 close_fast_slot(mut poller, mut slots[sidx_u64], sidx, mut free_slots, mut open_count)
                 std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| { let _ = st.active_connections.value.fetch_sub(1u64, std.sync.Ordering.Relaxed) })
                 continue
@@ -1944,6 +2053,7 @@ pub fn run_fast_http_shard(
                     healthz_ok_w.view_of(), healthz_start_w.view_of(), healthz_drain_w.view_of(), overloaded_w.view_of(),
                     now_ms2, now_ns2, draining, idle_ms, write_ms, req_timeout_ms, mut req_seq,
                 ) {
+                    record_client_abort(slots[sidx_u64], shared, opts, now_ns2)
                     close_fast_slot(mut poller, mut slots[sidx_u64], sidx, mut free_slots, mut open_count)
                     std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| { let _ = st.active_connections.value.fetch_sub(1u64, std.sync.Ordering.Relaxed) })
                     continue
@@ -2005,6 +2115,7 @@ pub fn run_fast_http_shard(
 
             if slots[sidx_u64].state == CONN_WAITING_PHP || slots[sidx_u64].state == CONN_STREAMING {
                 if ev.hangup {
+                    record_client_abort(slots[sidx_u64], shared, opts, now_ns2)
                     close_fast_slot(mut poller, mut slots[sidx_u64], sidx, mut free_slots, mut open_count)
                     std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| { let _ = st.active_connections.value.fetch_sub(1u64, std.sync.Ordering.Relaxed) })
                     continue
@@ -2024,6 +2135,7 @@ pub fn run_fast_http_shard(
                         }
                         let _ = std.os.into_raw(move f)
                         if read_err || (!read_blocked && read_n == 0u64) {
+                            record_client_abort(slots[sidx_u64], shared, opts, now_ns2)
                             close_fast_slot(mut poller, mut slots[sidx_u64], sidx, mut free_slots, mut open_count)
                             std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| { let _ = st.active_connections.value.fetch_sub(1u64, std.sync.Ordering.Relaxed) })
                             continue

@@ -128,6 +128,7 @@ pub struct PhpPoolStats {
     pub async_io_ops: u64,
     pub worker_restarts: u64,
     pub worker_max_php_memory_bytes: u64,
+    pub php_errors: u64,
 }
 
 @derive(Copy)
@@ -158,7 +159,7 @@ pub fn php_version_str() -> str needs { PhpHost } {
 }
 
 pub fn php_read_stats(pool_handle: u64) -> PhpPoolStats needs { PhpHost } {
-    let raw: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let raw: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
     PhpHost.stats(pool_handle, mut raw.view_of_mut())
     PhpPoolStats {
         php_requests: raw[0u64],
@@ -171,6 +172,7 @@ pub fn php_read_stats(pool_handle: u64) -> PhpPoolStats needs { PhpHost } {
         async_io_ops: raw[7u64],
         worker_restarts: raw[8u64],
         worker_max_php_memory_bytes: raw[9u64],
+        php_errors: raw[10u64],
     }
 }
 

@@ -174,6 +174,10 @@ typedef struct {
     size_t uploaded_files_len;
 } RuntimeCRequest;
 
+/* request_event() kinds */
+#define RUNTIME_REQ_TIMED_OUT 1 /* the request timeout aborted the current request */
+#define RUNTIME_REQ_PHP_ERROR 2 /* an exception nobody caught, or a fatal error */
+
 typedef struct {
     int (*next_request)(void *host_ctx, int needs_laravel_hydration, RuntimeCRequest *out_req);
     void (*send_response)(
@@ -205,6 +209,8 @@ typedef struct {
      * start a request). Return 1 to run it again on this thread, 0 to stop the worker. */
     int (*worker_stopped)(void *host_ctx, int reason);
     void (*log_message)(void *host_ctx, const char *message, size_t len);
+    /* Something went wrong in the current request (RUNTIME_REQ_*). Called before its error response. */
+    void (*request_event)(void *host_ctx, int kind);
 
     /* Fiber Event Loop & Async I/O callbacks */
     int (*poll_event)(

@@ -124,6 +124,7 @@ struct PhpJob {
     size_t resp_body_len;
     size_t resp_body_cap;
     int64_t resp_head_cl;      /* Content-Length PHP reported on a HEAD response (-1 = none) */
+    uint8_t resp_timed_out;    /* OXIDE_REQUEST_TIMEOUT ended it (not a 504 the app sent itself) */
     uint8_t resp_oom;          /* A response buffer could not grow: never send the truncated body */
 
     /* Streaming state. The worker appends framed bytes to `st_pend`; the reactor swaps it with
@@ -214,6 +215,7 @@ typedef struct __attribute__((aligned(128))) {
     _Atomic uint64_t worker_recycles;
     _Atomic uint64_t worker_restarts;
     _Atomic uint64_t gc_runs;
+    _Atomic uint64_t php_errors;
     _Atomic uint64_t current_memory_bytes;
     _Atomic uint64_t peak_memory_bytes;
     _Atomic uint64_t async_io_ops;
@@ -309,6 +311,7 @@ static inline void async_job_clear_response(PhpJob *j) {
     j->resp_status = 0;
     j->resp_head_cl = -1;
     j->resp_oom = 0;
+    j->resp_timed_out = 0;
     if (__builtin_expect(j->resp_is_stream != 0, 0)) {
         free(j->st_pend);
         free(j->st_out);
@@ -1576,6 +1579,15 @@ static void cb_log_message(void *ctx, const char *message, size_t len) {
     }
 }
 
+static void cb_request_event(void *ctx, int kind) {
+    BloodWorkerCtx *w = (BloodWorkerCtx *)ctx;
+    if (kind == RUNTIME_REQ_TIMED_OUT) {
+        if (w->current_job) w->current_job->resp_timed_out = 1;
+    } else if (kind == RUNTIME_REQ_PHP_ERROR) {
+        atomic_fetch_add_explicit(&w->php_errors, 1, memory_order_relaxed);
+    }
+}
+
 /* ---------------- Fiber Async Event Loop + Async I/O Callbacks ---------------- */
 
 static OxideAsyncIoEngine *pool_ensure_async_io(BloodPhpPool *p) {
@@ -2119,18 +2131,23 @@ static int cb_worker_stopped(void *ctx, int rc) {
         oxide_amqp_consumer_finish_job(p->amqp_cons, w->current_amqp_job, RUNTIME_AMQP_ERROR, NULL, 0);
         w->current_amqp_job = NULL;
     }
+    int failed_fibers = 0;
     for (int fi = 0; fi < MAX_WORKER_FIBERS; fi++) {
         if (w->fiber_jobs[fi]) {
+            failed_fibers++;
             PhpJob *fj = w->fiber_jobs[fi];
             w->fiber_jobs[fi] = NULL;
             w->fiber_req_ids[fi] = 0;
             worker_retire_fiber_files(w, fi);
             fj->resp_status = (rc == RUNTIME_WORKER_TIMED_OUT) ? 504 : 500;
+            fj->resp_timed_out = (rc == RUNTIME_WORKER_TIMED_OUT) ? 1 : 0;
             const char *msg = (rc == RUNTIME_WORKER_TIMED_OUT) ? "Gateway Timeout" : "Internal Server Error";
             job_append_body_raw(fj, (const uint8_t *)msg, strlen(msg));
             publish_async_completion(w, fj);
         }
     }
+    /* One fatal error takes every Fiber of the worker down with it: count it once. */
+    if (failed_fibers > 0 && rc == RUNTIME_WORKER_EXITED) cb_request_event(w, RUNTIME_REQ_PHP_ERROR);
     w->active_fiber_jobs = 0;
     worker_purge_done_files(w);
     if (w->hydration_inited) {
@@ -2175,6 +2192,7 @@ static void *php_worker_thread_main(void *arg) {
     cbs.finish_stream = cb_finish_stream;
     cbs.after_request = cb_after_request;
     cbs.log_message = cb_log_message;
+    cbs.request_event = cb_request_event;
     cbs.worker_stopped = cb_worker_stopped;
     cbs.poll_event = cb_poll_event;
     cbs.finish_request = cb_finish_request;
@@ -2638,12 +2656,16 @@ uint64_t oxide_blood_php_poll_wire_batch(
         if (__builtin_expect(job->resp_is_stream != 0, 0)) {
             pthread_mutex_lock(&job->st_mu);
             job->st_queued = 0;
+            /* The event that carries st_finished is the last one, so a timeout is reported once. */
+            uint64_t timed_out = (job->st_finished && job->resp_timed_out) ? 1ULL : 0ULL;
             pthread_mutex_unlock(&job->st_mu);
-            m[1] = flags_hi;
+            m[1] = flags_hi | (timed_out << 54);
             m[2] = 0ULL;
             m[3] = (uint64_t)(uintptr_t)job;
             continue;
         }
+
+        flags_hi |= (uint64_t)(job->resp_timed_out ? 1ULL : 0ULL) << 54;
 
         if (__builtin_expect(job->resp_cacheable != 0, 0)) {
             m[1] = flags_hi;
@@ -2768,6 +2790,7 @@ void oxide_blood_php_stats(uint64_t pool_handle, uint64_t *out_stats, size_t out
     uint64_t peak_mem = 0;
     uint64_t comp = 0;
     uint64_t async_ops = 0;
+    uint64_t php_errors = 0;
 
     for (uint32_t i = 0; i < p->num_workers; i++) {
         BloodWorkerCtx *w = &p->ctxs[i];
@@ -2782,6 +2805,7 @@ void oxide_blood_php_stats(uint64_t pool_handle, uint64_t *out_stats, size_t out
         if (wp > peak_mem) peak_mem = wp;
         comp += atomic_load_explicit(&w->compressed_responses, memory_order_relaxed);
         async_ops += atomic_load_explicit(&w->async_io_ops, memory_order_relaxed);
+        php_errors += atomic_load_explicit(&w->php_errors, memory_order_relaxed);
     }
 
     out_stats[0] = php_reqs;
@@ -2794,6 +2818,7 @@ void oxide_blood_php_stats(uint64_t pool_handle, uint64_t *out_stats, size_t out
     if (out_stats_len >= 8) out_stats[7] = async_ops;
     if (out_stats_len >= 9) out_stats[8] = restarts;
     if (out_stats_len >= 10) out_stats[9] = max_cur_mem;
+    if (out_stats_len >= 11) out_stats[10] = php_errors;
 }
 
 /* ---------------- AMQP FFI Bridges ---------------- */

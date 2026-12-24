@@ -7,7 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Metrics `oxide_rejected_requests_total{reason}`, `oxide_rejected_connections_total`, `oxide_client_aborts_total{phase}` and `oxide_php_errors_total`, also in `/_oxide/stats`.
+- Overload is logged: one summary line per second at the default `OXIDE_ACCESS_LOG=errors`, one line per request with `all`.
+
 ### Fixed
+- **Metrics add up.** Every request is now counted under exactly one response status or as a client abort. Existing dashboards can shift: health checks now count as responses, and requests rejected with `400`, `408`, `413` or `431` now count as requests.
+- `oxide_timed_out_requests_total` no longer counts a `504` that the application returned itself.
+- `php_errors` in `/_oxide/stats` was always `0`.
+- Requests that PHP could not abort in time were missing from the latency histogram and the access log. Very fast requests could be measured as 0 ms.
+- Edge cache hits, client disconnects and rejected requests are in the access log. Static files are logged with their real method, client IP, latency and request ID.
+- `oxide_amqp_messages_handled_total` counts a message once: a poison message that failed was counted as `error` and as `poison_pill`. Messages whose ack failed only count in `oxide_amqp_ack_errors_total`. `oxide_amqp_reconnects_total` no longer counts the first connection.
+- A failure to bind the admin listener is reported on stderr instead of being ignored.
 - Edge cache hits served with gzip or zstd now have a current `Date` header. Before, they repeated the date from when the response was cached.
 
 ### Changed

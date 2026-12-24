@@ -728,6 +728,10 @@ static void send_error_response(WorkerTls *w, uint16_t status, const char *msg, 
     );
 }
 
+static inline void report_request_event(WorkerTls *w, int kind) {
+    if (w->callbacks && w->callbacks->request_event) w->callbacks->request_event(w->host_ctx, kind);
+}
+
 static void dispatch_retval_response(WorkerTls *w, zval *retval);
 
 static void handle_php_exception(WorkerTls *w, const char *context) {
@@ -740,6 +744,7 @@ static void handle_php_exception(WorkerTls *w, const char *context) {
         dispatch_retval_response(w, &none);
         return;
     }
+    report_request_event(w, RUNTIME_REQ_PHP_ERROR);
     if (!ex) {
         send_error_response(w, 500, "Internal Server Error", 21);
         return;
@@ -1151,6 +1156,7 @@ static PHP_FUNCTION(runtime_handle_request) {
         }
     } zend_catch {
         bailed_out = 1;
+        report_request_event(w, worker_timed_out(w) ? RUNTIME_REQ_TIMED_OUT : RUNTIME_REQ_PHP_ERROR);
         if (worker_timed_out(w)) {
             if (w->callbacks && w->callbacks->log_message) {
                 w->callbacks->log_message(w->host_ctx, "PHP request execution timed out", 31);
@@ -1243,6 +1249,7 @@ static PHP_FUNCTION(runtime_handle_laravel_request) {
         }
     } zend_catch {
         bailed_out = 1;
+        report_request_event(w, worker_timed_out(w) ? RUNTIME_REQ_TIMED_OUT : RUNTIME_REQ_PHP_ERROR);
         if (worker_timed_out(w)) {
             if (w->callbacks && w->callbacks->log_message) {
                 w->callbacks->log_message(w->host_ctx, "Laravel request execution timed out", 35);
@@ -2257,6 +2264,7 @@ static void dispatch_amqp_retval(WorkerTls *w, zval *retval) {
 
 static void handle_amqp_php_exception(WorkerTls *w) {
     zend_object *ex = EG(exception);
+    report_request_event(w, RUNTIME_REQ_PHP_ERROR);
     if (!ex) {
         const char *msg = "Unknown PHP exception in AMQP handler";
         if (w->callbacks && w->callbacks->finish_amqp_delivery) {
@@ -2363,6 +2371,7 @@ static PHP_FUNCTION(runtime_handle_amqp_delivery) {
         }
     } zend_catch {
         bailed_out = 1;
+        report_request_event(w, worker_timed_out(w) ? RUNTIME_REQ_TIMED_OUT : RUNTIME_REQ_PHP_ERROR);
         if (worker_timed_out(w)) {
             const char *msg = "AMQP delivery execution timed out";
             if (w->callbacks && w->callbacks->log_message) {

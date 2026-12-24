@@ -368,7 +368,7 @@ assert_contains "${stats_after}" '"nacked":1' "1 explicit nack (102)"
 assert_contains "${stats_after}" '"requeued":1' "1 explicit requeue (103 first attempt)"
 assert_contains "${stats_after}" '"errors":1' "1 exception error (104)"
 assert_contains "${stats_after}" '"timeouts":1' "1 watchdog timeout (106)"
-assert_contains "${stats_after}" '"reconnects":1' "connection stayed alive through slow heartbeat job"
+assert_contains "${stats_after}" '"reconnects":0' "connection stayed alive through slow heartbeat job"
 assert_contains "${stats_after}" '"ack_errors":0' "zero ack errors"
 
 metrics_after="$(curl_net "http://amqp-consumer:9090/metrics")"

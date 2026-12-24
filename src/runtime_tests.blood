@@ -172,3 +172,48 @@ test "patch_entry_dates updates every encoding" {
     match e.gzip_wire { .Some(w) => assert std.bytes.eq(w.view_of(), new), .None => assert false }
     match e.zstd_wire { .Some(w) => assert std.bytes.eq(w.view_of(), new), .None => assert false }
 }
+
+test "latency histogram puts each duration in the right bucket" {
+    let hb: HistogramBatch = new_histogram_batch()
+    histogram_batch_observe(mut hb, 0u64)
+    histogram_batch_observe(mut hb, 1_000u64)
+    histogram_batch_observe(mut hb, 1_001u64)
+    histogram_batch_observe(mut hb, 10_000_000u64)
+    histogram_batch_observe(mut hb, 10_000_001u64)
+    assert hb.b0 == 2u64
+    assert hb.b1 == 1u64
+    assert hb.b11 == 1u64
+    // Above the last bucket: only in the total, which is what le="+Inf" reports
+    assert hb.count == 5u64
+    assert hb.sum_us == 20_002_002u64
+    let h: LatencyHistogram = new_latency_histogram()
+    histogram_flush_batch(h, hb)
+    histogram_flush_batch(h, hb)
+    assert h.b0.load(std.sync.Ordering.Relaxed) == 4u64
+    assert h.count.load(std.sync.Ordering.Relaxed) == 10u64
+}
+
+test "access log levels and line format" {
+    assert !access_log_wants(ACCESS_LOG_OFF, 500u16)
+    assert !access_log_wants(ACCESS_LOG_ERRORS, 499u16)
+    assert access_log_wants(ACCESS_LOG_ERRORS, 500u16)
+    assert access_log_wants(ACCESS_LOG_ALL, 200u16)
+    assert format_access_log_line(LOG_FMT_JSON, "HEAD", "/a\"b", 200u16, 1_050u64, "10.0.0.1", "id-1")
+        == "{\"level\":\"INFO\",\"event\":\"http_access\",\"method\":\"HEAD\",\"path\":\"/a\\\"b\",\"status\":200,\"latency_ms\":1.05,\"client_ip\":\"10.0.0.1\",\"request_id\":\"id-1\"}"
+}
+
+test "rejected requests are counted under one reason" {
+    let rc: RejectCounters = new_reject_counters()
+    record_reject(rc, 400u16)
+    record_reject(rc, 408u16)
+    record_reject(rc, 413u16)
+    record_reject(rc, 414u16)
+    record_reject(rc, 431u16)
+    record_reject(rc, 501u16)
+    record_reject(rc, 505u16)
+    assert rc.body_too_large.load(std.sync.Ordering.Relaxed) == 1u64
+    assert rc.headers_too_large.load(std.sync.Ordering.Relaxed) == 2u64
+    assert rc.request_timeout.load(std.sync.Ordering.Relaxed) == 1u64
+    assert rc.unsupported.load(std.sync.Ordering.Relaxed) == 2u64
+    assert rc.bad_request.load(std.sync.Ordering.Relaxed) == 1u64
+}

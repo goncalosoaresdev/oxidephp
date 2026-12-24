@@ -216,7 +216,33 @@ pub fn escape_json_str(s: str) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-/// Emit structured HTTP access log line (pretty or JSON). Zero work when `access_log == ACCESS_LOG_OFF`.
+/// Whether a response with this status is logged at this `OXIDE_ACCESS_LOG` level.
+@inline
+pub fn access_log_wants(access_log: u8, status: u16) -> bool {
+    access_log == ACCESS_LOG_ALL || (access_log == ACCESS_LOG_ERRORS && status >= 500u16)
+}
+
+pub fn format_access_log_line(
+    log_format: u8,
+    method: str,
+    path: str,
+    status: u16,
+    latency_us: u64,
+    client_ip: str,
+    req_id: str,
+) -> str {
+    let lat_ms: str = format_fixed_2(latency_us / 1000u64, (latency_us % 1000u64) / 10u64)
+    if log_format == LOG_FMT_JSON {
+        let ep: str = escape_json_str(path)
+        let eip: str = escape_json_str(client_ip)
+        let erid: str = escape_json_str(req_id)
+        "{\"level\":\"INFO\",\"event\":\"http_access\",\"method\":\"$method\",\"path\":\"$ep\",\"status\":$status,\"latency_ms\":$lat_ms,\"client_ip\":\"$eip\",\"request_id\":\"$erid\"}"
+    } else {
+        "[access] $method $path -> $status (${lat_ms}ms) ip=$client_ip req_id=$req_id"
+    }
+}
+
+/// Write one HTTP access log line (pretty or JSON) if `OXIDE_ACCESS_LOG` asks for it.
 pub fn emit_access_log(
     access_log: u8,
     log_format: u8,
@@ -227,20 +253,17 @@ pub fn emit_access_log(
     client_ip: str,
     req_id: str,
 ) needs { std.sys.Stdio } {
-    if access_log == ACCESS_LOG_OFF { return }
-    if access_log == ACCESS_LOG_ERRORS && status < 500u16 { return }
-    let lat_ms: str = format_fixed_2(latency_us / 1000u64, (latency_us % 1000u64) / 10u64)
+    if !access_log_wants(access_log, status) { return }
+    std.sys.Stdio.eprintln(format_access_log_line(log_format, method, path, status, latency_us, client_ip, req_id))
+}
+
+/// One summary line for all requests shed since the last one: a line per request would make an
+/// overloaded server do even more work.
+pub fn emit_overload_log(log_format: u8, count: u64) needs { std.sys.Stdio } {
     if log_format == LOG_FMT_JSON {
-        let ep: str = escape_json_str(path)
-        let eip: str = escape_json_str(client_ip)
-        let erid: str = escape_json_str(req_id)
-        std.sys.Stdio.eprintln(
-            "{\"level\":\"INFO\",\"event\":\"http_access\",\"method\":\"$method\",\"path\":\"$ep\",\"status\":$status,\"latency_ms\":$lat_ms,\"client_ip\":\"$eip\",\"request_id\":\"$erid\"}"
-        )
+        std.sys.Stdio.eprintln("{\"level\":\"WARN\",\"event\":\"overloaded\",\"status\":503,\"rejected\":$count}")
     } else {
-        std.sys.Stdio.eprintln(
-            "[access] $method $path -> $status (${lat_ms}ms) ip=$client_ip req_id=$req_id"
-        )
+        std.sys.Stdio.eprintln("[oxide] overloaded: rejected $count request(s) with 503 because the PHP queue is full")
     }
 }
 

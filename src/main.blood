@@ -31,6 +31,38 @@ pub struct ShardCounters {
     pub s5xx: std.sync.Atomic<u64>,
 }
 
+/// Requests the runtime answered itself instead of running PHP, by reason.
+pub struct RejectCounters {
+    pub overloaded: std.sync.Atomic<u64>,
+    pub shutting_down: std.sync.Atomic<u64>,
+    pub body_too_large: std.sync.Atomic<u64>,
+    pub headers_too_large: std.sync.Atomic<u64>,
+    pub request_timeout: std.sync.Atomic<u64>,
+    pub unsupported: std.sync.Atomic<u64>,
+    pub bad_request: std.sync.Atomic<u64>,
+}
+
+pub fn new_reject_counters() -> RejectCounters {
+    RejectCounters {
+        overloaded: std.sync.Atomic.new<u64>(0u64),
+        shutting_down: std.sync.Atomic.new<u64>(0u64),
+        body_too_large: std.sync.Atomic.new<u64>(0u64),
+        headers_too_large: std.sync.Atomic.new<u64>(0u64),
+        request_timeout: std.sync.Atomic.new<u64>(0u64),
+        unsupported: std.sync.Atomic.new<u64>(0u64),
+        bad_request: std.sync.Atomic.new<u64>(0u64),
+    }
+}
+
+/// Count a request that was refused before it reached the PHP queue.
+pub fn record_reject(rc: RejectCounters, status: u16) {
+    let _ = if status == 413u16 { rc.body_too_large.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+        else if status == 414u16 || status == 431u16 { rc.headers_too_large.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+        else if status == 408u16 { rc.request_timeout.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+        else if status == 501u16 || status == 505u16 { rc.unsupported.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+        else { rc.bad_request.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+}
+
 pub struct RuntimeShared {
     pub pool_handle: u64,
     pub mode: u8,
@@ -59,11 +91,13 @@ pub struct RuntimeShared {
     pub shard7: ShardCounters,
     pub cache_misses: std.sync.CachePadded<std.sync.Atomic<u64>>,
     pub compressed_responses: std.sync.CachePadded<std.sync.Atomic<u64>>,
-    pub php_errors: std.sync.CachePadded<std.sync.Atomic<u64>>,
     pub edge_hits: std.sync.CachePadded<std.sync.Atomic<u64>>,
     pub streamed_responses: std.sync.CachePadded<std.sync.Atomic<u64>>,
     pub timed_out_requests: std.sync.CachePadded<std.sync.Atomic<u64>>,
-    pub rejected_body_too_large: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    pub rejected: RejectCounters,
+    pub rejected_connections: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    pub aborted_waiting: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    pub aborted_streaming: std.sync.CachePadded<std.sync.Atomic<u64>>,
     pub active_connections: std.sync.CachePadded<std.sync.Atomic<u64>>,
     pub latency: LatencyHistogram,
 }
@@ -434,12 +468,20 @@ pub fn build_stats_json_body(st: RuntimeShared) -> str needs { PhpHost, Posix, s
     let hits: u64 = sum_shard_hits(st)
     let misses: u64 = st.cache_misses.value.load(std.sync.Ordering.Relaxed)
     let comp: u64 = st.compressed_responses.value.load(std.sync.Ordering.Relaxed) + ps.compressed_responses
-    let errs: u64 = st.php_errors.value.load(std.sync.Ordering.Relaxed)
     let cache_len: u64 = st.edge_cache.len()
     let edge_h: u64 = st.edge_hits.value.load(std.sync.Ordering.Relaxed)
     let stream_r: u64 = st.streamed_responses.value.load(std.sync.Ordering.Relaxed)
     let timed_o: u64 = st.timed_out_requests.value.load(std.sync.Ordering.Relaxed)
-    let rej_413: u64 = st.rejected_body_too_large.value.load(std.sync.Ordering.Relaxed)
+    let rej_413: u64 = st.rejected.body_too_large.load(std.sync.Ordering.Relaxed)
+    let rej_over: u64 = st.rejected.overloaded.load(std.sync.Ordering.Relaxed)
+    let rej_shut: u64 = st.rejected.shutting_down.load(std.sync.Ordering.Relaxed)
+    let rej_hdr: u64 = st.rejected.headers_too_large.load(std.sync.Ordering.Relaxed)
+    let rej_408: u64 = st.rejected.request_timeout.load(std.sync.Ordering.Relaxed)
+    let rej_unsup: u64 = st.rejected.unsupported.load(std.sync.Ordering.Relaxed)
+    let rej_bad: u64 = st.rejected.bad_request.load(std.sync.Ordering.Relaxed)
+    let rej_conn: u64 = st.rejected_connections.value.load(std.sync.Ordering.Relaxed)
+    let ab_wait: u64 = st.aborted_waiting.value.load(std.sync.Ordering.Relaxed)
+    let ab_stream: u64 = st.aborted_streaming.value.load(std.sync.Ordering.Relaxed)
     let active_c: u64 = st.active_connections.value.load(std.sync.Ordering.Relaxed)
     let (s2, s3, s4, s5) = sum_shard_statuses(st)
     let infl: u64 = PhpHost.in_flight(st.pool_handle)
@@ -452,7 +494,7 @@ pub fn build_stats_json_body(st: RuntimeShared) -> str needs { PhpHost, Posix, s
         let aq: AmqpStatsSnapshot = php_read_amqp_stats(st.pool_handle)
         let conn_b: str = if aq.connected != 0u64 { "true" } else { "false" }
         let rurl: str = php_amqp_redacted_url(st.pool_handle)
-        return "{\"runtime\":\"oxidephp\",\"mode\":\"amqp\",\"status\":\"$status_s\",\"php_version\":\"$ver\",\"url\":\"$rurl\",\"connected\":$conn_b,\"received\":${aq.received},\"acked\":${aq.acked},\"nacked\":${aq.nacked},\"requeued\":${aq.requeued},\"rejected\":${aq.rejected},\"errors\":${aq.errors},\"timeouts\":${aq.timeouts},\"poison_pills\":${aq.poison_pills},\"reconnects\":${aq.reconnects},\"ack_errors\":${aq.ack_errors},\"in_flight\":${aq.in_flight},\"published\":${aq.published},\"publish_errors\":${aq.publish_errors},\"php_requests\":${ps.php_requests},\"active_workers\":${ps.active_workers},\"worker_recycles\":${ps.worker_recycles},\"worker_restarts\":${ps.worker_restarts},\"gc_runs\":${ps.gc_runs},\"current_php_memory_bytes\":${ps.current_php_memory_bytes},\"peak_php_memory_bytes\":${ps.peak_php_memory_bytes},\"process_rss_bytes\":$rss}"
+        return "{\"runtime\":\"oxidephp\",\"mode\":\"amqp\",\"status\":\"$status_s\",\"php_version\":\"$ver\",\"url\":\"$rurl\",\"connected\":$conn_b,\"received\":${aq.received},\"acked\":${aq.acked},\"nacked\":${aq.nacked},\"requeued\":${aq.requeued},\"rejected\":${aq.rejected},\"errors\":${aq.errors},\"timeouts\":${aq.timeouts},\"poison_pills\":${aq.poison_pills},\"reconnects\":${aq.reconnects},\"ack_errors\":${aq.ack_errors},\"in_flight\":${aq.in_flight},\"published\":${aq.published},\"publish_errors\":${aq.publish_errors},\"php_requests\":${ps.php_requests},\"php_errors\":${ps.php_errors},\"active_workers\":${ps.active_workers},\"worker_recycles\":${ps.worker_recycles},\"worker_restarts\":${ps.worker_restarts},\"gc_runs\":${ps.gc_runs},\"current_php_memory_bytes\":${ps.current_php_memory_bytes},\"peak_php_memory_bytes\":${ps.peak_php_memory_bytes},\"process_rss_bytes\":$rss}"
     }
 
     let aq_pub: str = if st.amqp_enabled {
@@ -461,7 +503,7 @@ pub fn build_stats_json_body(st: RuntimeShared) -> str needs { PhpHost, Posix, s
     } else {
         ""
     }
-    "{\"runtime\":\"oxidephp\",\"status\":\"$status_s\",\"php_version\":\"$ver\",\"total_requests\":$tot,\"edge_hits\":$edge_h,\"cache_hits\":$hits,\"cache_misses\":$misses,\"cache_entries\":$cache_len,\"compressed_responses\":$comp,\"streamed_responses\":$stream_r,\"timed_out_requests\":$timed_o,\"rejected_body_too_large\":$rej_413,\"status_2xx\":$s2,\"status_3xx\":$s3,\"status_4xx\":$s4,\"status_5xx\":$s5,\"php_requests\":${ps.php_requests},\"async_io_ops\":${ps.async_io_ops},\"active_workers\":${ps.active_workers},\"active_connections\":$active_c,\"worker_recycles\":${ps.worker_recycles},\"worker_restarts\":${ps.worker_restarts},\"gc_runs\":${ps.gc_runs},\"php_errors\":$errs,\"in_flight\":$infl,\"current_php_memory_bytes\":${ps.current_php_memory_bytes},\"worker_max_php_memory_bytes\":${ps.worker_max_php_memory_bytes},\"peak_php_memory_bytes\":${ps.peak_php_memory_bytes},\"process_rss_bytes\":$rss$aq_pub}"
+    "{\"runtime\":\"oxidephp\",\"status\":\"$status_s\",\"php_version\":\"$ver\",\"total_requests\":$tot,\"edge_hits\":$edge_h,\"cache_hits\":$hits,\"cache_misses\":$misses,\"cache_entries\":$cache_len,\"compressed_responses\":$comp,\"streamed_responses\":$stream_r,\"timed_out_requests\":$timed_o,\"rejected_body_too_large\":$rej_413,\"rejected_overloaded\":$rej_over,\"rejected_shutting_down\":$rej_shut,\"rejected_headers_too_large\":$rej_hdr,\"rejected_request_timeout\":$rej_408,\"rejected_unsupported\":$rej_unsup,\"rejected_bad_request\":$rej_bad,\"rejected_connections\":$rej_conn,\"client_aborts_waiting\":$ab_wait,\"client_aborts_streaming\":$ab_stream,\"status_2xx\":$s2,\"status_3xx\":$s3,\"status_4xx\":$s4,\"status_5xx\":$s5,\"php_requests\":${ps.php_requests},\"async_io_ops\":${ps.async_io_ops},\"active_workers\":${ps.active_workers},\"active_connections\":$active_c,\"worker_recycles\":${ps.worker_recycles},\"worker_restarts\":${ps.worker_restarts},\"gc_runs\":${ps.gc_runs},\"php_errors\":${ps.php_errors},\"in_flight\":$infl,\"current_php_memory_bytes\":${ps.current_php_memory_bytes},\"worker_max_php_memory_bytes\":${ps.worker_max_php_memory_bytes},\"peak_php_memory_bytes\":${ps.peak_php_memory_bytes},\"process_rss_bytes\":$rss$aq_pub}"
 }
 
 pub fn build_prometheus_metrics_body(st: RuntimeShared) -> str needs { PhpHost, Posix, std.sys.Fs } {
@@ -473,7 +515,16 @@ pub fn build_prometheus_metrics_body(st: RuntimeShared) -> str needs { PhpHost, 
     let edge_h: u64 = st.edge_hits.value.load(std.sync.Ordering.Relaxed)
     let stream_r: u64 = st.streamed_responses.value.load(std.sync.Ordering.Relaxed)
     let timed_o: u64 = st.timed_out_requests.value.load(std.sync.Ordering.Relaxed)
-    let rej_413: u64 = st.rejected_body_too_large.value.load(std.sync.Ordering.Relaxed)
+    let rej_413: u64 = st.rejected.body_too_large.load(std.sync.Ordering.Relaxed)
+    let rej_over: u64 = st.rejected.overloaded.load(std.sync.Ordering.Relaxed)
+    let rej_shut: u64 = st.rejected.shutting_down.load(std.sync.Ordering.Relaxed)
+    let rej_hdr: u64 = st.rejected.headers_too_large.load(std.sync.Ordering.Relaxed)
+    let rej_408: u64 = st.rejected.request_timeout.load(std.sync.Ordering.Relaxed)
+    let rej_unsup: u64 = st.rejected.unsupported.load(std.sync.Ordering.Relaxed)
+    let rej_bad: u64 = st.rejected.bad_request.load(std.sync.Ordering.Relaxed)
+    let rej_conn: u64 = st.rejected_connections.value.load(std.sync.Ordering.Relaxed)
+    let ab_wait: u64 = st.aborted_waiting.value.load(std.sync.Ordering.Relaxed)
+    let ab_stream: u64 = st.aborted_streaming.value.load(std.sync.Ordering.Relaxed)
     let active_c: u64 = st.active_connections.value.load(std.sync.Ordering.Relaxed)
     let (s2, s3, s4, s5) = sum_shard_statuses(st)
     let infl: u64 = PhpHost.in_flight(st.pool_handle)
@@ -506,7 +557,7 @@ pub fn build_prometheus_metrics_body(st: RuntimeShared) -> str needs { PhpHost, 
         ""
     }
 
-    "# TYPE oxide_info gauge\noxide_info{php_version=\"$ver\"} 1\n# TYPE oxide_up gauge\noxide_up $up\n# TYPE oxide_requests_total counter\noxide_requests_total $tot\n# TYPE oxide_http_responses_total counter\noxide_http_responses_total{status_class=\"2xx\"} $s2\noxide_http_responses_total{status_class=\"3xx\"} $s3\noxide_http_responses_total{status_class=\"4xx\"} $s4\noxide_http_responses_total{status_class=\"5xx\"} $s5\n# TYPE oxide_request_duration_seconds histogram\noxide_request_duration_seconds_bucket{le=\"0.001\"} $c0\noxide_request_duration_seconds_bucket{le=\"0.005\"} $c1\noxide_request_duration_seconds_bucket{le=\"0.01\"} $c2\noxide_request_duration_seconds_bucket{le=\"0.025\"} $c3\noxide_request_duration_seconds_bucket{le=\"0.05\"} $c4\noxide_request_duration_seconds_bucket{le=\"0.1\"} $c5\noxide_request_duration_seconds_bucket{le=\"0.25\"} $c6\noxide_request_duration_seconds_bucket{le=\"0.5\"} $c7\noxide_request_duration_seconds_bucket{le=\"1\"} $c8\noxide_request_duration_seconds_bucket{le=\"2.5\"} $c9\noxide_request_duration_seconds_bucket{le=\"5\"} $c10\noxide_request_duration_seconds_bucket{le=\"10\"} $c11\noxide_request_duration_seconds_bucket{le=\"+Inf\"} $hcnt\noxide_request_duration_seconds_sum $hsum_fmt\noxide_request_duration_seconds_count $hcnt\n# TYPE oxide_in_flight_requests gauge\noxide_in_flight_requests $infl\n# TYPE oxide_active_connections gauge\noxide_active_connections $active_c\n# TYPE oxide_edge_hits_total counter\noxide_edge_hits_total $edge_h\n# TYPE oxide_cache_hits_total counter\noxide_cache_hits_total $hits\n# TYPE oxide_cache_misses_total counter\noxide_cache_misses_total $misses\n# TYPE oxide_compressed_responses_total counter\noxide_compressed_responses_total $comp\n# TYPE oxide_streamed_responses_total counter\noxide_streamed_responses_total $stream_r\n# TYPE oxide_timed_out_requests_total counter\noxide_timed_out_requests_total $timed_o\n# TYPE oxide_rejected_body_too_large_total counter\noxide_rejected_body_too_large_total $rej_413\n# TYPE oxide_php_workers_active gauge\noxide_php_workers_active ${ps.active_workers}\n# TYPE oxide_php_requests_total counter\noxide_php_requests_total ${ps.php_requests}\n# TYPE oxide_php_async_io_ops_total counter\noxide_php_async_io_ops_total ${ps.async_io_ops}\n# TYPE oxide_php_worker_recycles_total counter\noxide_php_worker_recycles_total ${ps.worker_recycles}\n# TYPE oxide_php_worker_restarts_total counter\noxide_php_worker_restarts_total ${ps.worker_restarts}\n# TYPE oxide_php_gc_runs_total counter\noxide_php_gc_runs_total ${ps.gc_runs}\n# TYPE oxide_php_memory_bytes gauge\noxide_php_memory_bytes ${ps.current_php_memory_bytes}\n# TYPE oxide_php_worker_max_memory_bytes gauge\noxide_php_worker_max_memory_bytes ${ps.worker_max_php_memory_bytes}\n# TYPE oxide_php_peak_memory_bytes gauge\noxide_php_peak_memory_bytes ${ps.peak_php_memory_bytes}\n# TYPE oxide_process_resident_memory_bytes gauge\noxide_process_resident_memory_bytes $rss\n# TYPE oxide_process_rss_bytes gauge\noxide_process_rss_bytes $rss\n$amqp_sec"
+    "# TYPE oxide_info gauge\noxide_info{php_version=\"$ver\"} 1\n# TYPE oxide_up gauge\noxide_up $up\n# TYPE oxide_requests_total counter\noxide_requests_total $tot\n# TYPE oxide_http_responses_total counter\noxide_http_responses_total{status_class=\"2xx\"} $s2\noxide_http_responses_total{status_class=\"3xx\"} $s3\noxide_http_responses_total{status_class=\"4xx\"} $s4\noxide_http_responses_total{status_class=\"5xx\"} $s5\n# TYPE oxide_request_duration_seconds histogram\noxide_request_duration_seconds_bucket{le=\"0.001\"} $c0\noxide_request_duration_seconds_bucket{le=\"0.005\"} $c1\noxide_request_duration_seconds_bucket{le=\"0.01\"} $c2\noxide_request_duration_seconds_bucket{le=\"0.025\"} $c3\noxide_request_duration_seconds_bucket{le=\"0.05\"} $c4\noxide_request_duration_seconds_bucket{le=\"0.1\"} $c5\noxide_request_duration_seconds_bucket{le=\"0.25\"} $c6\noxide_request_duration_seconds_bucket{le=\"0.5\"} $c7\noxide_request_duration_seconds_bucket{le=\"1\"} $c8\noxide_request_duration_seconds_bucket{le=\"2.5\"} $c9\noxide_request_duration_seconds_bucket{le=\"5\"} $c10\noxide_request_duration_seconds_bucket{le=\"10\"} $c11\noxide_request_duration_seconds_bucket{le=\"+Inf\"} $hcnt\noxide_request_duration_seconds_sum $hsum_fmt\noxide_request_duration_seconds_count $hcnt\n# TYPE oxide_in_flight_requests gauge\noxide_in_flight_requests $infl\n# TYPE oxide_active_connections gauge\noxide_active_connections $active_c\n# TYPE oxide_edge_hits_total counter\noxide_edge_hits_total $edge_h\n# TYPE oxide_cache_hits_total counter\noxide_cache_hits_total $hits\n# TYPE oxide_cache_misses_total counter\noxide_cache_misses_total $misses\n# TYPE oxide_compressed_responses_total counter\noxide_compressed_responses_total $comp\n# TYPE oxide_streamed_responses_total counter\noxide_streamed_responses_total $stream_r\n# TYPE oxide_timed_out_requests_total counter\noxide_timed_out_requests_total $timed_o\n# TYPE oxide_rejected_body_too_large_total counter\noxide_rejected_body_too_large_total $rej_413\n# TYPE oxide_rejected_requests_total counter\noxide_rejected_requests_total{reason=\"overloaded\"} $rej_over\noxide_rejected_requests_total{reason=\"shutting_down\"} $rej_shut\noxide_rejected_requests_total{reason=\"body_too_large\"} $rej_413\noxide_rejected_requests_total{reason=\"headers_too_large\"} $rej_hdr\noxide_rejected_requests_total{reason=\"request_timeout\"} $rej_408\noxide_rejected_requests_total{reason=\"unsupported\"} $rej_unsup\noxide_rejected_requests_total{reason=\"bad_request\"} $rej_bad\n# TYPE oxide_rejected_connections_total counter\noxide_rejected_connections_total $rej_conn\n# TYPE oxide_client_aborts_total counter\noxide_client_aborts_total{phase=\"waiting\"} $ab_wait\noxide_client_aborts_total{phase=\"streaming\"} $ab_stream\n# TYPE oxide_php_workers_active gauge\noxide_php_workers_active ${ps.active_workers}\n# TYPE oxide_php_requests_total counter\noxide_php_requests_total ${ps.php_requests}\n# TYPE oxide_php_errors_total counter\noxide_php_errors_total ${ps.php_errors}\n# TYPE oxide_php_async_io_ops_total counter\noxide_php_async_io_ops_total ${ps.async_io_ops}\n# TYPE oxide_php_worker_recycles_total counter\noxide_php_worker_recycles_total ${ps.worker_recycles}\n# TYPE oxide_php_worker_restarts_total counter\noxide_php_worker_restarts_total ${ps.worker_restarts}\n# TYPE oxide_php_gc_runs_total counter\noxide_php_gc_runs_total ${ps.gc_runs}\n# TYPE oxide_php_memory_bytes gauge\noxide_php_memory_bytes ${ps.current_php_memory_bytes}\n# TYPE oxide_php_worker_max_memory_bytes gauge\noxide_php_worker_max_memory_bytes ${ps.worker_max_php_memory_bytes}\n# TYPE oxide_php_peak_memory_bytes gauge\noxide_php_peak_memory_bytes ${ps.peak_php_memory_bytes}\n# TYPE oxide_process_resident_memory_bytes gauge\noxide_process_resident_memory_bytes $rss\n# TYPE oxide_process_rss_bytes gauge\noxide_process_rss_bytes $rss\n$amqp_sec"
 }
 
 priv layer AdminExchange(shared: std.sync.Shared<RuntimeShared>): http.Exchange needs { PhpHost, Posix, std.sys.Fs } {
@@ -774,11 +825,13 @@ pub fn main() -> u8 needs { std.sys.Host } {
             shard7: new_shard_counters(),
             cache_misses: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
             compressed_responses: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
-            php_errors: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
             edge_hits: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
             streamed_responses: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
             timed_out_requests: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
-            rejected_body_too_large: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
+            rejected: new_reject_counters(),
+            rejected_connections: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
+            aborted_waiting: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
+            aborted_streaming: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
             active_connections: std.sync.CachePadded { value: std.sync.Atomic.new<u64>(0u64) },
             latency: new_latency_histogram(),
         })
@@ -810,6 +863,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
                         match move e { .Full { item } => item.close(), .Closed { item } => item.close() }
                     }
                     has_admin = true
+                } else {
+                    std.sys.Stdio.eprintln("Failed to bind the admin listener on port ${cfg.admin_port}: /metrics and /_oxide/stats are unavailable")
                 }
             }
             let has_sig: bool = false
@@ -977,6 +1032,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
                     has_admin = true
                 }
                 handles.push_linear(move ah)
+            } else {
+                std.sys.Stdio.eprintln("Failed to bind the admin listener on port ${cfg.admin_port}: /metrics and /_oxide/stats are unavailable")
             }
         }
 
