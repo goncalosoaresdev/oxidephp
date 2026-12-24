@@ -28,6 +28,8 @@ It supports two dispatch styles:
 1. **Dedicated handler class** (recommended): Set `OXIDE_AMQP_HANDLER="App\Amqp\OrderEventHandler"` (calls `__invoke(array $delivery, mixed $payload)`) or `OXIDE_AMQP_HANDLER="App\Amqp\OrderEventHandler@handle"`.
 2. **Laravel Event Dispatcher**: Leave `OXIDE_AMQP_HANDLER` unset. Messages dispatch as `event($eventName, [$payload, $delivery])`, where `$eventName` falls back from `$delivery['type']` to `$delivery['routing_key']` to `$delivery['queue']`.
 
+If the app has the [`oxidephp/laravel`](https://github.com/goncalosoaresdev/oxide-laravel) package with event retries, this worker hands over to it. You then also get queued jobs, `#[Consume]` handlers and retries with backoff. Both dispatch styles above keep working, but handlers registered through the package are matched first.
+
 ### Pure PHP Consumer
 
 Use `OXIDE_SCRIPT=/app/amqp-worker.php` and point `OXIDE_AMQP_HANDLER` at a PHP file returning `callable(array $delivery): mixed`, or call `oxide_handle_amqp_delivery($handler)` in your own script.
@@ -105,5 +107,9 @@ It works with stock RabbitMQ. The runtime declares one durable queue per target 
 - With `OXIDE_AMQP_QUEUE_TYPE=quorum` the delay queues are replicated quorum queues. Set it on every container that publishes.
 - The maximum delay is about 49 days.
 - Round delays where you can. Each distinct length creates its own queue.
+
+### Publishing from the CLI
+
+The same functions work in the image's `php` command, for example in `artisan` commands and the scheduler. They read `OXIDE_AMQP_URL`, `OXIDE_AMQP_QUEUE_TYPE`, `OXIDE_AMQP_HEARTBEAT`, `OXIDE_AMQP_CONNECTION_TIMEOUT` and `OXIDE_AMQP_PUBLISH_TIMEOUT`, and connect on the first publish.
 
 Configure the confirm timeout with `OXIDE_AMQP_PUBLISH_TIMEOUT` (default `10` seconds).

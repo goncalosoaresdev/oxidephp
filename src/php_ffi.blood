@@ -118,6 +118,7 @@ pub shareable extern service PhpHost {
     fn stop_amqp_consumer(pool_handle: u64) = "oxide_blood_php_stop_amqp_consumer";
     fn amqp_stats(pool_handle: u64, mut out_stats: [u64]) = "oxide_blood_php_amqp_stats";
     fn amqp_redacted_url(pool_handle: u64, mut out_buf: [u8]) -> u64 = "oxide_blood_php_amqp_redacted_url";
+    fn user_metrics(mut out_buf: [u8]) -> u64 = "oxide_blood_user_metrics";
     fn zstd_compress(src: [u8], mut dst: [u8]) -> u64 = "oxide_blood_zstd_compress";
     fn begin_shutdown(pool_handle: u64) = "oxide_blood_php_begin_shutdown";
     fn destroy(pool_handle: u64) = "oxide_blood_php_destroy";
@@ -219,6 +220,21 @@ pub fn php_read_amqp_stats(pool_handle: u64) -> AmqpStatsSnapshot needs { PhpHos
         publish_errors: raw[12u64],
         ack_errors: raw[13u64],
     }
+}
+
+/// Metrics reported by PHP code, as Prometheus text.
+pub fn php_user_metrics() -> str needs { PhpHost } {
+    let buf: Vec<u8> = std.Vec.with_capacity_u8(65536u64)
+    std.Vec.resize_u8(mut buf, 65536u64, 0u8)
+    let n: u64 = PhpHost.user_metrics(mut buf.view_of_mut())
+    if n <= 65536u64 { return std.text.from_utf8_lossy(buf.view_of()[0u64..n]) }
+
+    // Leave room for series that are added in between
+    let cap: u64 = n + 65536u64
+    std.Vec.resize_u8(mut buf, cap, 0u8)
+    let m: u64 = PhpHost.user_metrics(mut buf.view_of_mut())
+    if m > cap { return "" }
+    std.text.from_utf8_lossy(buf.view_of()[0u64..m])
 }
 
 pub fn php_amqp_redacted_url(pool_handle: u64) -> str needs { PhpHost } {

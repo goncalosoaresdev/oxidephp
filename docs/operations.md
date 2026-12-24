@@ -95,6 +95,18 @@ public function handle(Request $request, Closure $next): Response
 }
 ```
 
+### Your Own Metrics
+
+PHP code running in the server or a RabbitMQ consumer can add counters and gauges to `/metrics`:
+
+```php
+oxide_metric_inc('app_orders_total', ['channel' => 'web']);        // add 1
+oxide_metric_inc('app_revenue_cents_total', [], $order->total);    // add more
+oxide_metric_set('app_import_queue_size', $waiting);               // set a gauge
+```
+
+Values are shared by all workers and start at zero when the container starts. Use labels with few distinct values: the runtime keeps at most 2,000 combinations and refuses new ones with a warning. Names starting with `oxide_` are reserved, apart from the `oxide_events_*` metrics of the `oxidephp/laravel` package.
+
 ## Worker Lifecycle & Hardening
 
 - **Container CPU detection**: Automatically reads cgroup v1 and v2 quotas so `OXIDE_WORKERS` and `OXIDE_HTTP_THREADS` do not oversubscribe container CPU limits.
