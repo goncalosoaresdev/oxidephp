@@ -278,6 +278,10 @@ void oxide_amqp_publisher_stats(OxideAmqpPublisher *pub, uint64_t *published, ui
 /* RabbitMQ limits TTL and expiry arguments to 32 bits. */
 #define DELAY_MAX_MS (4294967295ULL - DELAY_QUEUE_GRACE_MS)
 
+/* A quorum delay queue that was just declared refuses messages until it has elected a leader. A nack
+ * means the broker did not keep the message, so sending it again is safe. Waits 1.55 s in total. */
+#define DELAY_NACK_RETRIES 5
+
 /* One queue per target and delay length: RabbitMQ only expires messages at the head of a queue, so
  * mixing delays would let a long one hold back shorter ones. The type is part of the name because
  * redeclaring a queue with another type is an error. */
@@ -363,6 +367,7 @@ int oxide_amqp_publisher_publish(
     }
     pthread_mutex_lock(&pub->mu);
 
+    int nacks = 0;
     for (int attempt = 0; attempt < 2; attempt++) {
         if (pub_ensure_connected_locked(pub, attempt > 0, err, sizeof(err)) != 0) {
             if (attempt == 1) {
@@ -510,6 +515,7 @@ int oxide_amqp_publisher_publish(
             amqp_frame_t frame;
             int confirmed = 0;
             int returned = 0;
+            int nacked = 0;
             for (;;) {
                 uint64_t now_ms = amqp_monotonic_ms();
                 if (now_ms >= deadline_ms) {
@@ -541,6 +547,7 @@ int oxide_amqp_publisher_publish(
                         break;
                     } else if (frame.payload.method.id == AMQP_BASIC_NACK_METHOD) {
                         snprintf(err, sizeof(err), "AMQP broker NACKed published message");
+                        nacked = 1;
                         break;
                     } else if (frame.payload.method.id == AMQP_CHANNEL_CLOSE_METHOD ||
                                frame.payload.method.id == AMQP_CONNECTION_CLOSE_METHOD) {
@@ -552,6 +559,11 @@ int oxide_amqp_publisher_publish(
             }
             if (!confirmed) {
                 if (attempt == 0 && !pub->connected) continue;
+                if (nacked && req->delay_ms > 0 && nacks < DELAY_NACK_RETRIES) {
+                    usleep(50000u << nacks++);
+                    attempt--;
+                    continue;
+                }
                 pthread_mutex_unlock(&pub->mu);
                 atomic_fetch_add_explicit(&pub->publish_errors, 1, memory_order_relaxed);
                 write_err_msg(err, err_buf, err_buf_cap, out_err_len);

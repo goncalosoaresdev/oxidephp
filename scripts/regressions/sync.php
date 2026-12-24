@@ -38,6 +38,19 @@ $handler = static function (array $r) use ($t): ?array {
         case '/spin': while (true) {}
         case '/blocked': exec('sleep 5'); return $t('late'); // PHP's own timeout cannot interrupt this
         case '/limit': set_time_limit(3); return $t('limited');
+        case '/metric':
+            oxide_metric_inc('app_orders_total', ['kind' => "a\"b\\c\nd"], 1.5);
+            oxide_metric_set('app_depth', 7);
+            oxide_metric_inc('oxide_events_test_total', ['n' => 1]);
+            return $t('ok');
+        case '/metric-bad': return $t(implode('', array_map('intval', [
+            @oxide_metric_inc('bad name'), @oxide_metric_inc('oxide_up'), @oxide_metric_inc('x', ['bad-label' => 1]),
+            @oxide_metric_inc('x', [], -1), @oxide_metric_set('x', NAN), @oxide_metric_set('app_orders_total', 1),
+            @oxide_metric_inc('x', ['a' => []]),
+        ])));
+        case '/metric-many':
+            for ($i = 0; $i < 3000; $i++) { @oxide_metric_inc('app_many_total', ['id' => $i, 'pad' => str_repeat('p', 40)]); }
+            return $t('ok');
         case '/m': return $t('method=' . $r['method']);
         case '/hlen': return $t('len=' . strlen($r['headers']['cookie'] ?? ''));
     }

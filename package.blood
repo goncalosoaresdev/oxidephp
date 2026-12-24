@@ -26,6 +26,7 @@ Package {
                 "csrc/php_hydration.c",
                 "csrc/async_io.c",
                 "csrc/amqp_host.c",
+                "csrc/user_metrics.c",
             ]
             include_dirs: ["csrc"]
             c_flags: [
