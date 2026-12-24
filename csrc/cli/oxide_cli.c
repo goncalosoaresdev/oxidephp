@@ -103,7 +103,7 @@ zend_module_entry oxide_cli_module_entry = {
     NULL,
     NULL,
     NULL,
-    "0.0.9",
+    "0.0.10",
     STANDARD_MODULE_PROPERTIES
 };
 
