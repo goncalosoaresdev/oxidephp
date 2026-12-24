@@ -28,6 +28,8 @@ It supports two dispatch styles:
 1. **Dedicated handler class** (recommended): Set `OXIDE_AMQP_HANDLER="App\Amqp\OrderEventHandler"` (calls `__invoke(array $delivery, mixed $payload)`) or `OXIDE_AMQP_HANDLER="App\Amqp\OrderEventHandler@handle"`.
 2. **Laravel Event Dispatcher**: Leave `OXIDE_AMQP_HANDLER` unset. Messages dispatch as `event($eventName, [$payload, $delivery])`, where `$eventName` falls back from `$delivery['type']` to `$delivery['routing_key']` to `$delivery['queue']`.
 
+If the app has the [`oxidephp/laravel`](https://github.com/goncalosoaresdev/oxide-laravel) package with event retries, this worker hands over to it. You then also get queued jobs, `#[Consume]` handlers and retries with backoff. Both dispatch styles above keep working, but handlers registered through the package are matched first.
+
 ### Pure PHP Consumer
 
 Use `OXIDE_SCRIPT=/app/amqp-worker.php` and point `OXIDE_AMQP_HANDLER` at a PHP file returning `callable(array $delivery): mixed`, or call `oxide_handle_amqp_delivery($handler)` in your own script.
