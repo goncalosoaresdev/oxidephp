@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `oxide_amqp_publish()`, `oxide_amqp_publish_delayed()` and `oxide_amqp_last_error()` work in the plain `php` CLI, so `artisan` commands and the scheduler can publish.
 
 ### Fixed
-- **Laravel: `Context` data no longer leaks into later requests.** The `Context` facade, and facades of an application's own scoped bindings, kept the object of an earlier request or message in all three Laravel workers.
+- **Laravel: `Context` data no longer leaks into later requests.** The `Context` facade, and facades of an application's own scoped bindings, kept the object of an earlier request or message in all three Laravel workers. With `laravel-async-worker.php`, a request that waited for I/O could also continue with the object of another request.
 - **Metrics add up.** Every request is now counted under exactly one response status or as a client abort. Existing dashboards can shift: health checks now count as responses, and requests rejected with `400`, `408`, `413` or `431` now count as requests.
 - `oxide_timed_out_requests_total` no longer counts a `504` that the application returned itself.
 - `php_errors` in `/_oxide/stats` was always `0`.

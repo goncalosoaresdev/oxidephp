@@ -70,17 +70,53 @@ Route::get('/api/laravel/io', function () {
     ]);
 });
 
-// What one request keeps in Context must not be visible to another, also while it waits for I/O
+// What one request keeps in Context or in its own facades must not be visible to another, also while it
+// waits for I/O
 Route::get('/api/laravel/context', function () {
-    $before = \Illuminate\Support\Facades\Context::get('user');
+    $facades = [\App\Providers\ByAlias::class, \App\Providers\ByClosure::class, \App\Providers\NotShared::class];
+    $read = fn () => [\Illuminate\Support\Facades\Context::get('user'), ...array_map(fn ($f) => $f::getFacadeRoot()->user, $facades)];
+
+    $before = $read();
     \Illuminate\Support\Facades\Context::add('user', request('user'));
+    foreach ($facades as $f) {
+        $f::getFacadeRoot()->user = request('user');
+    }
     if (env('UPSTREAM_URL')) {
         \Illuminate\Support\Facades\Http::get(env('UPSTREAM_URL'));
     }
-    $after = \Illuminate\Support\Facades\Context::get('user');
+    $after = $read();
 
-    return $before === null && $after === request('user') ? 'isolated' : "leaked: before=$before after=$after";
+    return $before === array_fill(0, 4, null) && $after === array_fill(0, 4, request('user'))
+        ? 'isolated' : 'leaked: ' . json_encode([$before, $after]);
 });
+EOF
+
+RUN cat <<'EOF' > /src/app/app/Providers/AppServiceProvider.php
+<?php
+
+namespace App\Providers;
+
+use Illuminate\Support\Facades\Facade;
+use Illuminate\Support\ServiceProvider;
+
+class Tenant { public ?string $user = null; }
+class Team { public ?string $user = null; }
+class Draft { public ?string $user = null; }
+
+class ByAlias extends Facade { protected static function getFacadeAccessor() { return 'tenant'; } }
+class ByClosure extends Facade { protected static function getFacadeAccessor() { return Team::class; } }
+class NotShared extends Facade { protected static function getFacadeAccessor() { return Draft::class; } }
+
+class AppServiceProvider extends ServiceProvider
+{
+    public function register(): void
+    {
+        $this->app->scoped(Tenant::class);
+        $this->app->alias(Tenant::class, 'tenant');
+        $this->app->scoped(fn (): Team => new Team);
+        $this->app->bind(Draft::class);
+    }
+}
 EOF
 
 RUN cd /src/app && php artisan config:cache && php artisan route:cache
