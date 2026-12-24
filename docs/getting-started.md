@@ -3,7 +3,7 @@
 > [!WARNING]
 > **Alpha Software:** OxidePHP is currently an alpha release and is **not advised for use in production systems**.
 
-OxidePHP ships as a self-contained container image with an embedded ZTS `libphp` engine, OPcache + tracing JIT, and built-in HTTP/AMQP workers. You do not need PHP-FPM, Nginx, or Laravel Octane.
+OxidePHP ships as a self-contained container image with an embedded ZTS `libphp` engine, OPcache + tracing JIT, and built-in HTTP/AMQP workers. You do not need a separate PHP-FPM or Nginx.
 
 ## Supported Versions
 

@@ -53,7 +53,7 @@ docker run --rm -v "$(pwd):/src:ro" php:8.3-cli-alpine sh -c \
 
 - `src/`: Blood runtime sources — direct zero-copy RFC-9112 HTTP/1.1 epoll shards (`fast_http.blood`), sharded edge cache + pre-serialized wire buffers (`edge_cache.blood`), hardened static files (`static_files.blood`), CLI/env config (`cli.blood`), trusted proxy & structured logging (`proxy_log.blood`), FFI bindings (`php_ffi.blood`), and orchestration/admin server (`main.blood`).
 - `csrc/`: Embedded ZTS `libphp` C SAPI bridge (`sapi_bridge.c`), lock-free Vyukov ring pool & wire formatter (`blood_php_host.c`), lazy zero-copy Laravel/multipart hydration (`php_hydration.c`), non-blocking epoll Fiber async I/O (`async_io.c`), and `librabbitmq` AMQP publisher/consumer host (`amqp_host.c`).
-- `php/`: Persistent PHP and zero-Octane Laravel workers (sync, Fiber async, and AMQP modes).
+- `php/`: Persistent PHP and Laravel workers (sync, Fiber async, and AMQP modes).
 
 ## Reporting Security Issues
 

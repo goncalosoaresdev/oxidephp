@@ -1,6 +1,6 @@
 # Laravel Guide
 
-OxidePHP runs Laravel directly inside persistent ZTS PHP worker threads with no Octane dependency. Each worker boots `bootstrap/app.php` once, warms up the HTTP kernel, and reuses the application across requests.
+OxidePHP runs Laravel directly inside persistent ZTS PHP worker threads. Each worker boots `bootstrap/app.php` once, warms up the HTTP kernel, and reuses the application across requests.
 
 ## Choosing a Worker
 
