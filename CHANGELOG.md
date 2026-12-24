@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Metrics that tell a slow application from a lack of workers: `oxide_php_queue_wait_seconds`, `oxide_php_execution_seconds`, `oxide_php_queue_depth` and `oxide_php_workers_busy`.
 - Metrics `oxide_rejected_requests_total{reason}`, `oxide_rejected_connections_total`, `oxide_client_aborts_total{phase}` and `oxide_php_errors_total`, also in `/_oxide/stats`.
 - Overload is logged: one summary line per second at the default `OXIDE_ACCESS_LOG=errors`, one line per request with `all`.
 - `oxide_metric_inc()` and `oxide_metric_set()` let PHP code add its own counters and gauges to `/metrics`.

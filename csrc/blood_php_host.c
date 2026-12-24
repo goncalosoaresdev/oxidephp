@@ -72,6 +72,8 @@ struct PhpJob {
     uint32_t conn_slot;
     uint32_t conn_gen;
     uint64_t req_id;
+    uint64_t queued_ns;        /* when the HTTP thread queued it */
+    uint64_t started_ns;       /* when a PHP worker took it */
     int32_t has_accept_enc;
     int32_t enc_flag;
     uint8_t headers_parsed;
@@ -188,6 +190,12 @@ typedef struct __attribute__((aligned(128))) {
 
 typedef struct BloodPhpPool BloodPhpPool;
 
+/* Duration histogram. Only its own worker writes to it, so plain load + store is enough. */
+typedef struct {
+    _Atomic uint64_t buckets[OXIDE_TIME_BUCKETS + 1];
+    _Atomic uint64_t sum_ns;
+} TimeHist;
+
 /* Per-worker 128-byte aligned context: ZERO cross-core false sharing or shared atomic RMWs! */
 typedef struct __attribute__((aligned(128))) {
     BloodPhpPool *pool;
@@ -216,6 +224,9 @@ typedef struct __attribute__((aligned(128))) {
     _Atomic uint64_t worker_restarts;
     _Atomic uint64_t gc_runs;
     _Atomic uint64_t php_errors;
+    _Atomic int busy;          /* has a request or message to work on */
+    TimeHist queue_wait;
+    TimeHist execution;
     _Atomic uint64_t current_memory_bytes;
     _Atomic uint64_t peak_memory_bytes;
     _Atomic uint64_t async_io_ops;
@@ -296,6 +307,41 @@ static inline uint64_t host_monotonic_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static inline uint64_t host_monotonic_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static inline void time_hist_add(_Atomic uint64_t *a, uint64_t n) {
+    atomic_store_explicit(a, atomic_load_explicit(a, memory_order_relaxed) + n, memory_order_relaxed);
+}
+
+static inline void time_hist_observe(TimeHist *h, uint64_t from_ns, uint64_t to_ns) {
+    static const uint32_t bounds_us[OXIDE_TIME_BUCKETS] = OXIDE_TIME_BOUNDS_US;
+    uint64_t ns = to_ns > from_ns ? to_ns - from_ns : 0;
+    int b = 0;
+    while (b < OXIDE_TIME_BUCKETS && ns > (uint64_t)bounds_us[b] * 1000ULL) b++;
+    time_hist_add(&h->buckets[b], 1);
+    time_hist_add(&h->sum_ns, ns);
+}
+
+static inline void worker_set_busy(BloodWorkerCtx *w, int busy) {
+    atomic_store_explicit(&w->busy, busy, memory_order_relaxed);
+}
+
+/* A worker took the job off the queue. */
+static inline void job_started(BloodWorkerCtx *w, PhpJob *job) {
+    job->started_ns = host_monotonic_ns();
+    time_hist_observe(&w->queue_wait, job->queued_ns, job->started_ns);
+    worker_set_busy(w, 1);
+}
+
+/* The response is complete. Call before the job is handed back to the HTTP thread. */
+static inline void job_finished(BloodWorkerCtx *w, PhpJob *job) {
+    time_hist_observe(&w->execution, job->started_ns, host_monotonic_ns());
 }
 
 static inline void async_job_clear_response(PhpJob *j) {
@@ -1170,6 +1216,7 @@ static void finish_current_job(BloodWorkerCtx *w, int status_code) {
     PhpJob *job = w->current_job;
     if (!job) return;
     w->current_job = NULL;
+    job_finished(w, job);
 
     if (__builtin_expect(job->resp_is_stream != 0, 0)) {
         stream_finish(w, job, status_code != 1);
@@ -1445,10 +1492,12 @@ static int cb_next_request(void *ctx, int needs_laravel_hydration, RuntimeCReque
         finish_current_job(w, -1);
     }
 
+    worker_set_busy(w, 0);
     PhpJob *job = worker_dequeue_job(w);
     if (__builtin_expect(!job, 0)) {
         return 0;
     }
+    job_started(w, job);
 
     w->current_job = job;
     w->run_events++;
@@ -1677,6 +1726,7 @@ static int emit_fiber_request(
 ) {
     uint64_t req_id = ++w->next_fiber_req_id;
     int slot = -1;
+    job_started(w, job);
     for (int i = 0; i < MAX_WORKER_FIBERS; i++) {
         if (!w->fiber_jobs[i]) { slot = i; break; }
     }
@@ -1685,6 +1735,7 @@ static int emit_fiber_request(
         job->resp_status = 503;
         const char *msg = "Worker fiber table full";
         job_append_body_raw(job, (const uint8_t *)msg, strlen(msg));
+        job_finished(w, job);
         publish_async_completion(w, job);
         return -1;
     }
@@ -1825,6 +1876,8 @@ static int cb_finish_request(
         w->php_requests_local++;
         atomic_store_explicit(&w->php_requests, w->php_requests_local, memory_order_relaxed);
         job_finalize_response(w, job, status, headers, headers_len, body, body_len);
+        job_finished(w, job);
+        if (w->active_fiber_jobs == 0) worker_set_busy(w, 0);
         publish_async_completion(w, job);
     }
 
@@ -1910,8 +1963,10 @@ static int cb_next_amqp_delivery(void *ctx, RuntimeCAmqpDelivery *out_delivery) 
         w->current_amqp_job = NULL;
     }
     if (!w->pool->amqp_cons) return 0;
+    worker_set_busy(w, 0);
     OxideAmqpJob *job = oxide_amqp_consumer_pop_job(w->pool->amqp_cons, out_delivery);
     if (!job) return 0;
+    worker_set_busy(w, 1);
     w->current_amqp_job = job;
     w->run_events++;
     w->amqp_outcome_sent = 0;
@@ -2143,12 +2198,14 @@ static int cb_worker_stopped(void *ctx, int rc) {
             fj->resp_timed_out = (rc == RUNTIME_WORKER_TIMED_OUT) ? 1 : 0;
             const char *msg = (rc == RUNTIME_WORKER_TIMED_OUT) ? "Gateway Timeout" : "Internal Server Error";
             job_append_body_raw(fj, (const uint8_t *)msg, strlen(msg));
+            job_finished(w, fj);
             publish_async_completion(w, fj);
         }
     }
     /* One fatal error takes every Fiber of the worker down with it: count it once. */
     if (failed_fibers > 0 && rc == RUNTIME_WORKER_EXITED) cb_request_event(w, RUNTIME_REQ_PHP_ERROR);
     w->active_fiber_jobs = 0;
+    worker_set_busy(w, 0);
     worker_purge_done_files(w);
     if (w->hydration_inited) {
         oxide_hydration_cleanup_files(&w->hydration);
@@ -2434,6 +2491,7 @@ int32_t oxide_blood_php_submit_async(
     job->resp_cache_hdr_len = 0;
     job->resp_body_len = 0;
 
+    job->queued_ns = host_monotonic_ns();
     if (__builtin_expect(!sub_try_push(st, job), 0)) {
         shard_recycle_one_local(st, job);
         return -2;
@@ -2791,6 +2849,7 @@ void oxide_blood_php_stats(uint64_t pool_handle, uint64_t *out_stats, size_t out
     uint64_t comp = 0;
     uint64_t async_ops = 0;
     uint64_t php_errors = 0;
+    uint64_t busy = 0;
 
     for (uint32_t i = 0; i < p->num_workers; i++) {
         BloodWorkerCtx *w = &p->ctxs[i];
@@ -2806,6 +2865,7 @@ void oxide_blood_php_stats(uint64_t pool_handle, uint64_t *out_stats, size_t out
         comp += atomic_load_explicit(&w->compressed_responses, memory_order_relaxed);
         async_ops += atomic_load_explicit(&w->async_io_ops, memory_order_relaxed);
         php_errors += atomic_load_explicit(&w->php_errors, memory_order_relaxed);
+        busy += atomic_load_explicit(&w->busy, memory_order_relaxed) ? 1 : 0;
     }
 
     out_stats[0] = php_reqs;
@@ -2819,6 +2879,34 @@ void oxide_blood_php_stats(uint64_t pool_handle, uint64_t *out_stats, size_t out
     if (out_stats_len >= 9) out_stats[8] = restarts;
     if (out_stats_len >= 10) out_stats[9] = max_cur_mem;
     if (out_stats_len >= 11) out_stats[10] = php_errors;
+    if (out_stats_len >= 13) {
+        uint64_t depth = 0;
+        for (uint32_t s = 0; s < p->num_shards; s++) {
+            /* Head first: the tail can only be ahead of it. */
+            uint32_t head = atomic_load_explicit(&p->shards[s].sub_head, memory_order_acquire);
+            depth += (uint32_t)(atomic_load_explicit(&p->shards[s].sub_tail, memory_order_acquire) - head);
+        }
+        out_stats[11] = depth;
+        out_stats[12] = busy;
+    }
+}
+
+static void time_hist_sum(const TimeHist *h, uint64_t *out) {
+    for (int b = 0; b <= OXIDE_TIME_BUCKETS; b++) out[b] += atomic_load_explicit(&h->buckets[b], memory_order_relaxed);
+    out[OXIDE_TIME_BUCKETS + 1] += atomic_load_explicit(&h->sum_ns, memory_order_relaxed);
+}
+
+void oxide_blood_php_time_stats(uint64_t pool_handle, uint64_t *out_stats, size_t out_stats_len) {
+    enum { N = OXIDE_TIME_BUCKETS + 2 };
+    if (!pool_handle || !out_stats || out_stats_len < 2 * N) return;
+    BloodPhpPool *p = (BloodPhpPool *)(uintptr_t)pool_handle;
+    memset(out_stats, 0, 2 * N * sizeof(uint64_t));
+    for (uint32_t i = 0; i < p->num_workers; i++) {
+        time_hist_sum(&p->ctxs[i].queue_wait, out_stats);
+        time_hist_sum(&p->ctxs[i].execution, out_stats + N);
+    }
+    out_stats[N - 1] /= 1000ULL;
+    out_stats[2 * N - 1] /= 1000ULL;
 }
 
 /* ---------------- AMQP FFI Bridges ---------------- */

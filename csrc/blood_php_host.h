@@ -181,9 +181,20 @@ uint64_t oxide_blood_php_in_flight(uint64_t pool_handle);
 /* Read aggregated pool stats into out_stats (len >= 10):
  * [0]=php_reqs, [1]=active_workers, [2]=recycles, [3]=gc_runs,
  * [4]=cur_mem, [5]=peak_mem, [6]=compressed, [7]=async_io_ops,
- * [8]=worker_restarts, [9]=worker_max_mem
+ * [8]=worker_restarts, [9]=worker_max_mem, [10]=php_errors,
+ * [11]=queue_depth, [12]=busy_workers
  */
 void oxide_blood_php_stats(uint64_t pool_handle, uint64_t *out_stats, size_t out_stats_len);
+
+/* Upper bounds of the queue wait and execution time histograms, in microseconds.
+ * PHP_TIME_LE in src/main.blood holds the same bounds as Prometheus labels. */
+#define OXIDE_TIME_BUCKETS 16
+#define OXIDE_TIME_BOUNDS_US { 100, 250, 500, 1000, 2500, 5000, 10000, 25000, 50000, 100000, \
+                               250000, 500000, 1000000, 2500000, 5000000, 10000000 }
+
+/* Queue wait, then execution time. Each is OXIDE_TIME_BUCKETS + 1 plain (not cumulative) counts, the
+ * last one for everything above the largest bound, followed by the sum in microseconds. */
+void oxide_blood_php_time_stats(uint64_t pool_handle, uint64_t *out_stats, size_t out_stats_len);
 
 /* ---------------- AMQP Consumer & Publisher Pool FFI ---------------- */
 
