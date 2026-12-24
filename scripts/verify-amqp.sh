@@ -332,6 +332,22 @@ assert_contains "$(peek_out)" 'long' "long delay arrived"
 assert_contains "$(publish_http 'processed.delayed' '{}' '{}' 4294967295)" 'too long' "delay above the broker limit must fail"
 rmq_api DELETE "/queues/%2f/events.out/contents" >/dev/null
 
+echo "==> Test 0c: The php CLI publishes too, also to a new quorum delay queue..."
+cli_out="$(docker run --rm --network "${NET_NAME}" --entrypoint php \
+    -e OXIDE_AMQP_URL="${AMQP_URL}" -e OXIDE_AMQP_QUEUE_TYPE=quorum "${IMG_NAME}" -r '
+    $ok = oxide_amqp_publish("domain.events", "processed.cli", "now", ["mandatory" => true])
+        && oxide_amqp_publish_delayed("domain.events", "processed.cli", "later", 500);
+    echo $ok ? "published" : oxide_amqp_last_error(), "\n";
+    echo oxide_amqp_publish("domain.events", "nobody.listens", "x", ["mandatory" => true]) ? "BAD" : oxide_amqp_last_error();
+')"
+assert_contains "${cli_out}" 'published' "CLI publish"
+assert_contains "${cli_out}" 'unroutable' "CLI last error"
+sleep 1.5
+cli_queue="$(peek_out)"
+assert_contains "${cli_queue}" '"payload":"now"' "CLI message arrived"
+assert_contains "${cli_queue}" '"payload":"later"' "CLI delayed message arrived"
+rmq_api DELETE "/queues/%2f/events.out/contents" >/dev/null
+
 echo "==> Test 1: HTTP oxide_amqp_publish() + Consumer ACK + metadata/headers + downstream publish..."
 pub1="$(publish_http 'order.created' '{"cmd":"echo","id":101}' '{"content_type":"application/json","correlation_id":"corr-101","message_id":"msg-101","type":"OrderCreated","headers":{"x-trace":"trace-abc","x-tenant":"acme"}}')"
 assert_contains "${pub1}" '"ok":true' "publish echo message"

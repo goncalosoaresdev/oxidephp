@@ -7,7 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `oxide_amqp_publish()`, `oxide_amqp_publish_delayed()` and `oxide_amqp_last_error()` work in the plain `php` CLI, so `artisan` commands and the scheduler can publish.
+
 ### Fixed
+- The first delayed message to a new quorum delay queue could be refused by RabbitMQ. It is now sent again for up to 1.5 seconds.
 - Edge cache hits served with gzip or zstd now have a current `Date` header. Before, they repeated the date from when the response was cached.
 
 ### Changed

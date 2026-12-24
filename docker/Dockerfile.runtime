@@ -198,6 +198,12 @@ RUN set -eu; \
     strip /usr/local/bin/oxidephp 2>/dev/null || true; \
     strip --strip-unneeded /usr/local/bin/php /usr/local/lib/libphp.so* /usr/local/lib/php/extensions/*/*.so 2>/dev/null || true
 
+# oxide_amqp_publish() for the php CLI: artisan commands, the scheduler and the outbox sender
+RUN cc -shared -fPIC -O2 -s -Wall -fvisibility=hidden -Wl,-Bsymbolic $(/usr/local/bin/php-config --includes) -Icsrc \
+        csrc/cli/oxide_cli.c csrc/amqp_host.c -lrabbitmq -lpthread \
+        -o "$(/usr/local/bin/php-config --extension-dir)/oxide_cli.so" \
+    && php -d extension=oxide_cli.so -r 'exit(function_exists("oxide_amqp_publish") ? 0 : 1);'
+
 # Optional test stage: runs Blood type/effect checker + unit tests (in parallel with the release build)
 FROM toolchain AS test
 COPY csrc ./csrc
@@ -249,6 +255,7 @@ RUN ldconfig \
         echo "zend.assertions=-1"; \
     } > /usr/local/etc/php/conf.d/10-oxide.ini \
     && echo "extension=redis.so" > /usr/local/etc/php/conf.d/20-redis.ini \
+    && echo "extension=oxide_cli.so" > /usr/local/etc/php/conf.d/20-oxide-cli.ini \
     && { \
         if find /usr/local/lib/php/extensions -name 'opcache.so' -print -quit | grep -q .; then \
             echo "zend_extension=opcache.so"; \

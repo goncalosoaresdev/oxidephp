@@ -108,4 +108,8 @@ It works with stock RabbitMQ. The runtime declares one durable queue per target 
 - The maximum delay is about 49 days.
 - Round delays where you can. Each distinct length creates its own queue.
 
+### Publishing from the CLI
+
+The same functions work in the image's `php` command, for example in `artisan` commands and the scheduler. They read `OXIDE_AMQP_URL`, `OXIDE_AMQP_QUEUE_TYPE`, `OXIDE_AMQP_HEARTBEAT`, `OXIDE_AMQP_CONNECTION_TIMEOUT` and `OXIDE_AMQP_PUBLISH_TIMEOUT`, and connect on the first publish.
+
 Configure the confirm timeout with `OXIDE_AMQP_PUBLISH_TIMEOUT` (default `10` seconds).
