@@ -54,7 +54,7 @@ OXIDE_TRUSTED_PROXIES="*"        # Trust all upstream hops
 
 > **HTTPS behind a proxy**: `X-Forwarded-Proto` is only honored when the connection comes from a trusted proxy. If TLS ends at your load balancer and `OXIDE_TRUSTED_PROXIES` is not set, Laravel will see `http` and generate `http://` URLs.
 
-OxidePHP also generates or propagates `X-Request-Id` and forwards W3C `traceparent` headers automatically.
+OxidePHP also generates or propagates `X-Request-Id` and forwards W3C `traceparent` headers automatically. PHP and all log lines use the same ID. See [Request IDs](operations.md#request-ids).
 
 ## Unix Domain Sockets & Gateway Mode
 

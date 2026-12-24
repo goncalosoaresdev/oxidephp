@@ -10,22 +10,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Metrics that tell a slow application from a lack of workers: `oxide_php_queue_wait_seconds`, `oxide_php_execution_seconds`, `oxide_php_queue_depth` and `oxide_php_workers_busy`.
 - Metrics `oxide_rejected_requests_total{reason}`, `oxide_rejected_connections_total`, `oxide_client_aborts_total{phase}` and `oxide_php_errors_total`, also in `/_oxide/stats`.
+- PHP sees the request ID in the `X-Request-Id` header, also when OxidePHP generated it. PHP log lines have the request ID and the worker, and all lines have the trace ID of a W3C `traceparent` header.
+- Metric `oxide_log_lines_dropped_total`, also in `/_oxide/stats`.
 - Overload is logged: one summary line per second at the default `OXIDE_ACCESS_LOG=errors`, one line per request with `all`.
 - `oxide_metric_inc()` and `oxide_metric_set()` let PHP code add its own counters and gauges to `/metrics`.
 - `oxide_amqp_publish()`, `oxide_amqp_publish_delayed()` and `oxide_amqp_last_error()` work in the plain `php` CLI, so `artisan` commands and the scheduler can publish.
 
 ### Fixed
+- **Laravel: `Context` data no longer leaks into later requests.** The `Context` facade, and facades of an application's own scoped bindings, kept the object of an earlier request or message in all three Laravel workers.
 - **Metrics add up.** Every request is now counted under exactly one response status or as a client abort. Existing dashboards can shift: health checks now count as responses, and requests rejected with `400`, `408`, `413` or `431` now count as requests.
 - `oxide_timed_out_requests_total` no longer counts a `504` that the application returned itself.
 - `php_errors` in `/_oxide/stats` was always `0`.
 - Requests that PHP could not abort in time were missing from the latency histogram and the access log. Very fast requests could be measured as 0 ms.
 - Edge cache hits, client disconnects and rejected requests are in the access log. Static files are logged with their real method, client IP, latency and request ID.
 - `oxide_amqp_messages_handled_total` counts a message once: a poison message that failed was counted as `error` and as `poison_pill`. Messages whose ack failed only count in `oxide_amqp_ack_errors_total`. `oxide_amqp_reconnects_total` no longer counts the first connection.
+- With `OXIDE_LOG_FORMAT=json` every line is JSON with a timestamp and a level. Before, PHP errors, AMQP messages and startup lines were plain text, and multi-line PHP errors were split into several log entries.
 - A failure to bind the admin listener is reported on stderr instead of being ignored.
 - The first delayed message to a new quorum delay queue could be refused by RabbitMQ. It is now sent again for up to 1.5 seconds.
 - Edge cache hits served with gzip or zstd now have a current `Date` header. Before, they repeated the date from when the response was cached.
 
 ### Changed
+- Log lines are written by a background thread, so a slow log collector no longer blocks requests. Lines that do not fit into its buffer are dropped and counted.
+- JSON logs: `5xx` access log lines have the level `ERROR` instead of `INFO`, and the startup line goes to stderr like the rest of the log.
+- An invalid `X-Request-Id` from a client is replaced before PHP sees it.
 - `laravel-amqp-worker.php` hands over to the `oxidephp/laravel` package when the app has a version with event retries, which adds queued jobs, `#[Consume]` handlers and retries. `OXIDE_AMQP_HANDLER` and event listeners still receive the delivery as an array.
 - Blood toolchain and packages updated from 0.0.20 to 0.0.22.
 - The Unix socket, connection accept, `sendfile()`, static file lookup and process memory helpers are now written in Blood instead of C. Behavior is unchanged.

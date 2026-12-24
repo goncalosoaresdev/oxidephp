@@ -3,11 +3,13 @@
 #endif
 
 #include "sapi_bridge.h"
+#include "oxide_log.h"
 
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 #include <signal.h>
+#include <syslog.h>
 #include <time.h>
 #include <stdatomic.h>
 #include <pthread.h>
@@ -778,7 +780,7 @@ static void handle_php_exception(WorkerTls *w, const char *context) {
         );
         if (n > 0) {
             size_t out_n = (size_t)n >= sizeof(log_buf) ? sizeof(log_buf) - 1 : (size_t)n;
-            w->callbacks->log_message(w->host_ctx, log_buf, out_n);
+            w->callbacks->log_message(w->host_ctx, OXIDE_LOG_ERROR, log_buf, out_n);
         }
     }
 
@@ -1083,14 +1085,14 @@ static PHP_FUNCTION(runtime_handle_request) {
         report_request_event(w, worker_timed_out(w) ? RUNTIME_REQ_TIMED_OUT : RUNTIME_REQ_PHP_ERROR);
         if (worker_timed_out(w)) {
             if (w->callbacks && w->callbacks->log_message) {
-                w->callbacks->log_message(w->host_ctx, "PHP request execution timed out", 31);
+                w->callbacks->log_message(w->host_ctx, OXIDE_LOG_ERROR, "PHP request execution timed out", 31);
             }
             if (!w->response_sent && !w->stream_active) {
                 send_error_response(w, 504, "Gateway Timeout", 15);
             }
         } else {
             if (w->callbacks && w->callbacks->log_message) {
-                w->callbacks->log_message(w->host_ctx, "PHP worker fatal bailout", 24);
+                w->callbacks->log_message(w->host_ctx, OXIDE_LOG_ERROR, "PHP worker fatal bailout", 24);
             }
             if (!w->response_sent && !w->stream_active) {
                 send_error_response(w, 500, "Internal Server Error", 21);
@@ -1176,14 +1178,14 @@ static PHP_FUNCTION(runtime_handle_laravel_request) {
         report_request_event(w, worker_timed_out(w) ? RUNTIME_REQ_TIMED_OUT : RUNTIME_REQ_PHP_ERROR);
         if (worker_timed_out(w)) {
             if (w->callbacks && w->callbacks->log_message) {
-                w->callbacks->log_message(w->host_ctx, "Laravel request execution timed out", 35);
+                w->callbacks->log_message(w->host_ctx, OXIDE_LOG_ERROR, "Laravel request execution timed out", 35);
             }
             if (!w->response_sent && !w->stream_active) {
                 send_error_response(w, 504, "Gateway Timeout", 15);
             }
         } else {
             if (w->callbacks && w->callbacks->log_message) {
-                w->callbacks->log_message(w->host_ctx, "PHP worker fatal bailout", 24);
+                w->callbacks->log_message(w->host_ctx, OXIDE_LOG_ERROR, "PHP worker fatal bailout", 24);
             }
             if (!w->response_sent && !w->stream_active) {
                 send_error_response(w, 500, "Internal Server Error", 21);
@@ -1738,6 +1740,7 @@ static void poll_event_impl(INTERNAL_FUNCTION_PARAMETERS, int hydrate_laravel) {
                     if (w->callbacks->log_message) {
                         w->callbacks->log_message(
                             w->host_ctx,
+                            OXIDE_LOG_ERROR,
                             "Laravel async request hydration failed; returning 500",
                             53
                         );
@@ -2225,7 +2228,7 @@ static void handle_amqp_php_exception(WorkerTls *w) {
     size_t out_n = (n > 0) ? ((size_t)n >= sizeof(log_buf) ? sizeof(log_buf) - 1 : (size_t)n) : 0;
 
     if (w->callbacks && w->callbacks->log_message && out_n > 0) {
-        w->callbacks->log_message(w->host_ctx, log_buf, out_n);
+        w->callbacks->log_message(w->host_ctx, OXIDE_LOG_ERROR, log_buf, out_n);
     }
     if (w->callbacks && w->callbacks->finish_amqp_delivery) {
         w->callbacks->finish_amqp_delivery(w->host_ctx, RUNTIME_AMQP_ERROR, log_buf, out_n);
@@ -2299,13 +2302,13 @@ static PHP_FUNCTION(runtime_handle_amqp_delivery) {
         if (worker_timed_out(w)) {
             const char *msg = "AMQP delivery execution timed out";
             if (w->callbacks && w->callbacks->log_message) {
-                w->callbacks->log_message(w->host_ctx, msg, strlen(msg));
+                w->callbacks->log_message(w->host_ctx, OXIDE_LOG_ERROR, msg, strlen(msg));
             }
             w->callbacks->finish_amqp_delivery(w->host_ctx, RUNTIME_AMQP_TIMEOUT, msg, strlen(msg));
         } else {
             const char *msg = "PHP worker fatal bailout during AMQP delivery";
             if (w->callbacks && w->callbacks->log_message) {
-                w->callbacks->log_message(w->host_ctx, msg, strlen(msg));
+                w->callbacks->log_message(w->host_ctx, OXIDE_LOG_ERROR, msg, strlen(msg));
             }
             w->callbacks->finish_amqp_delivery(w->host_ctx, RUNTIME_AMQP_ERROR, msg, strlen(msg));
         }
@@ -2544,14 +2547,16 @@ static void runtime_sapi_register_server_variables(zval *track_vars_array) {
 }
 
 static void runtime_sapi_log_message(const char *message, int syslog_type_int) {
+    int level = syslog_type_int <= LOG_ERR ? OXIDE_LOG_ERROR
+              : syslog_type_int == LOG_WARNING ? OXIDE_LOG_WARN : OXIDE_LOG_INFO;
     WorkerTls *w = t_worker;
     if (w && w->in_request && message && strstr(message, "Maximum execution time of ") != NULL) {
         w->timed_out = 1;
     }
     if (w && w->callbacks && w->callbacks->log_message && message) {
-        w->callbacks->log_message(w->host_ctx, message, strlen(message));
+        w->callbacks->log_message(w->host_ctx, level, message, strlen(message));
     } else if (message) {
-        fprintf(stderr, "[php] %s\n", message);
+        oxide_log_message(level, "php", message, strlen(message), -1, NULL);
     }
 }
 

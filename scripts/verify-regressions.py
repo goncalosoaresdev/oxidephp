@@ -23,7 +23,7 @@ def sh(*a, check=True):
 
 
 class App:
-    def __init__(self, name, script, env=None, mounts=()):
+    def __init__(self, name, script, env=None, mounts=(), entrypoint=()):
         self.name = f"oxide-reg-{os.getpid()}-{name}"
         cmd = ["docker", "run", "-d", "--name", self.name, "-p", "127.0.0.1::8080", "-p", "127.0.0.1::9090",
                "-v", f"{HERE}/{script}:/app/reg.php:ro"]
@@ -32,7 +32,9 @@ class App:
         e = {"OXIDE_SCRIPT": "/app/reg.php", "OXIDE_ADMIN_LISTEN": "0.0.0.0:9090", "OXIDE_HTTP_THREADS": "2", **(env or {})}
         for k, v in e.items():
             cmd += ["-e", f"{k}={v}"]
-        sh(*cmd, IMAGE)
+        if entrypoint:
+            cmd += ["--entrypoint", entrypoint[0]]
+        sh(*cmd, IMAGE, *entrypoint[1:])
         self.port = int(sh("docker", "port", self.name, "8080").rsplit(":", 1)[1])
         self.admin = int(sh("docker", "port", self.name, "9090").rsplit(":", 1)[1])
         for _ in range(100):
@@ -594,6 +596,75 @@ def fiber_workers_report_time_and_busy(a):
     eq(a.metric("oxide_php_workers_busy"), 0, "idle workers")
 
 
+def log_lines(a):
+    """Every line of the log, each of which must be a JSON object with a timestamp and a level."""
+    time.sleep(0.2)
+    out = []
+    for raw in a.logs().splitlines():
+        x = json.loads(raw)
+        ok(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", x["timestamp"]), f"timestamp in {raw[:200]}")
+        ok(x["level"] in ("INFO", "WARN", "ERROR"), f"level in {raw[:200]}")
+        out.append(x)
+    return out
+
+
+TRACE = "0af7651916cd43dd8448eb211c80319c"
+
+
+def every_log_line_is_json(a):
+    a.get("/logs", headers={"X-Request-Id": "log-1", "Traceparent": f"00-{TRACE}-b7ad6b7169203331-01"})
+    a.get("/throw", headers={"X-Request-Id": "log-2", "Traceparent": "00-" + "0" * 32 + "-b7ad6b7169203331-01"})
+    lines = log_lines(a)
+    ok(lines[0]["event"] == "runtime" and "OxidePHP ready" in lines[0]["message"], "startup line")
+    mine = [x for x in lines if x.get("request_id") == "log-1"]
+    eq([(x["event"], x["level"]) for x in mine if x["event"] == "php"],
+       [("php", "INFO"), ("php", "WARN"), ("php", "INFO"), ("php", "INFO")], "levels")
+    eq({x["trace_id"] for x in mine}, {TRACE}, "trace IDs of PHP and access lines")
+    eq({x["worker"] for x in mine if x["event"] == "php"}, {0}, "worker")
+    php = [x for x in mine if x["event"] == "php"]
+    eq(php[0]["message"], 'line one\nline "two"\t\x01 bad:\ufffd ok:é', "escaping")
+    ok("careful" in php[1]["message"], "warning")
+    ok(php[2].get("truncated") and set(php[2]["message"]) == {"é"} and len(php[2]["message"]) == 7500, "long message")
+    eq(php[3]["message"], "after the response", "line logged after the response")
+    failed = [x for x in lines if x.get("request_id") == "log-2"]
+    eq(sorted((x["event"], x["level"]) for x in failed), [("http_access", "ERROR"), ("php", "ERROR")], "uncaught exception")
+    ok("Uncaught RuntimeException: uncaught" in next(x for x in failed if x["event"] == "php")["message"], "exception message")
+    ok(all("trace_id" not in x for x in failed), "an invalid traceparent is ignored")
+
+
+def php_sees_the_request_id(a):
+    eq(a.get("/rid", headers={"X-Request-Id": "mine-1"})[2], b"mine-1", "valid client ID")
+    for sent in ({}, {"X-Request-Id": "not valid!"}, {f"X-Fill-{i}": "x" for i in range(30)}, {f"X-Fill-{i}": "x" for i in range(60)}):
+        _, head, body = a.get("/rid", headers=sent)
+        want = re.search(r"x-request-id: (\S+)", head).group(1)
+        eq(body.decode(), want, f"generated ID with {len(sent)} extra headers")
+
+
+def fiber_logs_keep_their_request(a):
+    """Eight Fibers on one worker, resumed in the opposite order of their start."""
+    def go(tag, ms):
+        return a.get(f"/sleep?tag={tag}&ms={ms}", headers={"X-Request-Id": f"id-{tag}"})[0]
+    with ThreadPoolExecutor(8) as ex:
+        eq(list(ex.map(lambda i: go(f"t{i}", 400 - 40 * i), range(8))), [200] * 8, "responses")
+    woke = {x["message"]: x.get("request_id") for x in log_lines(a) if x["event"] == "php"}
+    eq(woke, {f"woke t{i}": f"id-t{i}" for i in range(8)}, "request of each line")
+
+
+def stuck_log_reader_does_not_block(a):
+    t0 = time.time()
+    for _ in range(3):
+        eq(a.get("/flood")[0], 200, "request that logs 2 MB")
+    for _ in range(50):
+        eq(a.get("/m")[0], 200, "later request")
+    ok(time.time() - t0 < 5, f"took {time.time() - t0:.1f} s")
+    dropped = a.metric("oxide_log_lines_dropped_total")
+    ok(350 < dropped < 600, f"dropped {dropped} of 600 lines")
+    t0 = time.time()
+    sh("docker", "stop", "-t", "20", a.name)
+    ok(time.time() - t0 < 8, f"shutdown took {time.time() - t0:.1f} s")
+    eq(sh("docker", "inspect", "-f", "{{.State.ExitCode}}", a.name), "0", "exit code")
+
+
 def refused_connections_are_counted(a):
     socks = [a.connect() for _ in range(300)]  # the limit is at least 256 per HTTP thread
     time.sleep(0.5)
@@ -663,6 +734,12 @@ def main():
           cache_and_static_are_logged, refused_connections_are_counted, runtime_timeouts_are_counted]),
         (lambda: App("overload", "sync.php", {**tel, "OXIDE_ACCESS_LOG": "errors", "OXIDE_MAX_QUEUE": "2"}), [overload_is_visible]),
         (lambda: App("fibererr", "fiber.php", fiber), [fiber_workers_report_time_and_busy, fiber_fatal_is_one_php_error]),
+        (lambda: App("logs", "sync.php", tel), [every_log_line_is_json, php_sees_the_request_id]),
+        (lambda: App("fiberlogs", "fiber.php", tel), [fiber_logs_keep_their_request]),
+        # A log pipe that stays open but is never read
+        (lambda: App("stucklog", "sync.php", {**tel, "OXIDE_ACCESS_LOG": "errors"}, (), (
+            "sh", "-c", "mkfifo /tmp/log; sleep 1000 <>/tmp/log & while [ ! -p /tmp/log ]; do sleep 0.1; done; exec oxidephp 2>/tmp/log")),
+         [stuck_log_reader_does_not_block]),
         (lambda: App("adminbind", "sync.php", {"OXIDE_ADMIN_LISTEN": "0.0.0.0:8080", "OXIDE_HTTP_THREADS": "1"}), [admin_bind_failure_is_reported]),
     ]
     groups = [(mk, sel) for mk, tests in groups if (sel := [t for t in tests if ONLY in t.__name__])]

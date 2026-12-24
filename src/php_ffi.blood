@@ -1,6 +1,12 @@
 namespace oxidephp
 
 pub shareable extern service PhpHost {
+    fn log_start(json: i32) = "oxide_blood_log_start";
+    fn log_stop() = "oxide_blood_log_stop";
+    fn log_line(level: i32, line: [u8]) = "oxide_blood_log_line";
+    fn log_message(level: i32, msg: [u8]) = "oxide_blood_log_message";
+    fn log_dropped() -> u64 = "oxide_blood_log_dropped";
+    fn trace_id(traceparent: [u8], mut out_buf: [u8]) -> u64 = "oxide_blood_trace_id";
     fn version(mut out_buf: [u8]) -> u64 = "oxide_blood_php_version";
     fn pool_create(
         script_path: [u8],
@@ -160,6 +166,19 @@ pub fn php_version_str() -> str needs { PhpHost } {
     if n == 0u64 { return "unknown" }
     let capped: u64 = std.num.min<u64>(n, 64u64)
     std.text.from_utf8_lossy(buf.view_of()[0u64..capped])
+}
+
+/// Trace ID of a W3C traceparent header, or "" if the header is invalid.
+pub fn parse_trace_id(traceparent: [u8]) -> str needs { PhpHost } {
+    let buf: [u8; 32] = [0u8; 32]
+    let n: u64 = PhpHost.trace_id(traceparent, mut buf[0u64..32u64])
+    std.text.from_utf8_lossy(buf[0u64..n])
+}
+
+/// Log a message from the runtime itself, in the configured format.
+pub fn log_runtime(level: i32, msg: str) needs { PhpHost } {
+    let b: Vec<u8> = std.bytes.of_str(msg)
+    PhpHost.log_message(level, b.view_of())
 }
 
 pub fn php_read_stats(pool_handle: u64) -> PhpPoolStats needs { PhpHost } {

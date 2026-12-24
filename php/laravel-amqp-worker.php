@@ -75,8 +75,20 @@ if ($handlerSpec !== '') {
     }
 }
 
+// Facades keep the object they resolved. For a scoped binding, such as Laravel's Context, that would be
+// the object of an earlier message, so they have to be reset together.
+$forgetScoped = \Closure::bind(static function (Application $app): void {
+    $app->forgetScopedInstances();
+    foreach ($app->scopedInstances as $abstract) {
+        if (is_string($abstract)) {
+            Facade::clearResolvedInstance($abstract);
+        }
+    }
+}, null, Container::class);
+
 $flushDeliveryState = static function () use (
     $app,
+    $forgetScoped,
     $defaultLocale,
     $cachedConfig,
     &$cachedAuth,
@@ -86,7 +98,7 @@ $flushDeliveryState = static function () use (
     &$cachedLog,
     &$canClearLogContext
 ): void {
-    $app->forgetScopedInstances();
+    $forgetScoped($app);
 
     if ($cachedAuth === null && $app->resolved('auth')) {
         $cachedAuth = $app->make('auth');

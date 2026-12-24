@@ -69,6 +69,18 @@ Route::get('/api/laravel/io', function () {
         'upstream' => $upstream,
     ]);
 });
+
+// What one request keeps in Context must not be visible to another, also while it waits for I/O
+Route::get('/api/laravel/context', function () {
+    $before = \Illuminate\Support\Facades\Context::get('user');
+    \Illuminate\Support\Facades\Context::add('user', request('user'));
+    if (env('UPSTREAM_URL')) {
+        \Illuminate\Support\Facades\Http::get(env('UPSTREAM_URL'));
+    }
+    $after = \Illuminate\Support\Facades\Context::get('user');
+
+    return $before === null && $after === request('user') ? 'isolated' : "leaked: before=$before after=$after";
+});
 EOF
 
 RUN cd /src/app && php artisan config:cache && php artisan route:cache

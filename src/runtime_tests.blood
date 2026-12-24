@@ -198,8 +198,11 @@ test "access log levels and line format" {
     assert !access_log_wants(ACCESS_LOG_ERRORS, 499u16)
     assert access_log_wants(ACCESS_LOG_ERRORS, 500u16)
     assert access_log_wants(ACCESS_LOG_ALL, 200u16)
-    assert format_access_log_line(LOG_FMT_JSON, "HEAD", "/a\"b", 200u16, 1_050u64, "10.0.0.1", "id-1")
-        == "{\"level\":\"INFO\",\"event\":\"http_access\",\"method\":\"HEAD\",\"path\":\"/a\\\"b\",\"status\":200,\"latency_ms\":1.05,\"client_ip\":\"10.0.0.1\",\"request_id\":\"id-1\"}"
+    assert format_access_log_line(LOG_FMT_JSON, "HEAD", "/a\"b", 200u16, 1_050u64, "10.0.0.1", "id-1", "")
+        == "{\"event\":\"http_access\",\"method\":\"HEAD\",\"path\":\"/a\\\"b\",\"status\":200,\"latency_ms\":1.05,\"client_ip\":\"10.0.0.1\",\"request_id\":\"id-1\"}"
+    let traced: str = format_access_log_line(LOG_FMT_JSON, "GET", "/", 200u16, 0u64, "::1", "id-2", "0af7651916cd43dd8448eb211c80319c")
+    assert traced.ends_with("\"request_id\":\"id-2\",\"trace_id\":\"0af7651916cd43dd8448eb211c80319c\"}")
+    assert format_access_log_line(LOG_FMT_PRETTY, "GET", "/", 200u16, 0u64, "::1", "id-2", "abc") == "[access] GET / -> 200 (0.00ms) ip=::1 req_id=id-2 trace_id=abc"
 }
 
 test "rejected requests are counted under one reason" {

@@ -55,6 +55,7 @@ priv const HDR_XFF_BYTES: [u8; 15] = [120u8, 45u8, 102u8, 111u8, 114u8, 119u8, 9
 priv const HDR_XREQID_BYTES: [u8; 12] = [120u8, 45u8, 114u8, 101u8, 113u8, 117u8, 101u8, 115u8, 116u8, 45u8, 105u8, 100u8]
 priv const HDR_IF_NONE_MATCH_BYTES: [u8; 13] = [105u8, 102u8, 45u8, 110u8, 111u8, 110u8, 101u8, 45u8, 109u8, 97u8, 116u8, 99u8, 104u8]
 priv const HDR_RANGE_BYTES: [u8; 5] = [114u8, 97u8, 110u8, 103u8, 101u8]
+priv const HDR_TRACEPARENT_BYTES: [u8; 11] = [116u8, 114u8, 97u8, 99u8, 101u8, 112u8, 97u8, 114u8, 101u8, 110u8, 116u8]
 priv const HDR_DEADLINE_MS_BYTES: [u8; 19] = [120u8, 45u8, 111u8, 120u8, 105u8, 100u8, 101u8, 45u8, 100u8, 101u8, 97u8, 100u8, 108u8, 105u8, 110u8, 101u8, 45u8, 109u8, 115u8]
 priv const CONTINUE_100_BYTES: [u8; 25] = [
     72u8, 84u8, 84u8, 80u8, 47u8, 49u8, 46u8, 49u8, 32u8, 49u8, 48u8, 48u8, 32u8,
@@ -92,6 +93,7 @@ priv struct FastConn {
     req_path: str,
     req_client_ip: str,
     req_id: str,
+    req_trace_id: str,
     cache_host: Vec<u8>,
     cache_target: Vec<u8>,
     rx: std.bytes.Bytes,
@@ -127,6 +129,7 @@ priv fn new_fast_conn(gen: u32) -> FastConn {
         req_path: "",
         req_client_ip: "",
         req_id: "",
+        req_trace_id: "",
         cache_host: Vec.new(),
         cache_target: Vec.new(),
         rx: std.bytes.Bytes.new(),
@@ -624,6 +627,14 @@ priv fn client_request_id(raw_hdrs: [u8]) -> str {
     }
 }
 
+/// Trace ID from the client's W3C traceparent header, or "".
+priv fn client_trace_id(raw_hdrs: [u8]) -> str needs { PhpHost } {
+    match find_header_val_slice(raw_hdrs, HDR_TRACEPARENT_BYTES[0u64..11u64]) {
+        .Some(v) => parse_trace_id(v),
+        .None => "",
+    }
+}
+
 /// Client IP after resolving X-Forwarded-For from trusted proxies.
 priv fn slot_client_ip(opts: ShardOpts, slot: FastConn, raw_hdrs: [u8]) -> str {
     if !opts.has_trusted_proxies { return slot.peer_ip.clone() }
@@ -643,11 +654,11 @@ priv fn log_edge_response(
     path_b: [u8],
     status: u16,
     start_ns: u64,
-) needs { std.sys.Clock, std.sys.Stdio } {
+) needs { PhpHost, std.sys.Clock } {
     if !access_log_wants(opts.access_log, status) { return }
     let end_ns: u64 = std.sys.Clock.now()
     let lat_us: u64 = if end_ns > start_ns { (end_ns - start_ns) / 1000u64 } else { 0u64 }
-    emit_access_log(opts.access_log, opts.log_format, method_name(method), std.text.from_utf8_lossy(path_b), status, lat_us, slot_client_ip(opts, slot, raw_hdrs), client_request_id(raw_hdrs))
+    emit_access_log(opts.access_log, opts.log_format, method_name(method), std.text.from_utf8_lossy(path_b), status, lat_us, slot_client_ip(opts, slot, raw_hdrs), client_request_id(raw_hdrs), client_trace_id(raw_hdrs))
 }
 
 /// The client closed the connection before its response was complete. Call before closing the slot.
@@ -658,7 +669,7 @@ priv fn record_client_abort(
     shared: std.sync.Shared<RuntimeShared>,
     opts: ShardOpts,
     now_ns: u64,
-) needs { std.sys.Stdio } {
+) needs { PhpHost } {
     if slot.state == CONN_WAITING_PHP {
         std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| {
             let _ = st.aborted_waiting.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
@@ -666,7 +677,7 @@ priv fn record_client_abort(
         if access_log_wants(opts.access_log, 499u16) {
             // 499 is nginx's "client closed request". Nothing was sent, so it is not a counted status.
             let lat_us: u64 = if now_ns > slot.req_start_ns { (now_ns - slot.req_start_ns) / 1000u64 } else { 0u64 }
-            emit_access_log(opts.access_log, opts.log_format, slot.req_method.clone(), slot.req_path.clone(), 499u16, lat_us, slot.req_client_ip.clone(), slot.req_id.clone())
+            emit_access_log(opts.access_log, opts.log_format, slot.req_method.clone(), slot.req_path.clone(), 499u16, lat_us, slot.req_client_ip.clone(), slot.req_id.clone(), slot.req_trace_id.clone())
         }
     } else if slot.state == CONN_STREAMING && slot.stream_job != 0u64 {
         std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| {
@@ -691,13 +702,13 @@ priv fn send_rejected_status(
     now_ms: u64,
     idle_ms: u64,
     write_ms: u64,
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+) -> bool needs { PhpHost, std.sys.Net, std.sys.Poll } {
     std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| {
         bump_shard_req(st, shard_idx)
         record_shard_status(st, shard_idx, status)
         record_reject(st.rejected, status)
     })
-    emit_access_log(opts.access_log, opts.log_format, method, path, status, 0u64, slot.peer_ip.clone(), "")
+    emit_access_log(opts.access_log, opts.log_format, method, path, status, 0u64, slot.peer_ip.clone(), "", "")
     let (reason, body) = if status == 413u16 {
         ("Content Too Large", "{\"error\":\"payload_too_large\"}")
     } else if status == 414u16 {
@@ -852,7 +863,7 @@ priv fn dispatch_parsed_request(
     write_ms: u64,
     req_timeout_ms: u64,
     mut req_seq: u64,
-) -> bool needs { PhpHost, Posix, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+) -> bool needs { PhpHost, Posix, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
     let keep_alive: bool = head.keep_alive && !draining
     let target_b: [u8] = span_slice(rx_req, head.target)
     let plen: u64 = head.path_len.to_u64()
@@ -1078,6 +1089,7 @@ priv fn dispatch_parsed_request(
         slot.req_path = std.text.from_utf8_lossy(path_b)
         slot.req_client_ip = if resolved_ip_owned.len() > 0u64 { std.text.from_utf8_lossy(resolved_ip_owned.view_of()) } else { slot.peer_ip.clone() }
         slot.req_id = std.text.from_utf8_lossy(xrid_buf.view_of())
+        slot.req_trace_id = client_trace_id(raw_hdrs)
     } else {
         slot.req_start_ns = now_ns
     }
@@ -1117,7 +1129,7 @@ priv fn dispatch_parsed_request(
     })
     // At the default `errors` level the shard loop writes one summary line per second instead
     if opts.access_log == ACCESS_LOG_ALL || !full {
-        emit_access_log(opts.access_log, opts.log_format, slot.req_method.clone(), slot.req_path.clone(), 503u16, 0u64, slot.req_client_ip.clone(), slot.req_id.clone())
+        emit_access_log(opts.access_log, opts.log_format, slot.req_method.clone(), slot.req_path.clone(), 503u16, 0u64, slot.req_client_ip.clone(), slot.req_id.clone(), slot.req_trace_id.clone())
     }
     send_wire_direct(mut poller, mut slot, slot_idx, overloaded_wire, !keep_alive, now_ms, idle_ms, write_ms)
 }
@@ -1171,7 +1183,7 @@ priv fn process_slot_rx(
     write_ms: u64,
     req_timeout_ms: u64,
     mut req_seq: u64,
-) -> bool needs { PhpHost, Posix, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+) -> bool needs { PhpHost, Posix, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
     let iters: u64 = 0u64
     while slot.state == CONN_READING && slot.rx_at < slot.rx.len() && iters < 64u64 {
         iters += 1u64
@@ -1363,7 +1375,7 @@ priv fn record_php_response(
     is_stream: bool,
     timed_out: bool,
     now_ns: u64,
-) needs { std.sys.Stdio } {
+) needs { PhpHost } {
     let lat_us: u64 = if now_ns > slot.req_start_ns { (now_ns - slot.req_start_ns) / 1000u64 } else { 0u64 }
     histogram_batch_observe(mut hbatch, lat_us)
     std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| {
@@ -1372,7 +1384,7 @@ priv fn record_php_response(
         if timed_out { let _ = st.timed_out_requests.value.fetch_add(1u64, std.sync.Ordering.Relaxed) }
     })
     if opts.access_log != ACCESS_LOG_OFF {
-        emit_access_log(opts.access_log, opts.log_format, slot.req_method.clone(), slot.req_path.clone(), resp_status, lat_us, slot.req_client_ip.clone(), slot.req_id.clone())
+        emit_access_log(opts.access_log, opts.log_format, slot.req_method.clone(), slot.req_path.clone(), resp_status, lat_us, slot.req_client_ip.clone(), slot.req_id.clone(), slot.req_trace_id.clone())
     }
 }
 
@@ -1402,7 +1414,7 @@ priv fn resume_slot_rx(
     write_ms: u64,
     req_timeout_ms: u64,
     mut req_seq: u64,
-) -> bool needs { PhpHost, Posix, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+) -> bool needs { PhpHost, Posix, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
     if slot.state != CONN_READING || slot.rx_at >= slot.rx.len() { return false }
     process_slot_rx(
         mut poller, mut slot, sidx, shard_idx, pool_handle, shared, opts,
@@ -1445,7 +1457,7 @@ priv fn complete_php_slot(
     req_timeout_ms: u64,
     mut req_seq: u64,
     mut hbatch: HistogramBatch,
-) -> bool needs { PhpHost, Posix, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+) -> bool needs { PhpHost, Posix, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
     record_php_response(mut hbatch, slot, shard_idx, shared, opts, resp_status, is_stream, timed_out, now_ns)
     let should_close: bool = send_wire_direct(mut poller, mut slot, sidx, wire_bytes, close_after, now_ms, idle_ms, write_ms)
     if should_close {
@@ -1487,7 +1499,7 @@ priv fn drain_fast_php_completions(
     write_ms: u64,
     req_timeout_ms: u64,
     mut req_seq: u64,
-) -> u64 needs { PhpHost, Posix, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+) -> u64 needs { PhpHost, Posix, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
     if PhpHost.has_done(pool_handle, shard_idx) == 0i32 {
         return 0u64
     }
@@ -1684,11 +1696,11 @@ pub fn run_fast_http_shard(
     wake_reg_sink: std.sync.Sink<WakeSlot>,
     shutdown_wake_sink: std.sync.Sink<std.sys.Waker>,
     shared: std.sync.Shared<RuntimeShared>,
-) needs { PhpHost, Posix, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+) needs { PhpHost, Posix, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
     let poller: std.sys.Poller = std.sys.Poll.open() catch {
         std.sys.IoError { .. } => {
             std.sys.Net.close_quiet(move listener)
-            std.sys.Stdio.eprintln("shard $shard_idx: Poll.open failed")
+            log_runtime(LOG_LEVEL_ERROR, "shard $shard_idx: Poll.open failed")
             return
         },
     }
@@ -1701,7 +1713,7 @@ pub fn run_fast_http_shard(
     }
     let .Some(waker) = move waker_opt else {
         std.sys.Net.close_quiet(move listener)
-        std.sys.Stdio.eprintln("shard $shard_idx: Poller.waker failed")
+        log_runtime(LOG_LEVEL_ERROR, "shard $shard_idx: Poller.waker failed")
         return
     }
 

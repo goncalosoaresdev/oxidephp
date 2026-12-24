@@ -200,7 +200,7 @@ RUN set -eu; \
 
 # oxide_amqp_publish() for the php CLI: artisan commands, the scheduler and the outbox sender
 RUN cc -shared -fPIC -O2 -s -Wall -fvisibility=hidden -Wl,-Bsymbolic $(/usr/local/bin/php-config --includes) -Icsrc \
-        csrc/cli/oxide_cli.c csrc/amqp_host.c -lrabbitmq -lpthread \
+        csrc/cli/oxide_cli.c csrc/amqp_host.c csrc/oxide_log.c -lrabbitmq -lpthread \
         -o "$(/usr/local/bin/php-config --extension-dir)/oxide_cli.so" \
     && php -d extension=oxide_cli.so -r 'exit(function_exists("oxide_amqp_publish") ? 0 : 1);'
 

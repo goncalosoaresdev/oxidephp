@@ -5,6 +5,7 @@
 #include "blood_php_host.h"
 #include "amqp_host.h"
 #include "async_io.h"
+#include "oxide_log.h"
 #include "php_hydration.h"
 #include "sapi_bridge.h"
 
@@ -105,7 +106,7 @@ struct PhpJob {
     size_t body_len;
 
     /* Pre-parsed headers (populated in-place on HTTP reactor thread; zero header work on PHP worker!) */
-    RuntimeHeader parsed_hdrs[JOB_MAX_HEADERS];
+    RuntimeHeader parsed_hdrs[JOB_MAX_HEADERS + 1]; /* + 1 for our own x-request-id */
     size_t parsed_hdr_count;
 
     /* Async inline response storage (zero malloc on responses <= 2KB) */
@@ -237,7 +238,7 @@ typedef struct __attribute__((aligned(128))) {
     uint8_t *comp_scratch;
     size_t comp_scratch_cap;
 
-    RuntimeHeader hdr_buf[WORKER_HDR_CAP];
+    RuntimeHeader hdr_buf[WORKER_HDR_CAP + 1];
     char hdr_name_arena[WORKER_HDR_ARENA_CAP];
 
     /* Per-incarnation supervision state (one incarnation = one runtime_php_run_worker call) */
@@ -265,10 +266,17 @@ typedef struct __attribute__((aligned(128))) {
     struct { OxideStagedFile *files; size_t len; } done_files[MAX_WORKER_FIBERS];
     size_t done_files_len;
     uint64_t next_fiber_req_id;
+    OxideLogContext fiber_logs[MAX_WORKER_FIBERS]; /* kept after the response, until the slot is reused */
+    uint16_t fiber_log_gens[MAX_WORKER_FIBERS];
 
     /* Per-worker AMQP consumer job state */
     OxideAmqpJob *current_amqp_job;
     int amqp_outcome_sent;
+
+    /* The request or message PHP is working on, for its log lines. NULL: none. It outlives the
+     * response, so what the application logs after sending it is still attributed. */
+    const OxideLogContext *log_ctx;
+    OxideLogContext sync_log;
 } BloodWorkerCtx;
 
 struct BloodPhpPool {
@@ -1304,10 +1312,34 @@ static PhpJob *worker_dequeue_job(BloodWorkerCtx *w) {
 
 /* ---------------- SAPI Bridge Callbacks (ZTS PHP worker OS thread) ---------------- */
 
+/* Give PHP the request ID that the access log and the response use, in place of what the client sent
+ * (which may be missing or invalid), and note the IDs for the log. `hdrs` has room for one more. */
+static size_t job_apply_request_ids(PhpJob *job, RuntimeHeader *hdrs, size_t count, OxideLogContext *log) {
+    log->trace_id[0] = '\0';
+    size_t kept = 0;
+    for (size_t i = 0; i < count; i++) {
+        const RuntimeHeader *h = &hdrs[i];
+        if (h->name_len == 11 && memcmp(h->name, "traceparent", 11) == 0) {
+            oxide_trace_id_parse(h->value, h->value_len, log->trace_id);
+        } else if (job->x_req_id_len > 0 && h->name_len == 12 && memcmp(h->name, "x-request-id", 12) == 0) {
+            continue;
+        }
+        if (kept != i) hdrs[kept] = *h;
+        kept++;
+    }
+    if (job->x_req_id_len > 0) {
+        hdrs[kept++] = (RuntimeHeader){
+            .name = "x-request-id", .name_len = 12, .value = (const char *)job->x_req_id, .value_len = job->x_req_id_len};
+    }
+    oxide_log_set_request_id(log, (const char *)job->x_req_id, job->x_req_id_len);
+    return kept;
+}
+
 static void populate_job_to_creq(
     BloodWorkerCtx *w,
     PhpJob *job,
     int needs_laravel_hydration,
+    OxideLogContext *log,
     RuntimeCRequest *out_req
 ) {
     out_req->method = (const char *)job->method;
@@ -1335,7 +1367,7 @@ static void populate_job_to_creq(
     out_req->uploaded_files = NULL;
     out_req->uploaded_files_len = 0;
 
-    const RuntimeHeader *hdrs_ptr;
+    RuntimeHeader *hdrs_ptr;
     size_t hdr_count;
 
     if (__builtin_expect(job->headers_parsed != 0, 1)) {
@@ -1356,6 +1388,8 @@ static void populate_job_to_creq(
         job->enc_flag = negotiated_enc;
         hdrs_ptr = w->hdr_buf;
     }
+    hdr_count = job_apply_request_ids(job, hdrs_ptr, hdr_count, log);
+    w->log_ctx = log;
 
     if (__builtin_expect(!needs_laravel_hydration, 1)) {
         out_req->headers = hdrs_ptr;
@@ -1386,7 +1420,8 @@ static void populate_job_to_creq(
             out_req
         );
         if (__builtin_expect(w->hydration.vars_truncated, 0)) {
-            fprintf(stderr, "[oxide] input variables exceeded max_input_vars; the rest were dropped\n");
+            static const char msg[] = "input variables exceeded max_input_vars; the rest were dropped";
+            oxide_log_message(OXIDE_LOG_WARN, "runtime", msg, sizeof(msg) - 1, w->worker_id, log);
         }
     }
 }
@@ -1493,6 +1528,7 @@ static int cb_next_request(void *ctx, int needs_laravel_hydration, RuntimeCReque
     }
 
     worker_set_busy(w, 0);
+    w->log_ctx = NULL;
     PhpJob *job = worker_dequeue_job(w);
     if (__builtin_expect(!job, 0)) {
         return 0;
@@ -1504,7 +1540,7 @@ static int cb_next_request(void *ctx, int needs_laravel_hydration, RuntimeCReque
     w->response_sent = 0;
     w->request_counted = 0;
 
-    populate_job_to_creq(w, job, needs_laravel_hydration, out_req);
+    populate_job_to_creq(w, job, needs_laravel_hydration, &w->sync_log, out_req);
     return 1;
 }
 
@@ -1621,11 +1657,9 @@ static int cb_after_request(void *ctx, size_t memory_bytes) {
     return flags;
 }
 
-static void cb_log_message(void *ctx, const char *message, size_t len) {
-    (void)ctx;
-    if (message && len > 0) {
-        fprintf(stderr, "[php] %.*s\n", (int)len, message);
-    }
+static void cb_log_message(void *ctx, int level, const char *message, size_t len) {
+    BloodWorkerCtx *w = (BloodWorkerCtx *)ctx;
+    oxide_log_message(level, "php", message, len, w->worker_id, w->log_ctx);
 }
 
 static void cb_request_event(void *ctx, int kind) {
@@ -1668,10 +1702,28 @@ static void worker_deliver_io_completion(void *worker_ctx, OxideIoCompletion *co
     pthread_mutex_unlock(&home_st->sub_mu);
 }
 
+/* Operation IDs carry the Fiber slot that started them (bits 0-7) and the slot's generation (8-23), so
+ * that log lines written after the Fiber resumes are attributed to its own request. */
+static uint64_t worker_next_op_id(BloodWorkerCtx *w) {
+    uint64_t owner = 0;
+    if (w->log_ctx >= w->fiber_logs && w->log_ctx < w->fiber_logs + MAX_WORKER_FIBERS) {
+        uint64_t slot = (uint64_t)(w->log_ctx - w->fiber_logs);
+        owner = ((uint64_t)w->fiber_log_gens[slot] << 8) | slot;
+    }
+    return (++w->next_op_id << 24) | owner;
+}
+
+static const OxideLogContext *worker_op_log_ctx(BloodWorkerCtx *w, uint64_t op_id) {
+    uint16_t gen = (uint16_t)(op_id >> 8);
+    size_t slot = op_id & 0xFF;
+    return gen != 0 && w->fiber_log_gens[slot] == gen ? &w->fiber_logs[slot] : NULL;
+}
+
 static int emit_io_comp_to_event(BloodWorkerCtx *w, OxideIoCompletion *comp, RuntimeEvent *out_ev) {
     oxide_io_completion_free(w->last_io_comp);
     w->last_io_comp = comp;
     if (w->pending_io_ops > 0) w->pending_io_ops--;
+    w->log_ctx = worker_op_log_ctx(w, comp->op_id);
 
     memset(out_ev, 0, sizeof(*out_ev));
     out_ev->event_type = RUNTIME_EVENT_IO_DONE;
@@ -1742,7 +1794,8 @@ static int emit_fiber_request(
     w->fiber_jobs[slot] = job;
     w->fiber_req_ids[slot] = req_id;
     w->active_fiber_jobs++;
-    populate_job_to_creq(w, job, needs_laravel_hydration, out_req);
+    if (++w->fiber_log_gens[slot] == 0) w->fiber_log_gens[slot] = 1; /* 0 means no owner */
+    populate_job_to_creq(w, job, needs_laravel_hydration, &w->fiber_logs[slot], out_req);
     w->fiber_files[slot] = NULL;
     w->fiber_files_len[slot] = 0;
     if (w->hydration_inited && w->hydration.staged_len > 0) {
@@ -1768,6 +1821,7 @@ static int cb_poll_event(
     }
 
     worker_purge_done_files(w);
+    w->log_ctx = NULL;
 
     BloodPhpPool *p = w->pool;
     uint32_t home = w->home_shard;
@@ -1891,8 +1945,7 @@ static uint64_t cb_submit_sleep(void *ctx, uint64_t delay_ms) {
     if (w->pending_io_ops >= OXIDE_MAX_PENDING_IO_OPS) return 0;
     OxideAsyncIoEngine *eng = pool_ensure_async_io(w->pool);
     if (!eng) return 0;
-    uint64_t op_id = ++w->next_op_id;
-    if (op_id == 0) op_id = ++w->next_op_id;
+    uint64_t op_id = worker_next_op_id(w);
     w->pending_io_ops++;
     atomic_fetch_add_explicit(&w->async_io_ops, 1, memory_order_relaxed);
     if (!oxide_async_io_submit_sleep(eng, w, worker_deliver_io_completion, op_id, delay_ms)) {
@@ -1917,8 +1970,7 @@ static uint64_t cb_submit_http(
     if (w->pending_io_ops >= OXIDE_MAX_PENDING_IO_OPS) return 0;
     OxideAsyncIoEngine *eng = pool_ensure_async_io(w->pool);
     if (!eng) return 0;
-    uint64_t op_id = ++w->next_op_id;
-    if (op_id == 0) op_id = ++w->next_op_id;
+    uint64_t op_id = worker_next_op_id(w);
     w->pending_io_ops++;
     atomic_fetch_add_explicit(&w->async_io_ops, 1, memory_order_relaxed);
     if (!oxide_async_io_submit_http(eng, w, worker_deliver_io_completion, op_id,
@@ -1940,8 +1992,7 @@ static uint64_t cb_submit_redis(
     if (!args || args_len == 0 || w->pending_io_ops >= OXIDE_MAX_PENDING_IO_OPS) return 0;
     OxideAsyncIoEngine *eng = pool_ensure_async_io(w->pool);
     if (!eng) return 0;
-    uint64_t op_id = ++w->next_op_id;
-    if (op_id == 0) op_id = ++w->next_op_id;
+    uint64_t op_id = worker_next_op_id(w);
     w->pending_io_ops++;
     atomic_fetch_add_explicit(&w->async_io_ops, 1, memory_order_relaxed);
     if (!oxide_async_io_submit_redis(eng, w, worker_deliver_io_completion, op_id, url, url_len, args, args_len)) {
@@ -1964,10 +2015,20 @@ static int cb_next_amqp_delivery(void *ctx, RuntimeCAmqpDelivery *out_delivery) 
     }
     if (!w->pool->amqp_cons) return 0;
     worker_set_busy(w, 0);
+    w->log_ctx = NULL;
     OxideAmqpJob *job = oxide_amqp_consumer_pop_job(w->pool->amqp_cons, out_delivery);
     if (!job) return 0;
     worker_set_busy(w, 1);
     w->current_amqp_job = job;
+    oxide_log_set_request_id(&w->sync_log, out_delivery->correlation_id, out_delivery->correlation_id_len);
+    w->sync_log.trace_id[0] = '\0';
+    for (size_t i = 0; i < out_delivery->headers_len; i++) {
+        const RuntimeHeader *h = &out_delivery->headers[i];
+        if (ascii_ieq_n(h->name, h->name_len, "traceparent", 11)) {
+            oxide_trace_id_parse(h->value, h->value_len, w->sync_log.trace_id);
+        }
+    }
+    w->log_ctx = &w->sync_log;
     w->run_events++;
     w->amqp_outcome_sent = 0;
     w->request_counted = 0;
@@ -2166,6 +2227,7 @@ void oxide_blood_php_set_gateway_mode(uint64_t pool_handle, int32_t enabled) {
 static int cb_worker_stopped(void *ctx, int rc) {
     BloodWorkerCtx *w = (BloodWorkerCtx *)ctx;
     BloodPhpPool *p = w->pool;
+    w->log_ctx = NULL;
 
     if (w->run_active) {
         w->run_active = 0;
@@ -2225,8 +2287,8 @@ static int cb_worker_stopped(void *ctx, int rc) {
         return 1;
     }
     uint64_t backoff_ms = w->backoff_ms ? w->backoff_ms : WORKER_BACKOFF_MIN_MS;
-    fprintf(stderr, "[oxide] worker %u stopped before serving a request; retrying in %llu ms\n",
-            w->worker_id, (unsigned long long)backoff_ms);
+    oxide_log_printf(OXIDE_LOG_ERROR, "runtime", "worker %u stopped before serving a request; retrying in %llu ms",
+                     w->worker_id, (unsigned long long)backoff_ms);
     uint64_t until = host_monotonic_ms() + backoff_ms;
     while (!atomic_load_explicit(&p->closing, memory_order_acquire) && host_monotonic_ms() < until) {
         usleep(20000);

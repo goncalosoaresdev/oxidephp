@@ -222,6 +222,12 @@ pub fn access_log_wants(access_log: u8, status: u16) -> bool {
     access_log == ACCESS_LOG_ALL || (access_log == ACCESS_LOG_ERRORS && status >= 500u16)
 }
 
+/// Log levels of csrc/oxide_log.h
+pub const LOG_LEVEL_INFO: i32 = 0i32
+pub const LOG_LEVEL_WARN: i32 = 1i32
+pub const LOG_LEVEL_ERROR: i32 = 2i32
+
+/// One access log line. For JSON, the logger adds `timestamp` and `level` in front.
 pub fn format_access_log_line(
     log_format: u8,
     method: str,
@@ -230,15 +236,18 @@ pub fn format_access_log_line(
     latency_us: u64,
     client_ip: str,
     req_id: str,
+    trace_id: str,
 ) -> str {
     let lat_ms: str = format_fixed_2(latency_us / 1000u64, (latency_us % 1000u64) / 10u64)
     if log_format == LOG_FMT_JSON {
         let ep: str = escape_json_str(path)
         let eip: str = escape_json_str(client_ip)
         let erid: str = escape_json_str(req_id)
-        "{\"level\":\"INFO\",\"event\":\"http_access\",\"method\":\"$method\",\"path\":\"$ep\",\"status\":$status,\"latency_ms\":$lat_ms,\"client_ip\":\"$eip\",\"request_id\":\"$erid\"}"
+        let tid: str = if trace_id.len() > 0u64 { ",\"trace_id\":\"$trace_id\"" } else { "" }
+        "{\"event\":\"http_access\",\"method\":\"$method\",\"path\":\"$ep\",\"status\":$status,\"latency_ms\":$lat_ms,\"client_ip\":\"$eip\",\"request_id\":\"$erid\"$tid}"
     } else {
-        "[access] $method $path -> $status (${lat_ms}ms) ip=$client_ip req_id=$req_id"
+        let tid: str = if trace_id.len() > 0u64 { " trace_id=$trace_id" } else { "" }
+        "[access] $method $path -> $status (${lat_ms}ms) ip=$client_ip req_id=$req_id$tid"
     }
 }
 
@@ -252,19 +261,22 @@ pub fn emit_access_log(
     latency_us: u64,
     client_ip: str,
     req_id: str,
-) needs { std.sys.Stdio } {
+    trace_id: str,
+) needs { PhpHost } {
     if !access_log_wants(access_log, status) { return }
-    std.sys.Stdio.eprintln(format_access_log_line(log_format, method, path, status, latency_us, client_ip, req_id))
+    let line: Vec<u8> = std.bytes.of_str(format_access_log_line(log_format, method, path, status, latency_us, client_ip, req_id, trace_id))
+    PhpHost.log_line(if status >= 500u16 { LOG_LEVEL_ERROR } else { LOG_LEVEL_INFO }, line.view_of())
 }
 
 /// One summary line for all requests shed since the last one: a line per request would make an
 /// overloaded server do even more work.
-pub fn emit_overload_log(log_format: u8, count: u64) needs { std.sys.Stdio } {
-    if log_format == LOG_FMT_JSON {
-        std.sys.Stdio.eprintln("{\"level\":\"WARN\",\"event\":\"overloaded\",\"status\":503,\"rejected\":$count}")
+pub fn emit_overload_log(log_format: u8, count: u64) needs { PhpHost } {
+    let line: Vec<u8> = std.bytes.of_str(if log_format == LOG_FMT_JSON {
+        "{\"event\":\"overloaded\",\"status\":503,\"rejected\":$count}"
     } else {
-        std.sys.Stdio.eprintln("[oxide] overloaded: rejected $count request(s) with 503 because the PHP queue is full")
-    }
+        "[oxide] overloaded: rejected $count request(s) with 503 because the PHP queue is full"
+    })
+    PhpHost.log_line(LOG_LEVEL_WARN, line.view_of())
 }
 
 /// 12-bucket atomic latency histogram for the Prometheus metrics.
