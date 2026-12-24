@@ -428,7 +428,7 @@ pub fn shard_get_entry(
     move got
 }
 
-pub fn build_stats_json_body(st: RuntimeShared) -> str needs { PhpHost } {
+pub fn build_stats_json_body(st: RuntimeShared) -> str needs { PhpHost, Posix, std.sys.Fs } {
     let ps: PhpPoolStats = php_read_stats(st.pool_handle)
     let tot: u64 = sum_shard_reqs(st)
     let hits: u64 = sum_shard_hits(st)
@@ -443,7 +443,7 @@ pub fn build_stats_json_body(st: RuntimeShared) -> str needs { PhpHost } {
     let active_c: u64 = st.active_connections.value.load(std.sync.Ordering.Relaxed)
     let (s2, s3, s4, s5) = sum_shard_statuses(st)
     let infl: u64 = PhpHost.in_flight(st.pool_handle)
-    let rss: u64 = PhpHost.process_rss_bytes()
+    let rss: u64 = process_rss_bytes()
     let lc: u8 = st.lifecycle.value.load(std.sync.Ordering.Relaxed)
     let status_s: str = if lc == LIFECYCLE_DRAINING { "draining" } else if ps.active_workers == 0u64 { "unhealthy" } else { "ok" }
     let ver: str = st.php_version.clone()
@@ -464,7 +464,7 @@ pub fn build_stats_json_body(st: RuntimeShared) -> str needs { PhpHost } {
     "{\"runtime\":\"oxidephp\",\"status\":\"$status_s\",\"php_version\":\"$ver\",\"total_requests\":$tot,\"edge_hits\":$edge_h,\"cache_hits\":$hits,\"cache_misses\":$misses,\"cache_entries\":$cache_len,\"compressed_responses\":$comp,\"streamed_responses\":$stream_r,\"timed_out_requests\":$timed_o,\"rejected_body_too_large\":$rej_413,\"status_2xx\":$s2,\"status_3xx\":$s3,\"status_4xx\":$s4,\"status_5xx\":$s5,\"php_requests\":${ps.php_requests},\"async_io_ops\":${ps.async_io_ops},\"active_workers\":${ps.active_workers},\"active_connections\":$active_c,\"worker_recycles\":${ps.worker_recycles},\"worker_restarts\":${ps.worker_restarts},\"gc_runs\":${ps.gc_runs},\"php_errors\":$errs,\"in_flight\":$infl,\"current_php_memory_bytes\":${ps.current_php_memory_bytes},\"worker_max_php_memory_bytes\":${ps.worker_max_php_memory_bytes},\"peak_php_memory_bytes\":${ps.peak_php_memory_bytes},\"process_rss_bytes\":$rss$aq_pub}"
 }
 
-pub fn build_prometheus_metrics_body(st: RuntimeShared) -> str needs { PhpHost } {
+pub fn build_prometheus_metrics_body(st: RuntimeShared) -> str needs { PhpHost, Posix, std.sys.Fs } {
     let ps: PhpPoolStats = php_read_stats(st.pool_handle)
     let tot: u64 = sum_shard_reqs(st)
     let hits: u64 = sum_shard_hits(st)
@@ -477,7 +477,7 @@ pub fn build_prometheus_metrics_body(st: RuntimeShared) -> str needs { PhpHost }
     let active_c: u64 = st.active_connections.value.load(std.sync.Ordering.Relaxed)
     let (s2, s3, s4, s5) = sum_shard_statuses(st)
     let infl: u64 = PhpHost.in_flight(st.pool_handle)
-    let rss: u64 = PhpHost.process_rss_bytes()
+    let rss: u64 = process_rss_bytes()
     let lc: u8 = st.lifecycle.value.load(std.sync.Ordering.Relaxed)
     let up: u64 = if lc == LIFECYCLE_READY && ps.active_workers > 0u64 { 1u64 } else { 0u64 }
     let ver: str = st.php_version.clone()
@@ -509,7 +509,7 @@ pub fn build_prometheus_metrics_body(st: RuntimeShared) -> str needs { PhpHost }
     "# TYPE oxide_info gauge\noxide_info{php_version=\"$ver\"} 1\n# TYPE oxide_up gauge\noxide_up $up\n# TYPE oxide_requests_total counter\noxide_requests_total $tot\n# TYPE oxide_http_responses_total counter\noxide_http_responses_total{status_class=\"2xx\"} $s2\noxide_http_responses_total{status_class=\"3xx\"} $s3\noxide_http_responses_total{status_class=\"4xx\"} $s4\noxide_http_responses_total{status_class=\"5xx\"} $s5\n# TYPE oxide_request_duration_seconds histogram\noxide_request_duration_seconds_bucket{le=\"0.001\"} $c0\noxide_request_duration_seconds_bucket{le=\"0.005\"} $c1\noxide_request_duration_seconds_bucket{le=\"0.01\"} $c2\noxide_request_duration_seconds_bucket{le=\"0.025\"} $c3\noxide_request_duration_seconds_bucket{le=\"0.05\"} $c4\noxide_request_duration_seconds_bucket{le=\"0.1\"} $c5\noxide_request_duration_seconds_bucket{le=\"0.25\"} $c6\noxide_request_duration_seconds_bucket{le=\"0.5\"} $c7\noxide_request_duration_seconds_bucket{le=\"1\"} $c8\noxide_request_duration_seconds_bucket{le=\"2.5\"} $c9\noxide_request_duration_seconds_bucket{le=\"5\"} $c10\noxide_request_duration_seconds_bucket{le=\"10\"} $c11\noxide_request_duration_seconds_bucket{le=\"+Inf\"} $hcnt\noxide_request_duration_seconds_sum $hsum_fmt\noxide_request_duration_seconds_count $hcnt\n# TYPE oxide_in_flight_requests gauge\noxide_in_flight_requests $infl\n# TYPE oxide_active_connections gauge\noxide_active_connections $active_c\n# TYPE oxide_edge_hits_total counter\noxide_edge_hits_total $edge_h\n# TYPE oxide_cache_hits_total counter\noxide_cache_hits_total $hits\n# TYPE oxide_cache_misses_total counter\noxide_cache_misses_total $misses\n# TYPE oxide_compressed_responses_total counter\noxide_compressed_responses_total $comp\n# TYPE oxide_streamed_responses_total counter\noxide_streamed_responses_total $stream_r\n# TYPE oxide_timed_out_requests_total counter\noxide_timed_out_requests_total $timed_o\n# TYPE oxide_rejected_body_too_large_total counter\noxide_rejected_body_too_large_total $rej_413\n# TYPE oxide_php_workers_active gauge\noxide_php_workers_active ${ps.active_workers}\n# TYPE oxide_php_requests_total counter\noxide_php_requests_total ${ps.php_requests}\n# TYPE oxide_php_async_io_ops_total counter\noxide_php_async_io_ops_total ${ps.async_io_ops}\n# TYPE oxide_php_worker_recycles_total counter\noxide_php_worker_recycles_total ${ps.worker_recycles}\n# TYPE oxide_php_worker_restarts_total counter\noxide_php_worker_restarts_total ${ps.worker_restarts}\n# TYPE oxide_php_gc_runs_total counter\noxide_php_gc_runs_total ${ps.gc_runs}\n# TYPE oxide_php_memory_bytes gauge\noxide_php_memory_bytes ${ps.current_php_memory_bytes}\n# TYPE oxide_php_worker_max_memory_bytes gauge\noxide_php_worker_max_memory_bytes ${ps.worker_max_php_memory_bytes}\n# TYPE oxide_php_peak_memory_bytes gauge\noxide_php_peak_memory_bytes ${ps.peak_php_memory_bytes}\n# TYPE oxide_process_resident_memory_bytes gauge\noxide_process_resident_memory_bytes $rss\n# TYPE oxide_process_rss_bytes gauge\noxide_process_rss_bytes $rss\n$amqp_sec"
 }
 
-priv layer AdminExchange(shared: std.sync.Shared<RuntimeShared>): http.Exchange needs { PhpHost } {
+priv layer AdminExchange(shared: std.sync.Shared<RuntimeShared>): http.Exchange needs { PhpHost, Posix, std.sys.Fs } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_with_plan(http.Method.Get, "/healthz", ADMIN_ROUTE_HEALTHZ, http.BodyPlan.Discard)?
         b.add_with_plan(http.Method.Get, "/_oxide/stats", ADMIN_ROUTE_STATS, http.BodyPlan.Discard)?
@@ -597,7 +597,7 @@ priv fn run_php_pool(
 priv fn run_admin_server(
     move srv: http.BoundServer,
     shared: std.sync.Shared<RuntimeShared>,
-) needs { PhpHost, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+) needs { PhpHost, Posix, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     provide { AdminExchange(shared), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
         try {
             srv.run()?
@@ -621,7 +621,7 @@ priv fn join_csv(items: Vec<str>) -> str {
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { PhpHost, std.tasks.PoolTasks } {
+    provide { PhpHost, Posix, std.os.Libc, std.tasks.PoolTasks } {
         let cfg: RuntimeConfig = load_config_full()
         if cfg.exit_immediately {
             return cfg.exit_code
@@ -884,8 +884,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         // ==================== HTTP Mode ====================
         let unix_fd_shard0: i32 = -1i32
         if cfg.unix_socket.len() > 0u64 {
-            let ub: Vec<u8> = std.bytes.of_str(cfg.unix_socket.clone())
-            unix_fd_shard0 = PhpHost.unix_listen(ub.view_of(), 4096i32)
+            unix_fd_shard0 = unix_socket_listen(cfg.unix_socket.clone(), 4096i32) ?? -1i32
             if unix_fd_shard0 < 0i32 {
                 std.sys.Stdio.eprintln("Failed to bind Unix domain socket at ${cfg.unix_socket}")
                 if move sig_watcher_opt is .Some(w) { close_signals_quiet(move w) }
@@ -942,8 +941,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                     std.sys.Stdio.eprintln("Failed to bind HTTP shard $i on port ${cfg.listen_port}")
                     if unix_fd_shard0 >= 0i32 {
                         std.sys.Net.close_quiet(move std.os.from_raw(unix_fd_shard0))
-                        let ub_err: Vec<u8> = std.bytes.of_str(cfg.unix_socket.clone())
-                        PhpHost.unix_unlink(ub_err.view_of())
+                        std.os.unlink_quiet(cfg.unix_socket.clone())
                     }
                     fd_ch.close_drain(|move f: std.os.Fd| { std.sys.Net.close_quiet(move f) })
                     admin_ch.close_drain(|move s: http.BoundServer| { s.close() })
@@ -1205,8 +1203,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         handle_ch.close_drain(|move h: http.ServerHandle| { h.release() })
         Vec.drain_with<http.ServerHandle>(move handles, |move h: http.ServerHandle| { h.release() })
         if cfg.unix_socket.len() > 0u64 {
-            let ub_done: Vec<u8> = std.bytes.of_str(cfg.unix_socket.clone())
-            PhpHost.unix_unlink(ub_done.view_of())
+            std.os.unlink_quiet(cfg.unix_socket.clone())
         }
         exit_code
     }

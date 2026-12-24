@@ -1,0 +1,222 @@
+namespace oxidephp
+
+/// Calls that `std.os` does not expose: `accept4` hands back the peer address in the same syscall.
+pub shareable extern service Posix {
+    fn accept4(fd: i32, mut addr: std.os.SockAddrIn, mut len: std.os.SockLen, flags: i32) -> i32 fails { std.os.Errno } = "accept4";
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+    fn getpagesize() -> i32 = "getpagesize";
+}
+
+/// Most bytes one `send_file_some` call moves, so a fast client cannot hold up its shard.
+priv const SENDFILE_BUDGET: u64 = 1048576u64
+
+/// 0666: like the TCP port, the Unix socket is open to every local user.
+priv const UNIX_SOCKET_MODE: u32 = 438u32
+
+/// Resident memory of this process in bytes, or 0 if unknown. `std.perf.rss_bytes` does the same but
+/// cannot be called from a layer, and the admin endpoints are one.
+pub fn process_rss_bytes() -> u64 needs { Posix, std.sys.Fs } {
+    let statm: Vec<u8> = try { std.sys.Fs.read("/proc/self/statm")? } catch { std.sys.IoError { .. } => return 0u64 }
+    parse_statm_rss_pages(statm.view_of()) * Posix.getpagesize().to_u64()
+}
+
+/// Second field of `/proc/self/statm`: resident pages. 0 if malformed.
+pub fn parse_statm_rss_pages(b: [u8]) -> u64 {
+    let i: u64 = 0u64
+    while i < b.len && b[i] != 32u8 { i += 1u64 }
+    i += 1u64
+    let pages: u64 = 0u64
+    let digits: u64 = 0u64
+    while i < b.len && b[i] >= 48u8 && b[i] <= 57u8 && digits < 12u64 {
+        pages = pages * 10u64 + (b[i] - 48u8).to_u64()
+        digits += 1u64
+        i += 1u64
+    }
+    pages
+}
+
+/// Listening non-blocking Unix socket at `path`, replacing a stale socket file. `None` on failure.
+pub fn unix_socket_listen(path: str, backlog: i32) -> Option<i32> needs { Posix, std.os.Libc } {
+    std.os.unlink_quiet(path.clone())
+    let raw: i32 = try {
+        std.os.into_raw(std.os.unix_listen(path.clone(), backlog)?)
+    } catch {
+        std.os.Errno { .. } => return Option.None,
+    }
+    let ok: bool = try {
+        std.os.fcntl_nonblocking(raw, true)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if !ok {
+        std.os.close_quiet(move std.os.from_raw(raw))
+        std.os.unlink_quiet(path.clone())
+        return Option.None
+    }
+    provide { std.mem.Arena } {
+        // Best effort: without it only the runtime's own user can connect
+        let _ = try { Posix.chmod(std.ffi.CStr.from_str(path)?, UNIX_SOCKET_MODE)? } catch { _ => -1i32 }
+    }
+    Option.Some(raw)
+}
+
+/// Next pending connection as a non-blocking, close-on-exec fd plus the client IP. `None` when
+/// nothing is waiting or accept fails. Unix socket clients count as 127.0.0.1.
+pub fn accept_conn(listen_fd: i32, is_unix: bool) -> Option<(i32, str)> needs { Posix, std.os.Libc } {
+    let sa: std.os.SockAddrIn = std.os.SockAddrIn { len: 0u8, family: 0u8, port: 0u16, addr: 0u32, zero: [0u8; 120] }
+    let sl: std.os.SockLen = std.os.SockLen { len: 128u32 }
+    let cfd: i32 = try {
+        Posix.accept4(listen_fd, mut sa, mut sl, std.os.SOCK_NONBLOCK | std.os.SOCK_CLOEXEC)?
+    } catch {
+        std.os.Errno { .. } => return Option.None,
+    }
+    if is_unix { return Option.Some((cfd, "127.0.0.1")) }
+
+    let f: std.os.Fd = std.os.from_raw(cfd)
+    let _ = try { std.os.stream_options(f)?; true } catch { std.os.Errno { .. } => false } // TCP_NODELAY
+    let _ = std.os.into_raw(move f)
+    let ip: str = try {
+        match std.os.sockaddr_decode(sa, sl.len)? {
+            .V4 { ip, .. } => ip.text(),
+            .V6 { ip, .. } => ip.text(),
+        }
+    } catch {
+        std.os.Errno { .. } => "127.0.0.1",
+    }
+    Option.Some((cfd, ip))
+}
+
+/// `sendfile()` up to 1 MiB of `[offset, offset + len)`. Returns the bytes sent, 0 if the socket is
+/// full, or -1 on a socket error or when the file is shorter than expected.
+pub fn send_file_some(sock_fd: i32, file_fd: i32, offset: u64, len: u64) -> i64 needs { std.os.Libc } {
+    if sock_fd < 0i32 || file_fd < 0i32 || len == 0u64 { return -1i64 }
+    let sock: std.os.Fd = std.os.from_raw(sock_fd)
+    let file: std.os.Fd = std.os.from_raw(file_fd)
+    defer { let _ = std.os.into_raw(move sock) }
+    defer { let _ = std.os.into_raw(move file) }
+    let budget: u64 = std.num.min<u64>(len, SENDFILE_BUDGET)
+    let total: u64 = 0u64
+    while total < budget {
+        let n: u64 = try {
+            std.os.sendfile(sock.borrow(), file.borrow(), offset + total, budget - total)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EAGAIN { break }
+                return -1i64
+            },
+        }
+        if n == 0u64 { return -1i64 }
+        total += n
+    }
+    total.to_i64()
+}
+
+/// `src` as one gzip member (level 1), or `None` if that is not smaller.
+pub fn gzip_if_smaller(src: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.new()
+    let n: u64 = std.compress.gzip.compress_level_into(src, 1u8, mut out)
+    if n > 0u64 && n < src.len { Option.Some(move out) } else { Option.None }
+}
+
+/// `src` as one zstd frame (level 1), or `None` if that is not smaller. libzstd is about 1.7x faster
+/// than `std.compress.zstd`, and this runs on the reactor thread.
+pub fn zstd_if_smaller(src: [u8]) -> Option<Vec<u8>> needs { PhpHost } {
+    let cap: u64 = src.len + 256u64
+    let out: Vec<u8> = std.Vec.with_capacity_u8(cap)
+    std.Vec.resize_u8(mut out, cap, 0u8)
+    let n: u64 = PhpHost.zstd_compress(src, mut out.view_of_mut())
+    if n == 0u64 || n >= src.len { return Option.None }
+    out.truncate(n)
+    Option.Some(move out)
+}
+
+/// A file under the public directory that may be served.
+pub struct StaticFile {
+    pub path: str,
+    pub size: u64,
+    pub mtime_secs: u64,
+}
+
+/// False if `p` has a NUL, a backslash, or a segment starting with a dot. The only dot segment
+/// allowed is a `/.well-known/` directory.
+pub fn static_segments_ok(p: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < p.len {
+        if p[i] == 0u8 || p[i] == 92u8 { return false }
+        if p[i] == 47u8 && i + 1u64 < p.len && p[i + 1u64] == 46u8 {
+            let start: u64 = i + 1u64
+            let end: u64 = start
+            while end < p.len && p[end] != 47u8 { end += 1u64 }
+            if end == p.len || !std.bytes.eq(p[start..end], b".well-known") { return false }
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Whether `p` names PHP source, which must never be sent as a file.
+pub fn is_php_source(p: [u8]) -> bool {
+    let dot: u64 = p.len
+    while dot > 0u64 && p[dot - 1u64] != 46u8 {
+        if p[dot - 1u64] == 47u8 { return false }
+        dot -= 1u64
+    }
+    if dot == 0u64 { return false }
+    for ext: str in ["php", "phtml", "phar", "php5", "php7", "php8", "inc"] {
+        if p.len - dot == ext.len() && std.bytes.eq_ignore_ascii_case(p, dot, p.len, ext) { return true }
+    }
+    false
+}
+
+/// Find the regular file that `req_path` names under `public_dir`. Symlinks are resolved before the
+/// checks, so a link cannot reach outside the directory, a dotfile or PHP source.
+pub fn resolve_static(public_dir: str, req_path: [u8]) -> Option<StaticFile> needs { std.os.Libc, std.sys.Fs } {
+    let n: u64 = req_path.len
+    if n < 2u64 || n > 2048u64 || req_path[0u64] != 47u8 || req_path[n - 1u64] == 47u8 { return Option.None }
+    if !static_segments_ok(req_path) { return Option.None }
+    try {
+        let rel: str = std.text.from_utf8_slice(req_path)?
+        // Most requests are for PHP and match no file: find that out with a single syscall
+        let candidate: str = "$public_dir$rel"
+        let st: std.sys.Stat = std.sys.stat_meta(std.os.stat_bytes(candidate)?)
+        if !(st.kind is .File) { return Option.None }
+
+        let root: str = std.sys.Fs.resolve(public_dir)?
+        let path: str = std.sys.Fs.resolve("$root$rel")?
+        let prefix: str = if root == "/" { "/" } else { "$root/" }
+        if !path.starts_with(prefix) { return Option.None }
+        let below_root: [u8] = path[(prefix.len() - 1u64)..path.len()]
+        if is_php_source(below_root) || !static_segments_ok(below_root) { return Option.None }
+        // Clamp times before 1970: a negative conversion would trap
+        let secs: i64 = std.num.max<i64>(st.modified.ns / 1000000000i64, 0i64)
+        Option.Some(StaticFile { path, size: st.len, mtime_secs: secs.to_u64() })
+    } catch {
+        _ => Option.None,
+    }
+}
+
+/// Open a file found by `resolve_static` for reading. The caller owns the fd.
+pub fn open_static(path: str) -> Option<i32> needs { std.sys.Fs } {
+    try {
+        Option.Some(std.os.into_raw(std.sys.Fs.open(path, std.sys.OpenHow.Read)?))
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+}
+
+/// Exactly `len` bytes of the file at `path` starting at `offset`, or `None`.
+pub fn read_static_range(path: str, offset: u64, len: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    try {
+        let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        while out.len() < len {
+            let got: u64 = std.sys.Fs.read_at(fd, offset + out.len(), len - out.len(), mut out)?
+            if got == 0u64 { return Option.None }
+        }
+        Option.Some(move out)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+}

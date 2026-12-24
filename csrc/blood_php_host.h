@@ -230,51 +230,8 @@ void oxide_blood_php_stop_amqp_consumer(uint64_t pool_handle);
 void oxide_blood_php_amqp_stats(uint64_t pool_handle, uint64_t *out_stats, size_t out_stats_len);
 uint64_t oxide_blood_php_amqp_redacted_url(uint64_t pool_handle, uint8_t *out_buf, size_t out_cap);
 
-/* ---------------- OS Helpers (UDS, peer IP, safe static realpath, compression) ---------------- */
-
-int32_t oxide_blood_unix_listen(const uint8_t *path, size_t path_len, int32_t backlog);
-void oxide_blood_unix_unlink(const uint8_t *path, size_t path_len);
-int32_t oxide_blood_accept_fd(
-    int32_t listen_fd,
-    int32_t is_unix,
-    uint8_t *out_ip,
-    size_t out_ip_cap,
-    uint64_t *out_meta,
-    size_t out_meta_len
-);
-/* Returns 1 if safe regular file inside root (writes out_meta[0]=resolved_len, [1]=size, [2]=mtime_sec), 0 otherwise. */
-int32_t oxide_blood_static_resolve(
-    const uint8_t *root,
-    size_t root_len,
-    const uint8_t *req_path,
-    size_t req_path_len,
-    uint8_t *out_resolved,
-    size_t out_resolved_cap,
-    uint64_t *out_meta,
-    size_t out_meta_len
-);
-/* Read exact byte range [offset, offset + dst_cap) from a resolved static file via pread(). */
-int64_t oxide_blood_static_pread(
-    const uint8_t *path,
-    size_t path_len,
-    uint64_t offset,
-    uint8_t *dst,
-    size_t dst_cap
-);
-/* Open a file previously approved by oxide_blood_static_resolve. Returns an fd or -1. */
-int32_t oxide_blood_static_open(const uint8_t *path, size_t path_len);
-/* sendfile() up to 1 MiB of [offset, offset + len). Returns bytes sent, 0 if the socket is full, -1 on error. */
-int64_t oxide_blood_send_file(int32_t sock_fd, int32_t file_fd, uint64_t offset, uint64_t len);
-uint64_t oxide_blood_compress_buf(
-    int32_t enc_flag,
-    const uint8_t *src,
-    size_t src_len,
-    uint8_t *dst,
-    size_t dst_cap
-);
-
-/* Read current process RSS in bytes from /proc/self/statm */
-uint64_t oxide_blood_process_rss_bytes(void);
+/* zstd level 1 for the Blood side. Returns the compressed size, or 0 if it is not smaller than `src`. */
+uint64_t oxide_blood_zstd_compress(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap);
 
 /* Signal all PHP workers to exit cleanly (call before joining worker tasks). */
 void oxide_blood_php_begin_shutdown(uint64_t pool_handle);

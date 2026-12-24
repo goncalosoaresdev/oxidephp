@@ -15,6 +15,9 @@ Package {
     ffi: Ffi {
         symbols: [
             "oxide_blood_*",
+            "accept4",
+            "chmod",
+            "getpagesize",
         ]
         linux: Link {
             c_sources: [

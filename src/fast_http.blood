@@ -350,7 +350,7 @@ priv fn close_fast_slot(
     slot_idx: u32,
     mut free_slots: Vec<u32>,
     mut open_count: u64,
-) needs { PhpHost, std.sys.Net, std.sys.Poll } {
+) needs { PhpHost, std.os.Libc, std.sys.Net, std.sys.Poll } {
     if slot.state == CONN_FREE { return }
     if slot.stream_job != 0u64 {
         // Client went away mid-stream: unblock the PHP worker and let the job be recycled
@@ -478,7 +478,7 @@ priv fn pump_slot_stream(
     idle_ms: u64,
     write_ms: u64,
     stream_idle_ms: u64,
-) -> bool needs { PhpHost, std.sys.Net, std.sys.Poll } {
+) -> bool needs { PhpHost, std.os.Libc, std.sys.Net, std.sys.Poll } {
     let r: i32 = PhpHost.stream_pump(slot.pool_handle, slot.stream_job, slot.fd, date_37, if draining { 1i32 } else { 0i32 })
     let st: i32 = r & 7i32
     if st == STREAM_IDLE {
@@ -516,8 +516,8 @@ priv fn pump_slot_file(
     now_ms: u64,
     idle_ms: u64,
     write_ms: u64,
-) -> bool needs { PhpHost, std.sys.Net, std.sys.Poll } {
-    let sent: i64 = PhpHost.send_file(slot.fd, slot.file_fd, slot.file_off, slot.file_end - slot.file_off)
+) -> bool needs { PhpHost, std.os.Libc, std.sys.Net, std.sys.Poll } {
+    let sent: i64 = send_file_some(slot.fd, slot.file_fd, slot.file_off, slot.file_end - slot.file_off)
     if sent < 0i64 { return true }
     slot.file_off += sent.to_u64()
     if slot.file_off >= slot.file_end {
@@ -546,7 +546,7 @@ priv fn flush_slot_tx(
     now_ms: u64,
     idle_ms: u64,
     write_ms: u64,
-) -> bool needs { PhpHost, std.sys.Net, std.sys.Poll } {
+) -> bool needs { PhpHost, std.os.Libc, std.sys.Net, std.sys.Poll } {
     if slot.fd < 0i32 { return true }
     let f: std.os.Fd = std.os.from_raw(slot.fd)
     let moved_n: u64 = 0u64
@@ -758,7 +758,7 @@ priv fn dispatch_parsed_request(
     write_ms: u64,
     req_timeout_ms: u64,
     mut req_seq: u64,
-) -> bool needs { PhpHost, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+) -> bool needs { PhpHost, Posix, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let keep_alive: bool = head.keep_alive && !draining
     let target_b: [u8] = span_slice(rx_req, head.target)
     let plen: u64 = head.path_len.to_u64()
@@ -1073,7 +1073,7 @@ priv fn process_slot_rx(
     write_ms: u64,
     req_timeout_ms: u64,
     mut req_seq: u64,
-) -> bool needs { PhpHost, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+) -> bool needs { PhpHost, Posix, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let iters: u64 = 0u64
     while slot.state == CONN_READING && slot.rx_at < slot.rx.len() && iters < 64u64 {
         iters += 1u64
@@ -1311,7 +1311,7 @@ priv fn resume_slot_rx(
     write_ms: u64,
     req_timeout_ms: u64,
     mut req_seq: u64,
-) -> bool needs { PhpHost, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+) -> bool needs { PhpHost, Posix, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     if slot.state != CONN_READING || slot.rx_at >= slot.rx.len() { return false }
     process_slot_rx(
         mut poller, mut slot, sidx, shard_idx, pool_handle, shared, opts,
@@ -1353,7 +1353,7 @@ priv fn complete_php_slot(
     req_timeout_ms: u64,
     mut req_seq: u64,
     mut hbatch: HistogramBatch,
-) -> bool needs { PhpHost, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+) -> bool needs { PhpHost, Posix, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     record_php_response(mut hbatch, slot, shard_idx, shared, opts, resp_status, is_stream, now_ns)
     let should_close: bool = send_wire_direct(mut poller, mut slot, sidx, wire_bytes, close_after, now_ms, idle_ms, write_ms)
     if should_close {
@@ -1396,7 +1396,7 @@ priv fn drain_fast_php_completions(
     write_ms: u64,
     req_timeout_ms: u64,
     mut req_seq: u64,
-) -> u64 needs { PhpHost, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+) -> u64 needs { PhpHost, Posix, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     if PhpHost.has_done(pool_handle, shard_idx) == 0i32 {
         return 0u64
     }
@@ -1587,7 +1587,7 @@ pub fn run_fast_http_shard(
     wake_reg_sink: std.sync.Sink<WakeSlot>,
     shutdown_wake_sink: std.sync.Sink<std.sys.Waker>,
     shared: std.sync.Shared<RuntimeShared>,
-) needs { PhpHost, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+) needs { PhpHost, Posix, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let poller: std.sys.Poller = std.sys.Poll.open() catch {
         std.sys.IoError { .. } => {
             std.sys.Net.close_quiet(move listener)
@@ -1672,9 +1672,6 @@ pub fn run_fast_http_shard(
             },
         )
     })
-    let ip_scratch: Vec<u8> = std.Vec.with_capacity_u8(64u64)
-    std.Vec.resize_u8(mut ip_scratch, 64u64, 0u8)
-    let ip_meta: Vec<u64> = [0u64]
     let conn_limits: http.ConnLimits = http.ConnLimits {
         max_head: MAX_HEAD_BYTES,
         max_headers: MAX_HEADERS_COUNT,
@@ -1865,13 +1862,10 @@ pub fn run_fast_http_shard(
                 let accept_lfd: i32 = if is_unix { unix_listener_fd } else { listener_raw }
                 let accepted: u64 = 0u64
                 while accepted < ACCEPT_BUDGET {
-                    let cfd_raw: i32 = PhpHost.accept_fd(
-                        accept_lfd,
-                        if is_unix { 1i32 } else { 0i32 },
-                        mut ip_scratch.view_of_mut(),
-                        mut ip_meta.view_of_mut(),
-                    )
-                    if cfd_raw < 0i32 { break }
+                    let (cfd_raw, peer_s): (i32, str) = match accept_conn(accept_lfd, is_unix) {
+                        .Some(c) => c,
+                        .None => break,
+                    }
                     accepted += 1u64
 
                     if open_count >= max_conns {
@@ -1902,12 +1896,6 @@ pub fn run_fast_http_shard(
                         std.sys.Net.close_quiet(move std.os.from_raw(cfd_raw))
                         free_slots.push(sidx)
                         continue
-                    }
-                    let ip_len: u64 = ip_meta[0u64]
-                    let peer_s: str = if ip_len > 0u64 && ip_len <= 64u64 {
-                        std.text.from_utf8_lossy(ip_scratch.view_of()[0u64..ip_len])
-                    } else {
-                        "127.0.0.1"
                     }
                     slots[sidx_u64].fd = cfd_raw
                     slots[sidx_u64].pool_handle = pool_handle
