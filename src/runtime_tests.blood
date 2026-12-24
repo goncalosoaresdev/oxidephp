@@ -217,3 +217,15 @@ test "rejected requests are counted under one reason" {
     assert rc.unsupported.load(std.sync.Ordering.Relaxed) == 2u64
     assert rc.bad_request.load(std.sync.Ordering.Relaxed) == 1u64
 }
+
+test "time histograms are cumulative and include values above the last bound" {
+    let raw: Vec<u64> = Vec.new()
+    while raw.len() < 18u64 { raw.push(0u64) }
+    raw[0u64] = 2u64
+    raw[3u64] = 1u64
+    raw[16u64] = 1u64
+    raw[17u64] = 12_000_050u64
+    let t: str = format_time_histogram("x_seconds", raw.view_of())
+    assert t.starts_with("# TYPE x_seconds histogram\nx_seconds_bucket{le=\"0.0001\"} 2\n")
+    assert t.ends_with("x_seconds_bucket{le=\"10\"} 3\nx_seconds_bucket{le=\"+Inf\"} 4\nx_seconds_sum 12.000050\nx_seconds_count 4\n")
+}

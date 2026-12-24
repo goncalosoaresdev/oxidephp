@@ -78,6 +78,7 @@ pub shareable extern service PhpHost {
     ) = "oxide_blood_php_take_cache_job";
     fn in_flight(pool_handle: u64) -> u64 = "oxide_blood_php_in_flight";
     fn stats(pool_handle: u64, mut out_stats: [u64]) = "oxide_blood_php_stats";
+    fn time_stats(pool_handle: u64, mut out_stats: [u64]) = "oxide_blood_php_time_stats";
     fn init_amqp_publisher(
         pool_handle: u64,
         url: [u8],
@@ -129,6 +130,8 @@ pub struct PhpPoolStats {
     pub worker_restarts: u64,
     pub worker_max_php_memory_bytes: u64,
     pub php_errors: u64,
+    pub queue_depth: u64,
+    pub busy_workers: u64,
 }
 
 @derive(Copy)
@@ -159,7 +162,7 @@ pub fn php_version_str() -> str needs { PhpHost } {
 }
 
 pub fn php_read_stats(pool_handle: u64) -> PhpPoolStats needs { PhpHost } {
-    let raw: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let raw: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
     PhpHost.stats(pool_handle, mut raw.view_of_mut())
     PhpPoolStats {
         php_requests: raw[0u64],
@@ -173,6 +176,8 @@ pub fn php_read_stats(pool_handle: u64) -> PhpPoolStats needs { PhpHost } {
         worker_restarts: raw[8u64],
         worker_max_php_memory_bytes: raw[9u64],
         php_errors: raw[10u64],
+        queue_depth: raw[11u64],
+        busy_workers: raw[12u64],
     }
 }
 

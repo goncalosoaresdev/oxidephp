@@ -19,6 +19,8 @@ Key Prometheus metrics include:
 - `oxide_up`, `oxide_info{php_version}`
 - `oxide_requests_total`, `oxide_http_responses_total{status_class}`
 - `oxide_request_duration_seconds` (12-bucket histogram from 1 ms to 10 s; PHP responses only, until the headers are ready)
+- `oxide_php_queue_wait_seconds`, `oxide_php_execution_seconds`: how long requests waited for a free worker, and how long PHP then worked on them (16-bucket histograms from 0.1 ms to 10 s). For streams, execution lasts until the last chunk. In Fiber workers it includes the time a request was suspended.
+- `oxide_php_queue_depth`, `oxide_php_workers_busy`: requests waiting for a worker right now, and workers that have at least one request or AMQP message
 - `oxide_active_connections`, `oxide_in_flight_requests`
 - `oxide_edge_hits_total`, `oxide_cache_hits_total`, `oxide_cache_misses_total`
 - `oxide_compressed_responses_total`, `oxide_streamed_responses_total`
@@ -33,7 +35,16 @@ Key Prometheus metrics include:
 
 Every request ends up in exactly one place, so `oxide_requests_total` equals the sum of `oxide_http_responses_total` plus `oxide_client_aborts_total{phase="waiting"}` plus the requests still in flight. Health checks on the main listener are included. In the same way, a settled AMQP message counts under exactly one `outcome`.
 
-A rising `oxide_rejected_requests_total{reason="overloaded"}` means that PHP cannot keep up: add workers or raise `OXIDE_MAX_QUEUE`.
+### Slow Application or Too Few Workers?
+
+- **Execution time is high, queue wait is low**: the application itself is slow. Profile it.
+- **Queue wait is high**: all workers are busy. Add workers (`OXIDE_WORKERS`) if there is CPU left, or use Fiber workers if requests mostly wait for I/O.
+- **`oxide_rejected_requests_total{reason="overloaded"}` rises**: the queue is full too, and clients get `503`. A larger `OXIDE_MAX_QUEUE` only helps with short bursts.
+
+```promql
+# 95th percentile of the time spent waiting for a worker
+histogram_quantile(0.95, sum by (le) (rate(oxide_php_queue_wait_seconds_bucket[5m])))
+```
 
 ### Access Log
 
