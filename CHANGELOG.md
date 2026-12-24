@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.10] - 2026-12-24
+
 ### Added
 - Latency of edge cache hits and static files, RabbitMQ processing time (`oxide_amqp_processing_seconds`), and a `HELP` text for every metric.
 - A Grafana dashboard and example Prometheus alerts in `docs/monitoring`.
@@ -33,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - `oxide_request_duration_seconds` has a `source` label (`php`, `cache`, `static`) and four more buckets, three of them below 1 ms. Before, it only covered PHP responses: add `source="php"` to existing queries to keep their meaning.
+- An idle PHP worker gives the HTTP threads one chance to queue the next request before it goes to sleep. This saves most of the thread wake-ups under load. Fiber workers are not affected.
 - Log lines are written by a background thread, so a slow log collector no longer blocks requests. Lines that do not fit into its buffer are dropped and counted.
 - JSON logs: `5xx` access log lines have the level `ERROR` instead of `INFO`, and the startup line goes to stderr like the rest of the log.
 - An invalid `X-Request-Id` from a client is replaced before PHP sees it.

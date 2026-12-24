@@ -2483,7 +2483,7 @@ static zend_module_entry runtime_ext_module_entry = {
     NULL,
     NULL,
     NULL,
-    "0.0.9",
+    "0.0.10",
     STANDARD_MODULE_PROPERTIES
 };
 
