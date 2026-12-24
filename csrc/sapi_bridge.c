@@ -25,6 +25,8 @@
 #include <Zend/zend_signal.h>
 #include <Zend/zend_string.h>
 
+#include "amqp_php_args.h"
+
 #ifdef ZTS
 #include <TSRM/TSRM.h>
 #endif
@@ -73,8 +75,6 @@ static zend_string *g_k_priority = NULL;
 static zend_string *g_k_delivery_mode = NULL;
 static zend_string *g_k_action = NULL;
 static zend_string *g_k_requeue = NULL;
-static zend_string *g_k_mandatory = NULL;
-static zend_string *g_k_confirm = NULL;
 
 /* Common lowercase HTTP request header keys */
 static zend_string *g_hdr_host = NULL;
@@ -202,8 +202,6 @@ static PHP_MINIT_FUNCTION(runtime) {
     INIT_INTERNED(g_k_delivery_mode, "delivery_mode");
     INIT_INTERNED(g_k_action, "action");
     INIT_INTERNED(g_k_requeue, "requeue");
-    INIT_INTERNED(g_k_mandatory, "mandatory");
-    INIT_INTERNED(g_k_confirm, "confirm");
 
     INIT_INTERNED(g_hdr_host, "host");
     INIT_INTERNED(g_hdr_accept, "accept");
@@ -877,81 +875,6 @@ static inline void disarm_request_timeout(WorkerTls *w) {
         }
     }
     w->armed_ms = 0;
-}
-
-typedef struct {
-    RuntimeHeader stack[32];
-    RuntimeHeader *items;
-    size_t len;
-    size_t cap;
-    zend_string *tmp_vals[64];
-    size_t tmp_vals_len;
-} ExtractedHeaders;
-
-static void extracted_headers_push(ExtractedHeaders *out, zend_string *key, zval *val) {
-    if (out->len >= out->cap) {
-        size_t next_cap = out->cap * 2;
-        RuntimeHeader *grown = (RuntimeHeader *)malloc(next_cap * sizeof(RuntimeHeader));
-        if (!grown) {
-            return;
-        }
-        memcpy(grown, out->items, out->len * sizeof(RuntimeHeader));
-        if (out->items != out->stack) {
-            free(out->items);
-        }
-        out->items = grown;
-        out->cap = next_cap;
-    }
-    if (Z_TYPE_P(val) == IS_STRING) {
-        out->items[out->len].name = ZSTR_VAL(key);
-        out->items[out->len].name_len = ZSTR_LEN(key);
-        out->items[out->len].value = Z_STRVAL_P(val);
-        out->items[out->len].value_len = Z_STRLEN_P(val);
-        out->len++;
-    } else if (out->tmp_vals_len < 64) {
-        zend_string *s = zval_get_string(val);
-        out->tmp_vals[out->tmp_vals_len++] = s;
-        out->items[out->len].name = ZSTR_VAL(key);
-        out->items[out->len].name_len = ZSTR_LEN(key);
-        out->items[out->len].value = ZSTR_VAL(s);
-        out->items[out->len].value_len = ZSTR_LEN(s);
-        out->len++;
-    }
-}
-
-static void extract_php_headers(HashTable *hdr_ht, ExtractedHeaders *out) {
-    out->items = out->stack;
-    out->len = 0;
-    out->cap = 32;
-    out->tmp_vals_len = 0;
-
-    if (!hdr_ht) {
-        return;
-    }
-    zend_string *key;
-    zval *val;
-    ZEND_HASH_FOREACH_STR_KEY_VAL(hdr_ht, key, val) {
-        if (!key) {
-            continue;
-        }
-        if (Z_TYPE_P(val) == IS_ARRAY) {
-            zval *item;
-            ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(val), item) {
-                extracted_headers_push(out, key, item);
-            } ZEND_HASH_FOREACH_END();
-        } else {
-            extracted_headers_push(out, key, val);
-        }
-    } ZEND_HASH_FOREACH_END();
-}
-
-static void free_extracted_headers(ExtractedHeaders *out) {
-    for (size_t i = 0; i < out->tmp_vals_len; i++) {
-        zend_string_release(out->tmp_vals[i]);
-    }
-    if (out->items != out->stack) {
-        free(out->items);
-    }
 }
 
 static void dispatch_retval_response(WorkerTls *w, zval *retval) {
@@ -2386,71 +2309,11 @@ static PHP_FUNCTION(runtime_handle_amqp_delivery) {
     RETURN_BOOL(run_post_request_housekeeping(w, bailed_out));
 }
 
-typedef struct {
-    zend_string *tmp[12];
-    size_t len;
-} PublishTmpStrings;
-
-static void extract_opt_str(
-    HashTable *ht,
-    zend_string *key,
-    const char **out_ptr,
-    size_t *out_len,
-    PublishTmpStrings *tmps
-) {
-    if (!ht) {
-        return;
-    }
-    zval *zv = zend_hash_find(ht, key);
-    if (!zv || Z_TYPE_P(zv) == IS_NULL) {
-        return;
-    }
-    if (Z_TYPE_P(zv) == IS_STRING) {
-        *out_ptr = Z_STRVAL_P(zv);
-        *out_len = Z_STRLEN_P(zv);
-    } else if (tmps->len < 12) {
-        zend_string *s = zval_get_string(zv);
-        tmps->tmp[tmps->len++] = s;
-        *out_ptr = ZSTR_VAL(s);
-        *out_len = ZSTR_LEN(s);
-    }
-}
-
-ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_runtime_amqp_publish, 0, 3, _IS_BOOL, 0)
-    ZEND_ARG_TYPE_INFO(0, exchange, IS_STRING, 0)
-    ZEND_ARG_TYPE_INFO(0, routing_key, IS_STRING, 0)
-    ZEND_ARG_TYPE_INFO(0, body, IS_STRING, 0)
-    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_ARRAY, 0, "[]")
-ZEND_END_ARG_INFO()
-
-ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_runtime_amqp_publish_delayed, 0, 4, _IS_BOOL, 0)
-    ZEND_ARG_TYPE_INFO(0, exchange, IS_STRING, 0)
-    ZEND_ARG_TYPE_INFO(0, routing_key, IS_STRING, 0)
-    ZEND_ARG_TYPE_INFO(0, body, IS_STRING, 0)
-    ZEND_ARG_TYPE_INFO(0, delay_ms, IS_LONG, 0)
-    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_ARRAY, 0, "[]")
-ZEND_END_ARG_INFO()
-
 static void amqp_publish_impl(INTERNAL_FUNCTION_PARAMETERS, int delayed) {
-    char *exchange = "";
-    size_t exchange_len = 0;
-    char *routing_key = "";
-    size_t routing_key_len = 0;
-    char *body = "";
-    size_t body_len = 0;
-    zend_long delay_ms = 0;
-    HashTable *opt_ht = NULL;
-
-    ZEND_PARSE_PARAMETERS_START(delayed ? 4 : 3, delayed ? 5 : 4)
-        Z_PARAM_STRING(exchange, exchange_len)
-        Z_PARAM_STRING(routing_key, routing_key_len)
-        Z_PARAM_STRING(body, body_len)
-        if (delayed) {
-            Z_PARAM_LONG(delay_ms)
-        }
-        Z_PARAM_OPTIONAL
-        Z_PARAM_ARRAY_HT(opt_ht)
-    ZEND_PARSE_PARAMETERS_END();
+    AmqpPublishArgs args;
+    if (!amqp_parse_publish_args(INTERNAL_FUNCTION_PARAM_PASSTHRU, delayed, &args)) {
+        return; /* Wrong arguments: PHP has thrown */
+    }
 
     WorkerTls *w = t_worker;
     if (!w || !w->callbacks || !w->callbacks->publish_amqp) {
@@ -2461,71 +2324,9 @@ static void amqp_publish_impl(INTERNAL_FUNCTION_PARAMETERS, int delayed) {
             w->amqp_last_error[n] = '\0';
             w->amqp_last_error_len = n;
         }
+        amqp_free_publish_args(&args);
         RETURN_FALSE;
     }
-
-    RuntimeCAmqpPublish req;
-    memset(&req, 0, sizeof(req));
-    req.exchange = exchange;
-    req.exchange_len = exchange_len;
-    req.routing_key = routing_key;
-    req.routing_key_len = routing_key_len;
-    req.body = (const uint8_t *)body;
-    req.body_len = body_len;
-    req.delivery_mode = 2; /* Persistent by default */
-    req.confirm = 1;       /* Wait for broker publisher confirm by default */
-    req.mandatory = 0;
-    req.delay_ms = delay_ms > 0 ? (uint64_t)delay_ms : 0;
-
-    PublishTmpStrings tmps;
-    tmps.len = 0;
-
-    ExtractedHeaders eh;
-    HashTable *hdr_ht = NULL;
-    if (opt_ht) {
-        zval *z_hdr = zend_hash_find(opt_ht, g_k_headers);
-        if (z_hdr && Z_TYPE_P(z_hdr) == IS_ARRAY) {
-            hdr_ht = Z_ARRVAL_P(z_hdr);
-        }
-
-        extract_opt_str(opt_ht, g_k_content_type, &req.content_type, &req.content_type_len, &tmps);
-        extract_opt_str(opt_ht, g_k_content_encoding, &req.content_encoding, &req.content_encoding_len, &tmps);
-        extract_opt_str(opt_ht, g_k_correlation_id, &req.correlation_id, &req.correlation_id_len, &tmps);
-        extract_opt_str(opt_ht, g_k_reply_to, &req.reply_to, &req.reply_to_len, &tmps);
-        extract_opt_str(opt_ht, g_k_message_id, &req.message_id, &req.message_id_len, &tmps);
-        extract_opt_str(opt_ht, g_k_type, &req.message_type, &req.message_type_len, &tmps);
-        extract_opt_str(opt_ht, g_k_app_id, &req.app_id, &req.app_id_len, &tmps);
-        extract_opt_str(opt_ht, g_k_user_id, &req.user_id, &req.user_id_len, &tmps);
-        extract_opt_str(opt_ht, g_k_expiration, &req.expiration, &req.expiration_len, &tmps);
-
-        zval *z_ts = zend_hash_find(opt_ht, g_k_timestamp);
-        if (z_ts && Z_TYPE_P(z_ts) != IS_NULL) {
-            zend_long v = zval_get_long(z_ts);
-            if (v > 0) req.timestamp = (uint64_t)v;
-        }
-        zval *z_prio = zend_hash_find(opt_ht, g_k_priority);
-        if (z_prio && Z_TYPE_P(z_prio) != IS_NULL) {
-            zend_long v = zval_get_long(z_prio);
-            if (v >= 0 && v <= 255) req.priority = (uint8_t)v;
-        }
-        zval *z_dmode = zend_hash_find(opt_ht, g_k_delivery_mode);
-        if (z_dmode && Z_TYPE_P(z_dmode) != IS_NULL) {
-            zend_long v = zval_get_long(z_dmode);
-            if (v >= 0 && v <= 255) req.delivery_mode = (uint8_t)v;
-        }
-        zval *z_mand = zend_hash_find(opt_ht, g_k_mandatory);
-        if (z_mand) {
-            req.mandatory = zend_is_true(z_mand) ? 1 : 0;
-        }
-        zval *z_conf = zend_hash_find(opt_ht, g_k_confirm);
-        if (z_conf) {
-            req.confirm = zend_is_true(z_conf) ? 1 : 0;
-        }
-    }
-
-    extract_php_headers(hdr_ht, &eh);
-    req.headers = eh.items;
-    req.headers_len = eh.len;
 
     w->amqp_last_error_len = 0;
     w->amqp_last_error[0] = '\0';
@@ -2533,7 +2334,7 @@ static void amqp_publish_impl(INTERNAL_FUNCTION_PARAMETERS, int delayed) {
     size_t err_len = 0;
     int ok = w->callbacks->publish_amqp(
         w->host_ctx,
-        &req,
+        &args.req,
         w->amqp_last_error,
         sizeof(w->amqp_last_error) - 1,
         &err_len
@@ -2549,10 +2350,7 @@ static void amqp_publish_impl(INTERNAL_FUNCTION_PARAMETERS, int delayed) {
         w->amqp_last_error_len = err_len;
     }
 
-    free_extracted_headers(&eh);
-    for (size_t i = 0; i < tmps.len; i++) {
-        zend_string_release(tmps.tmp[i]);
-    }
+    amqp_free_publish_args(&args);
 
     RETURN_BOOL(ok != 0);
 }
