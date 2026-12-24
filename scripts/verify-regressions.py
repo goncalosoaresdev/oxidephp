@@ -34,7 +34,15 @@ class App:
             cmd += ["-e", f"{k}={v}"]
         if entrypoint:
             cmd += ["--entrypoint", entrypoint[0]]
-        sh(*cmd, IMAGE, *entrypoint[1:])
+        for attempt in range(5):
+            try:
+                sh(*cmd, IMAGE, *entrypoint[1:])
+                break
+            except subprocess.CalledProcessError as err:
+                # Docker can pick a host port that an outgoing connection is using
+                if attempt == 4 or "address already in use" not in err.stdout:
+                    raise
+                self.stop()
         self.port = int(sh("docker", "port", self.name, "8080").rsplit(":", 1)[1])
         self.admin = int(sh("docker", "port", self.name, "9090").rsplit(":", 1)[1])
         for _ in range(100):
@@ -246,16 +254,18 @@ def request_ids_are_unique(a):
 
 # --- workers ------------------------------------------------------------------------------------
 def idle_workers_are_all_woken(a):
-    slow = []
+    """Four requests at once on four idle workers: none may wait until another one is done (500 ms)."""
+    waits = []
     with ThreadPoolExecutor(4) as ex:
         for _ in range(15):
-            t0 = time.time()
-            list(ex.map(lambda _: a.get("/slow"), range(4)))
-            slow.append(time.time() - t0)
-    # The lost-wakeup bug made about half of the rounds take two slots, so at least 1.0 s. One or two
-    # can be noise on a busy CI machine.
-    late = [round(x, 2) for x in slow if x > 0.95]
-    ok(len(late) <= 2, f"4 x 500 ms on 4 workers took ~2 slots in {len(late)}/15 rounds: {late}")
+            before = a.metric("oxide_php_queue_wait_seconds_sum")
+            eq([r[0] for r in ex.map(lambda _: a.get("/slow"), range(4))], [200] * 4, "responses")
+            time.sleep(0.05)
+            waits.append(a.metric("oxide_php_queue_wait_seconds_sum") - before)
+    # Measured by the server: this script runs groups in parallel, so its own clock includes delays of the
+    # client. The lost-wakeup bug hit about half of the rounds. One or two can be noise on a busy CI machine.
+    late = [round(x, 2) for x in waits if x > 0.25]
+    ok(len(late) <= 2, f"requests waited for a worker while others were idle in {len(late)}/15 rounds: {late} s")
 
 
 def php_code_can_report_metrics(a):
@@ -675,11 +685,14 @@ def stuck_log_reader_does_not_block(a):
 
 def refused_connections_are_counted(a):
     socks = [a.connect() for _ in range(300)]  # the limit is at least 256 per HTTP thread
+    end = time.time() + 10  # on a busy machine the connections reach the runtime late
+    while a.metric("oxide_rejected_connections_total") < 40 and time.time() < end:
+        time.sleep(0.1)
     time.sleep(0.5)
+    refused = a.metric("oxide_rejected_connections_total")
     for s in socks:
         s.close()
-    time.sleep(0.5)
-    ok(40 <= a.metric("oxide_rejected_connections_total") <= 48, f"refused: {a.metric('oxide_rejected_connections_total')}")
+    ok(40 <= refused <= 48, f"refused: {refused}")
 
 
 def admin_bind_failure_is_reported(a):
