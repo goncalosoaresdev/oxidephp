@@ -464,7 +464,9 @@ def chaos_leaks_nothing(a):
                 pass
     with ThreadPoolExecutor(24) as ex:
         list(ex.map(client, range(24)))
-    for _ in range(100):
+    # Up to 256 requests are still queued here and run although their clients are gone: about 22 s of work
+    give_up = time.time() + 60
+    while time.time() < give_up:
         busy = (a.metric("oxide_in_flight_requests"), a.metric("oxide_active_connections"), fds() - before)
         if busy[0] == 0 and busy[1] <= 1 and busy[2] <= 2:
             break
