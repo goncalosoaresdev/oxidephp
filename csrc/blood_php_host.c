@@ -2174,7 +2174,7 @@ static void *php_worker_thread_main(void *arg) {
     BloodWorkerCtx *w = (BloodWorkerCtx *)arg;
     BloodPhpPool *p = w->pool;
 
-    RuntimeRustCallbacks cbs;
+    RuntimeHostCallbacks cbs;
     memset(&cbs, 0, sizeof(cbs));
     cbs.next_request = cb_next_request;
     cbs.send_response = cb_send_response;

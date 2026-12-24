@@ -3,9 +3,9 @@
 declare(strict_types=1);
 
 /**
- * Pure-PHP Fiber + Tokio Async I/O Worker for OxidePHP.
+ * Pure-PHP Fiber + Async I/O Worker for OxidePHP.
  * Multiplexes up to OXIDE_MAX_FIBERS concurrent requests on a single ZTS OS thread,
- * suspending Fibers on non-blocking Tokio HTTP/2 (reqwest) and timer I/O.
+ * suspending Fibers on non-blocking HTTP/2 (libcurl) and timer I/O.
  */
 
 $maxFibers = max(1, (int) (getenv('OXIDE_MAX_FIBERS') ?: 64));

@@ -14,7 +14,7 @@
 
 - [ ] `bash -n scripts/*.sh` passes
 - [ ] `php -l` passes on modified PHP workers
-- [ ] Rust unit tests (`cargo test --workspace`) pass
+- [ ] Blood checks and unit tests (`docker build --target test`, see `CONTRIBUTING.md`) pass
 - [ ] Integration checks (`scripts/verify-matrix.sh`) pass
 
 ## Checklist

@@ -1,6 +1,6 @@
 Package {
     name: "oxidephp"
-    version: "0.1.0"
+    version: "0.0.9"
     src: "src"
     entry: "oxidephp.main"
     deps: [

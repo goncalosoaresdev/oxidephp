@@ -7,8 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.9] - 2026-12-24
+
 ### Added
 - `oxide_amqp_publish_delayed()` publishes AMQP messages with a delay on stock RabbitMQ. The runtime declares the delay queues itself.
+- `scripts/verify-regressions.py`, an end-to-end regression suite run in CI, and `tools/fuzz_hydration.c`, a libFuzzer target for the request parser.
 
 ### Fixed
 - **Streaming is now real streaming.** Chunks reach the client as PHP produces them, with backpressure at 256 KB. Before, the whole response was buffered in memory and sent when the handler returned.
@@ -39,14 +42,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - AMQP publishing uses up to 8 connections per container instead of 1.
 - On-the-fly compression of static files is limited to 1 MiB (was 4 MiB), because it runs on the event loop.
 - The `php` CLI in the image uses the shared `libphp.so` instead of containing a second copy of the engine. This removes about 20 MB from the image.
+- `oxidephp --version` and the PHP extension report the release version. Before, they always said `0.1.0`.
+
+### Removed
+- The previous Rust implementation: the `legacy/rust-runtime` branch and `scripts/bench-compare.sh`. The source stays available in the git history and in the tags up to `v0.0.7`.
+
+## [0.0.8] - 2026-12-23
+
+### Changed
 - **Primary runtime migrated from Rust to Blood (`v0.0.20`)**:
   - Replaced Tokio/Hyper runtime with a direct zero-copy RFC-9112 HTTP/1.1 epoll shard engine (`src/fast_http.blood`), lock-free Vyukov ring buffers, sleep-boundary Dekker wakeups, shard-local pre-serialized L1 wire cache, full LTO, and 2-pass LLVM PGO (`tools/pgo_train.c`).
   - Ported full OxidePHP feature parity to Blood + C: lazy zero-copy Laravel & `multipart/form-data` hydration (`csrc/php_hydration.c`), epoll Fiber async I/O with `libcurl` HTTP/2 & pooled RESP2 Redis (`csrc/async_io.c`), hardened static files (`src/static_files.blood`), `TrustedProxies` / `X-Request-Id` / `--gateway-mode` / `--unix-socket` / structured access logs / 12-bucket Prometheus latency histograms, and full `librabbitmq` AMQP 0-9-1 consumer & confirmed publisher (`csrc/amqp_host.c`).
   - Reduced stripped binary size by ~7.5x (~1.3 MB vs ~9.7 MB) and container RSS by ~33%, with 60–292% throughput gains across HTTP, PHP, edge cache, compression, and SSE benchmarks.
-  - Archived the previous Rust workspace on the `legacy/rust-runtime` branch.
 
 ### Added
-- `scripts/verify-regressions.py`, an end-to-end regression suite run in CI, and `tools/fuzz_hydration.c`, a libFuzzer target for the request parser.
 - Embedded PGO-optimized ZTS `libphp` HTTP & RabbitMQ/AMQP runtime.
 - Multi-version support for PHP `8.2`, `8.3`, `8.4`, `8.5`, and `8.6`, and Laravel `12.x` / `13.x`.
 - Bundled production PHP extensions: `pdo_mysql`, `mysqli`, `pdo_sqlite`, `redis` (`phpredis`), `sodium` (+ Argon2id), `zip`, `soap`, `intl`, `exif`, `sockets`, and `Zend OPcache`.

@@ -7,7 +7,7 @@ declare(strict_types=1);
  *
  * Boots the Laravel application ONCE per ZTS worker thread.
  * `oxide_handle_laravel_request()` hydrates `Illuminate\Http\Request` directly
- * in C/Rust (including nested query/POST arrays and multipart file uploads),
+ * in C (including nested query/POST arrays and multipart file uploads),
  * runs Laravel's HTTP Kernel, streams `BinaryFileResponse` / `StreamedResponse`
  * downloads natively without PHP memory buffering, and flushes per-request state
  * cleanly in a `finally` block.
@@ -202,7 +202,7 @@ $handler = static function (Request $laravelRequest) use (
         $response = $kernel->handle($laravelRequest);
         $status = $response->getStatusCode();
 
-        // Stream BinaryFileResponse and StreamedResponse directly through Rust/Hyper
+        // Stream BinaryFileResponse and StreamedResponse directly through the HTTP host
         // (supports Range, deleteFileAfterSend, large CSV/Excel/PDF downloads, and SSE)
         if ($response instanceof BinaryFileResponse || $response instanceof StreamedResponse) {
             if ($response instanceof BinaryFileResponse) {
@@ -222,7 +222,7 @@ $handler = static function (Request $laravelRequest) use (
         $respHeaders = $response->headers->all();
         $body = (string) $response->getContent();
 
-        // Flush the HTTP response to Rust/Hyper immediately so the client never waits
+        // Flush the HTTP response to the HTTP host immediately so the client never waits
         // on $kernel->terminate() or per-request state resets in the finally block.
         oxide_send_response($status, $respHeaders, $body);
 

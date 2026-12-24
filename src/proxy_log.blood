@@ -244,7 +244,7 @@ pub fn emit_access_log(
     }
 }
 
-/// 12-bucket atomic latency histogram matching Rust oxide-http Prometheus buckets.
+/// 12-bucket atomic latency histogram for the Prometheus metrics.
 pub struct LatencyHistogram {
     pub b0: std.sync.Atomic<u64>,  // <= 0.001s (1ms)
     pub b1: std.sync.Atomic<u64>,  // <= 0.005s

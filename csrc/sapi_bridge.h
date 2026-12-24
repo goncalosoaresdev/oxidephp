@@ -161,7 +161,7 @@ typedef struct {
     const RuntimeHeader *headers;
     size_t headers_len;
 
-    /* Pre-parsed in Rust for zero-overhead C Illuminate\Http\Request hydration */
+    /* Pre-parsed by the host for zero-overhead C Illuminate\Http\Request hydration */
     const RuntimeHeader *server_vars;
     size_t server_vars_len;
     const RuntimeHeader *query_params;
@@ -175,9 +175,9 @@ typedef struct {
 } RuntimeCRequest;
 
 typedef struct {
-    int (*next_request)(void *rust_ctx, int needs_laravel_hydration, RuntimeCRequest *out_req);
+    int (*next_request)(void *host_ctx, int needs_laravel_hydration, RuntimeCRequest *out_req);
     void (*send_response)(
-        void *rust_ctx,
+        void *host_ctx,
         uint16_t status,
         const RuntimeHeader *headers,
         size_t headers_len,
@@ -186,29 +186,29 @@ typedef struct {
     );
     /* Start a chunked/SSE streaming response immediately (returns 1 on success) */
     int (*start_stream)(
-        void *rust_ctx,
+        void *host_ctx,
         uint16_t status,
         const RuntimeHeader *headers,
         size_t headers_len
     );
     /* Push a raw chunk to the active stream (returns 0 if client disconnected) */
     int (*send_chunk)(
-        void *rust_ctx,
+        void *host_ctx,
         const uint8_t *chunk,
         size_t chunk_len
     );
     /* Close the active streaming response (ok = 0: it was cut short, let the client notice) */
-    void (*finish_stream)(void *rust_ctx, int ok);
+    void (*finish_stream)(void *host_ctx, int ok);
     /* Returns bitmask of RUNTIME_AFTER_* flags */
-    int (*after_request)(void *rust_ctx, size_t memory_bytes);
+    int (*after_request)(void *host_ctx, size_t memory_bytes);
     /* The worker script ended without asking for a recycle (RUNTIME_WORKER_*, or -1 if PHP could not
      * start a request). Return 1 to run it again on this thread, 0 to stop the worker. */
-    int (*worker_stopped)(void *rust_ctx, int reason);
-    void (*log_message)(void *rust_ctx, const char *message, size_t len);
+    int (*worker_stopped)(void *host_ctx, int reason);
+    void (*log_message)(void *host_ctx, const char *message, size_t len);
 
-    /* Fiber Event Loop & Tokio Async I/O callbacks */
+    /* Fiber Event Loop & Async I/O callbacks */
     int (*poll_event)(
-        void *rust_ctx,
+        void *host_ctx,
         uint32_t active_fibers,
         uint32_t max_fibers,
         int needs_laravel_hydration,
@@ -216,7 +216,7 @@ typedef struct {
         RuntimeCRequest *out_req
     );
     int (*finish_request)(
-        void *rust_ctx,
+        void *host_ctx,
         uint64_t req_id,
         uint16_t status,
         const RuntimeHeader *headers,
@@ -225,9 +225,9 @@ typedef struct {
         size_t body_len,
         size_t memory_bytes
     );
-    uint64_t (*submit_sleep)(void *rust_ctx, uint64_t delay_ms);
+    uint64_t (*submit_sleep)(void *host_ctx, uint64_t delay_ms);
     uint64_t (*submit_http)(
-        void *rust_ctx,
+        void *host_ctx,
         const char *method,
         size_t method_len,
         const char *url,
@@ -238,7 +238,7 @@ typedef struct {
         size_t body_len
     );
     uint64_t (*submit_redis)(
-        void *rust_ctx,
+        void *host_ctx,
         const char *url,
         size_t url_len,
         const RuntimeHeader *args,
@@ -246,21 +246,21 @@ typedef struct {
     );
 
     /* AMQP consumer & publisher callbacks */
-    int (*next_amqp_delivery)(void *rust_ctx, RuntimeCAmqpDelivery *out_delivery);
+    int (*next_amqp_delivery)(void *host_ctx, RuntimeCAmqpDelivery *out_delivery);
     void (*finish_amqp_delivery)(
-        void *rust_ctx,
+        void *host_ctx,
         int outcome,
         const char *error_msg,
         size_t error_len
     );
     int (*publish_amqp)(
-        void *rust_ctx,
+        void *host_ctx,
         const RuntimeCAmqpPublish *req,
         char *err_buf,
         size_t err_buf_cap,
         size_t *out_err_len
     );
-} RuntimeRustCallbacks;
+} RuntimeHostCallbacks;
 
 typedef struct {
     uint64_t request_timeout_secs; /* Per-request PHP timeout (0 = disabled; requires ZEND_MAX_EXECUTION_TIMERS) */
@@ -286,8 +286,8 @@ size_t runtime_php_max_input_vars(void);
  */
 int runtime_php_run_worker(
     const char *script_path,
-    void *rust_ctx,
-    const RuntimeRustCallbacks *callbacks,
+    void *host_ctx,
+    const RuntimeHostCallbacks *callbacks,
     const RuntimeWorkerOptions *options
 );
 
