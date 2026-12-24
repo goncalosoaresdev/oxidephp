@@ -250,9 +250,26 @@ def idle_workers_are_all_woken(a):
             t0 = time.time()
             list(ex.map(lambda _: a.get("/slow"), range(4)))
             slow.append(time.time() - t0)
-    late = [round(x, 2) for x in slow if x > 0.85]
-    # The lost-wakeup bug hit about half of the rounds. One or two can be noise on a busy CI machine.
+    # The lost-wakeup bug made about half of the rounds take two slots, so at least 1.0 s. One or two
+    # can be noise on a busy CI machine.
+    late = [round(x, 2) for x in slow if x > 0.95]
     ok(len(late) <= 2, f"4 x 500 ms on 4 workers took ~2 slots in {len(late)}/15 rounds: {late}")
+
+
+def php_code_can_report_metrics(a):
+    with ThreadPoolExecutor(4) as ex:
+        list(ex.map(lambda _: a.get("/metric"), range(40)))
+    eq(a.get("/metric-bad")[2], b"0000000", "refused metrics")
+    text = a.get("/metrics", port=a.admin)[2].decode()
+    for line in ('# TYPE app_orders_total counter', 'app_orders_total{kind="a\\"b\\\\c\\nd"} 60', "# TYPE app_depth gauge",
+                 "app_depth 7", 'oxide_events_test_total{n="1"} 40'):
+        ok(line + "\n" in text, f"missing {line!r}")
+    for i in range(3):  # more labels than allowed: capped, and still served
+        a.get("/metric-many")
+    ok(text.count("# TYPE app_orders_total") == 1, "one TYPE line per metric")
+    many = a.get("/metrics", port=a.admin)[2].decode()
+    ok(1900 < many.count("app_many_total{") <= 2000, f"{many.count('app_many_total{')} series after the cap")
+    ok("oxide_up 1" in many, "own metrics still there")
 
 
 def exit_ends_only_the_request(a):
@@ -599,7 +616,7 @@ def main():
           stream_notices_client_disconnect, broken_stream_is_not_terminated_cleanly, http10_stream_is_not_chunked]),
         (lambda: App("http", "sync.php", sync),
          [head_does_not_poison_cache, cached_responses_have_a_current_date, unknown_method_is_501, single_date_header, large_request_headers,
-          request_ids_are_unique, idle_workers_are_all_woken, exit_ends_only_the_request, sync_oom_is_500_and_recovers]),
+          request_ids_are_unique, idle_workers_are_all_woken, php_code_can_report_metrics, exit_ends_only_the_request, sync_oom_is_500_and_recovers]),
         (lambda: App("memory", "sync.php", {**sync, "OXIDE_PUBLIC_DIR": "/var/www/public"}, pub),
          [large_static_file_is_streamed, stream_has_bounded_memory]),
         (lambda: App("static", "sync.php", {**sync, "OXIDE_PUBLIC_DIR": "/var/www/public"}, pub),
