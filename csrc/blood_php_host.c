@@ -12,6 +12,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -1294,6 +1295,11 @@ static PhpJob *worker_dequeue_job(BloodWorkerCtx *w) {
     if (__builtin_expect(atomic_load_explicit(&p->closing, memory_order_acquire) != 0, 0)) {
         return NULL;
     }
+
+    /* Let the HTTP threads run once before sleeping: under load they queue the next request meanwhile,
+     * which saves a futex sleep/wake pair. Do not spin here: workers and HTTP threads share cores. */
+    sched_yield();
+    if ((job = try_pop_any(p, home)) != NULL) return job;
 
     pthread_mutex_lock(&home_st->sub_mu);
     sub_waiter_enter(home_st);
