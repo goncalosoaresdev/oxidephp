@@ -33,6 +33,10 @@ $handler = static function (array $r) use ($t): ?array {
         case '/slow': usleep(500000); return $t('slow');
         case '/slower': usleep(2500000); return $t('slower');
         case '/date': return $t('d', ['Date' => 'Thu, 01 Jan 1970 00:00:00 GMT']);
+        case '/app504': return ['status' => 504, 'headers' => [], 'body' => 'sent by the app'];
+        case '/throw': throw new RuntimeException('uncaught');
+        case '/spin': while (true) {}
+        case '/blocked': exec('sleep 5'); return $t('late'); // PHP's own timeout cannot interrupt this
         case '/limit': set_time_limit(3); return $t('limited');
         case '/metric':
             oxide_metric_inc('app_orders_total', ['kind' => "a\"b\\c\nd"], 1.5);

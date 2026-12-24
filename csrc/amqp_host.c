@@ -830,15 +830,13 @@ static void flush_completed_acks(OxideAmqpConsumer *c, amqp_connection_state_t c
 
         if (conn && j->conn_epoch == c->conn_epoch) {
             int act = j->outcome;
-            int explicit_disp = 1;
+            _Atomic uint64_t *outcome = NULL; /* counted once the broker accepted the disposition */
             if (act == RUNTIME_AMQP_ERROR) {
-                explicit_disp = 0;
-                atomic_fetch_add_explicit(&c->errors, 1, memory_order_relaxed);
+                outcome = &c->errors;
                 act = (c->on_error == OXIDE_AMQP_POLICY_REQUEUE) ? RUNTIME_AMQP_REQUEUE :
                       (c->on_error == OXIDE_AMQP_POLICY_REJECT) ? RUNTIME_AMQP_REJECT : RUNTIME_AMQP_NACK;
             } else if (act == RUNTIME_AMQP_TIMEOUT) {
-                explicit_disp = 0;
-                atomic_fetch_add_explicit(&c->timeouts, 1, memory_order_relaxed);
+                outcome = &c->timeouts;
                 act = (c->on_timeout == OXIDE_AMQP_POLICY_REQUEUE) ? RUNTIME_AMQP_REQUEUE :
                       (c->on_timeout == OXIDE_AMQP_POLICY_REJECT) ? RUNTIME_AMQP_REJECT : RUNTIME_AMQP_NACK;
             }
@@ -846,31 +844,28 @@ static void flush_completed_acks(OxideAmqpConsumer *c, amqp_connection_state_t c
             /* Poison-pill guard */
             if (c->max_redeliveries > 0 && j->redelivery_count >= c->max_redeliveries &&
                 (act == RUNTIME_AMQP_REQUEUE || act == RUNTIME_AMQP_REJECT_REQUEUE)) {
-                explicit_disp = 0;
-                atomic_fetch_add_explicit(&c->poison_pills, 1, memory_order_relaxed);
+                outcome = &c->poison_pills;
                 act = RUNTIME_AMQP_NACK;
             }
 
             int rc = 0;
             if (act == RUNTIME_AMQP_ACK) {
                 rc = amqp_basic_ack(conn, 1, j->delivery_tag, 0);
-                if (rc == 0) atomic_fetch_add_explicit(&c->acked, 1, memory_order_relaxed);
+                if (!outcome) outcome = &c->acked;
             } else if (act == RUNTIME_AMQP_REQUEUE) {
                 rc = amqp_basic_nack(conn, 1, j->delivery_tag, 0, 1);
-                if (rc == 0 && explicit_disp) atomic_fetch_add_explicit(&c->requeued, 1, memory_order_relaxed);
+                if (!outcome) outcome = &c->requeued;
             } else if (act == RUNTIME_AMQP_REJECT) {
                 rc = amqp_basic_reject(conn, 1, j->delivery_tag, 0);
-                if (rc == 0 && explicit_disp) atomic_fetch_add_explicit(&c->rejected, 1, memory_order_relaxed);
+                if (!outcome) outcome = &c->rejected;
             } else if (act == RUNTIME_AMQP_REJECT_REQUEUE) {
                 rc = amqp_basic_reject(conn, 1, j->delivery_tag, 1);
-                if (rc == 0 && explicit_disp) atomic_fetch_add_explicit(&c->requeued, 1, memory_order_relaxed);
+                if (!outcome) outcome = &c->requeued;
             } else {
                 rc = amqp_basic_nack(conn, 1, j->delivery_tag, 0, 0);
-                if (rc == 0 && explicit_disp) atomic_fetch_add_explicit(&c->nacked, 1, memory_order_relaxed);
+                if (!outcome) outcome = &c->nacked;
             }
-            if (rc != 0) {
-                atomic_fetch_add_explicit(&c->ack_errors, 1, memory_order_relaxed);
-            }
+            atomic_fetch_add_explicit(rc == 0 ? outcome : &c->ack_errors, 1, memory_order_relaxed);
         }
         amqp_job_free(j);
     }
@@ -1017,8 +1012,8 @@ static void *consumer_thread_main(void *arg) {
             continue;
         }
 
-        c->conn_epoch++;
-        atomic_fetch_add_explicit(&c->reconnects, 1, memory_order_relaxed);
+        /* The first connection is not a reconnect. */
+        if (c->conn_epoch++ > 0) atomic_fetch_add_explicit(&c->reconnects, 1, memory_order_relaxed);
         backoff_ms = c->reconnect_min_ms;
         atomic_store_explicit(&c->connected, 1, memory_order_release);
         fprintf(stderr, "[oxide-amqp] connected to %s | queues=%zu | prefetch=%u\n",

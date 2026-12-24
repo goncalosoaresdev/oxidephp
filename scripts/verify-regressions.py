@@ -5,7 +5,7 @@ Usage: scripts/verify-regressions.py [image] [test-name-filter]     (default ima
 
 Needs Docker and Python 3.9+ (standard library only). Groups run in parallel, one container each.
 """
-import gzip, hashlib, os, re, shutil, socket, subprocess, sys, tempfile, threading, time, traceback
+import gzip, hashlib, json, os, re, shutil, socket, subprocess, sys, tempfile, threading, time, traceback
 from concurrent.futures import ThreadPoolExecutor
 from email.utils import parsedate_to_datetime
 
@@ -80,6 +80,12 @@ class App:
     def metric(self, name):
         m = re.search(rf"^{name}(?:{{[^}}]*}})? ([0-9.e+]+)$", self.get("/metrics", port=self.admin)[2].decode(), re.M)
         return float(m.group(1)) if m else None
+
+
+    def metrics(self):
+        """Every sample of /metrics, keyed by name and labels exactly as printed."""
+        body = self.get("/metrics", port=self.admin)[2].decode()
+        return {k: float(v) for k, v in re.findall(r"^(oxide_\S+) ([0-9.e+]+)$", body, re.M)}
 
 
 def eq(got, want, what):
@@ -467,6 +473,117 @@ def chaos_leaks_nothing(a):
         eq(a.get("/m")[2], b"method=GET", "after chaos")
 
 
+# --- telemetry ----------------------------------------------------------------------------------
+def delta(a, action, settle=0.0):
+    """Metrics that changed while `action` ran (gauges and byte counts left out)."""
+    before = a.metrics()
+    action()
+    time.sleep(settle)
+    after = a.metrics()
+    skip = ("bytes", "active_connections", "in_flight", "_sum", "_bucket", "gc_runs")
+    return {k[6:]: after[k] - before[k] for k in after if after[k] != before[k] and not any(x in k for x in skip)}
+
+
+def access_lines(a, path):
+    return [json.loads(x) for x in a.logs().splitlines() if '"http_access"' in x and f'"path":"{path}"' in x]
+
+
+def responses(cls, n=1):
+    return {"requests_total": n, f'http_responses_total{{status_class="{cls}"}}': n}
+
+
+PHP_OK = {"php_requests_total": 1, "request_duration_seconds_count": 1}
+
+
+def every_request_has_one_response(a):
+    eq(delta(a, lambda: [a.get("/healthz"), a.get("/up", "HEAD")]), responses("2xx", 2), "health checks")
+    eq(delta(a, lambda: a.get("/m")), {**responses("2xx"), **PHP_OK}, "PHP response")
+    for what, reason, send in [
+        ("501", "unsupported", lambda: a.get("/m", "TRACE")),
+        ("431", "headers_too_large", lambda: a.get("/m", headers={"X-Big": "a" * 40000})),
+        ("413", "body_too_large", lambda: a.raw(b"POST /m HTTP/1.1\r\nHost: t\r\nContent-Length: 99999999\r\n\r\n")),
+        ("400", "bad_request", lambda: a.raw(b"garbage\r\n\r\n")),
+    ]:
+        want = {**responses("5xx" if what == "501" else "4xx"), f'rejected_requests_total{{reason="{reason}"}}': 1}
+        if what == "413":
+            want["rejected_body_too_large_total"] = 1
+        eq(delta(a, send), want, what)
+
+
+def app_504_is_not_a_runtime_timeout(a):
+    eq(delta(a, lambda: a.get("/app504")), {**responses("5xx"), **PHP_OK}, "504 sent by the app")
+
+
+def runtime_timeouts_are_counted(a):
+    d = delta(a, lambda: eq(a.get("/spin")[0], 504, "endless loop"), settle=0.5)
+    eq((d.get("timed_out_requests_total"), d.get("php_errors_total")), (1, None), "timeout by PHP's watchdog")
+    before = a.metrics()
+    eq(a.get("/blocked")[0], 504, "blocked in a system call")
+    after = a.metrics()
+    time.sleep(3)  # the worker comes back late: that must not count the request again
+    late = a.metrics()
+    for k in ("oxide_timed_out_requests_total", "oxide_request_duration_seconds_count", 'oxide_http_responses_total{status_class="5xx"}'):
+        eq((after[k] - before[k], late[k] - after[k]), (1, 0), k)
+    eq([x["status"] for x in access_lines(a, "/blocked")], [504], "access log")
+
+
+def uncaught_errors_are_counted(a):
+    eq(delta(a, lambda: a.get("/throw")), {**responses("5xx"), **PHP_OK, "php_errors_total": 1}, "uncaught exception")
+    eq(delta(a, lambda: a.get("/oom"), settle=0.5).get("php_errors_total"), 1, "fatal error")
+    ok("php_errors_total" not in delta(a, lambda: a.get("/exit")), "exit() is not an error")
+
+
+def fiber_fatal_is_one_php_error(a):
+    eq(delta(a, lambda: a.get("/oom"), settle=0.5).get("php_errors_total"), 1, "fatal error in a Fiber")
+
+
+def client_aborts_are_counted(a):
+    def hang_up(path, wait):
+        with a.connect() as s:
+            s.sendall(f"GET {path} HTTP/1.1\r\nHost: t\r\n\r\n".encode())
+            time.sleep(wait)
+    d = delta(a, lambda: hang_up("/slow", 0.1), settle=0.8)
+    eq(d, {"requests_total": 1, 'client_aborts_total{phase="waiting"}': 1, "php_requests_total": 1}, "gone before the response")
+    eq([x["status"] for x in access_lines(a, "/slow")], [499], "access log")
+    d = delta(a, lambda: hang_up("/gone", 0.3), settle=0.8)
+    eq((d.get('client_aborts_total{phase="streaming"}'), d.get('http_responses_total{status_class="2xx"}')), (1, 1), "gone mid-stream")
+    ok(not any("aborts" in k for k in delta(a, lambda: a.get("/stream"))), "a complete stream is not an abort")
+
+
+def cache_and_static_are_logged(a):
+    a.get("/api/cached/h")
+    a.get("/api/cached/h", headers={"X-Request-Id": "hit-1"})
+    a.get("/css/app.css", "HEAD", headers={"X-Request-Id": "static-1"})
+    hit, static = access_lines(a, "/api/cached/h")[-1], access_lines(a, "/css/app.css")[-1]
+    eq((hit["method"], hit["status"], hit["request_id"]), ("GET", 200, "hit-1"), "cache hit")
+    eq((static["method"], static["status"], static["request_id"]), ("HEAD", 200, "static-1"), "static file")
+
+
+def overload_is_visible(a):
+    def burst():
+        with ThreadPoolExecutor(8) as ex:
+            codes = list(ex.map(lambda _: a.get("/slow")[0], range(8)))
+        eq((codes.count(200), codes.count(503)), (2, 6), "queue of 2")
+    d = delta(a, burst, settle=1.5)
+    eq((d["requests_total"], d['rejected_requests_total{reason="overloaded"}'], d['http_responses_total{status_class="5xx"}']), (8, 6, 6), "counters")
+    logs = [json.loads(x) for x in a.logs().splitlines() if x.startswith("{")]
+    eq(sum(x["rejected"] for x in logs if x["event"] == "overloaded"), 6, "summary log")
+    eq(sum(x["event"] == "http_access" for x in logs), 0, "no line per rejected request at the default level")
+
+
+def refused_connections_are_counted(a):
+    socks = [a.connect() for _ in range(300)]  # the limit is at least 256 per HTTP thread
+    time.sleep(0.5)
+    for s in socks:
+        s.close()
+    time.sleep(0.5)
+    ok(40 <= a.metric("oxide_rejected_connections_total") <= 48, f"refused: {a.metric('oxide_rejected_connections_total')}")
+
+
+def admin_bind_failure_is_reported(a):
+    ok("Failed to bind the admin listener on port 8080" in a.logs(), "no message about the admin port")
+
+
 def make_public_tree():
     pub = f"{TMP}/public"
     os.makedirs(f"{pub}/css")
@@ -490,6 +607,8 @@ def main():
     subprocess.run(["chmod", "-R", "a+rX", TMP], check=True)
     pub = (f"{TMP}:/var/www:ro",)
     sync = {"OXIDE_WORKERS": "4", "OXIDE_REQUEST_TIMEOUT": "3"}
+    tel = {"OXIDE_WORKERS": "1", "OXIDE_HTTP_THREADS": "1", "OXIDE_REQUEST_TIMEOUT": "2", "OXIDE_MAX_CONNECTIONS": "256",
+           "OXIDE_ACCESS_LOG": "all", "OXIDE_LOG_FORMAT": "json"}
     fiber = {"OXIDE_WORKERS": "2", "OXIDE_REQUEST_TIMEOUT": "2"}
     groups = [
         (lambda: App("stream", "sync.php", sync),
@@ -516,6 +635,12 @@ def main():
          [php_timer_does_not_outlive_request]),
         (lambda: App("notimeout", "sync.php", {"OXIDE_WORKERS": "1", "OXIDE_REQUEST_TIMEOUT": "0"}),
          [zero_disables_request_timeout]),
+        (lambda: App("telemetry", "sync.php", {**tel, "OXIDE_PUBLIC_DIR": "/var/www/public"}, pub),
+         [every_request_has_one_response, app_504_is_not_a_runtime_timeout, uncaught_errors_are_counted, client_aborts_are_counted,
+          cache_and_static_are_logged, refused_connections_are_counted, runtime_timeouts_are_counted]),
+        (lambda: App("overload", "sync.php", {**tel, "OXIDE_ACCESS_LOG": "errors", "OXIDE_MAX_QUEUE": "2"}), [overload_is_visible]),
+        (lambda: App("fibererr", "fiber.php", fiber), [fiber_fatal_is_one_php_error]),
+        (lambda: App("adminbind", "sync.php", {"OXIDE_ADMIN_LISTEN": "0.0.0.0:8080", "OXIDE_HTTP_THREADS": "1"}), [admin_bind_failure_is_reported]),
     ]
     groups = [(mk, sel) for mk, tests in groups if (sel := [t for t in tests if ONLY in t.__name__])]
     try:

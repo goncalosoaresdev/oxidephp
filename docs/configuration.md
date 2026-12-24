@@ -50,7 +50,7 @@ Fixed limits: request line plus headers up to 32 KB and 100 headers (`431` above
 | Environment Variable | CLI Flag | Default | Description |
 | --- | --- | --- | --- |
 | `OXIDE_LOG_FORMAT` | `--log-format` | `pretty` | Structured log format (`pretty` or `json`) |
-| `OXIDE_ACCESS_LOG` | `--access-log` | `errors` | HTTP access logging (`off`, `errors` for 5xx only, or `all`) |
+| `OXIDE_ACCESS_LOG` | `--access-log` | `errors` | HTTP access logging (`off`, `errors` for 5xx only, or `all`). See [Operations](operations.md#access-log) |
 | `OXIDE_EXPOSE_ERRORS` | `--expose-errors` | `false` | Include raw PHP exception text in `500` responses (keep `false` in prod) |
 | `OXIDE_TRUSTED_PROXIES` | `--trusted-proxies` | *(unset)* | Comma-separated proxy IPs/CIDRs, `private`, or `*`. Required for `X-Forwarded-For` and `X-Forwarded-Proto` to be honored |
 
