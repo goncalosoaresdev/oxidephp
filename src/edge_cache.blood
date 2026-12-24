@@ -413,35 +413,8 @@ pub fn build_cache_entry_and_miss_wire(
         && is_compressible_content_type(content_type.clone())
         && !headers_contain_name(headers.clone(), "content-encoding")
 
-    let zstd_opt: Option<Vec<u8>> = if compressible {
-        let cap: u64 = raw_body.len() + 256u64
-        let zb: Vec<u8> = std.Vec.with_capacity_u8(cap)
-        std.Vec.resize_u8(mut zb, cap, 0u8)
-        let n: u64 = PhpHost.compress_buf(2i32, raw_body, mut zb.view_of_mut())
-        if n > 0u64 && n < raw_body.len() {
-            zb.truncate(n)
-            Option.Some(move zb)
-        } else {
-            Option.None
-        }
-    } else {
-        Option.None
-    }
-
-    let gzip_opt: Option<Vec<u8>> = if compressible {
-        let cap: u64 = raw_body.len() + 256u64
-        let gb: Vec<u8> = std.Vec.with_capacity_u8(cap)
-        std.Vec.resize_u8(mut gb, cap, 0u8)
-        let n: u64 = PhpHost.compress_buf(1i32, raw_body, mut gb.view_of_mut())
-        if n > 0u64 && n < raw_body.len() {
-            gb.truncate(n)
-            Option.Some(move gb)
-        } else {
-            Option.None
-        }
-    } else {
-        Option.None
-    }
+    let zstd_opt: Option<Vec<u8>> = if compressible { zstd_if_smaller(raw_body) } else { Option.None }
+    let gzip_opt: Option<Vec<u8>> = if compressible { gzip_if_smaller(raw_body) } else { Option.None }
 
     let hit_headers: str = if headers.len() == 0u64 {
         "x-oxide-cache: HIT\r\n"

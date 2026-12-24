@@ -5,7 +5,7 @@ Usage: scripts/verify-regressions.py [image] [test-name-filter]     (default ima
 
 Needs Docker and Python 3.9+ (standard library only). Groups run in parallel, one container each.
 """
-import hashlib, os, re, shutil, socket, subprocess, sys, tempfile, threading, time, traceback
+import gzip, hashlib, os, re, shutil, socket, subprocess, sys, tempfile, threading, time, traceback
 from concurrent.futures import ThreadPoolExecutor
 
 # Optional second argument: only run tests whose name contains it
@@ -13,6 +13,7 @@ ONLY = sys.argv[2] if len(sys.argv) > 2 else ""
 IMAGE = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("OXIDE_IMAGE", "oxidephp:php8.4")
 HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "regressions")
 TMP = tempfile.mkdtemp(prefix="oxide-reg-", dir=os.environ.get("OXIDE_REG_TMP"))
+CSS = b"".join(b".rule-%d { color: red; margin: %dpx }\n" % (i, i) for i in range(400))
 RESULTS, LOCK = [], threading.Lock()
 
 
@@ -272,6 +273,44 @@ def large_static_file_is_streamed(a):
     ok(r.endswith(b"method=GET"), "keep-alive after sendfile")
 
 
+def static_files_are_resolved_safely(a):
+    for path in ("/link.css", "/css/app.css"):
+        st, h, b = a.get(path)
+        ok(st == 200 and b == CSS and "content-type: text/css" in h, f"{path}: {st}")
+    for path in ("/outside.txt", "/sibling.txt", "/source.txt", "/env.txt", "/x.php", "/x.PHP", "/.env", "/css", "/a\\b",
+                 "/../secret.txt", "/css/../../secret.txt", "/loop"):
+        st, h, b = a.get(path)  # must go to PHP, never to the file
+        ok(b"SECRET" not in b and "etag:" not in h, f"{path} was served as a file")
+    eq(a.get("/old.txt")[2], b"old", "file dated before 1970")
+    eq(a.get("/.well-known/token")[2], b"token", ".well-known")
+
+
+def static_files_ranges_and_encodings(a):
+    st, h, b = a.get("/css/app.css", headers={"Range": "bytes=5-104"})
+    ok(st == 206 and b == CSS[5:105], f"small range: {st}")
+    st, h, b = a.get("/css/app.css", headers={"Accept-Encoding": "gzip"})
+    ok("content-encoding: gzip" in h and len(b) < len(CSS) and gzip.decompress(b) == CSS, "gzip")
+    st, h, b = a.get("/css/app.css", headers={"Accept-Encoding": "zstd"})
+    ok("content-encoding: zstd" in h and b[:4] == b"\x28\xb5\x2f\xfd", "zstd")
+    etag = re.search(r"etag: (.*)", a.get("/css/app.css")[1]).group(1).strip()
+    eq(a.get("/css/app.css", headers={"If-None-Match": etag})[0], 304, "conditional request")
+
+
+def unix_socket_works(a):
+    cmd = "curl_unix() { php -r '$c=curl_init(\"http://x$argv[1]\");curl_setopt($c,CURLOPT_UNIX_SOCKET_PATH,\"/tmp/oxide.sock\");curl_exec($c);' -- \"$1\"; }; "
+    eq(sh("docker", "exec", a.name, "bash", "-c", cmd + "curl_unix /m"), "method=GET", "request over the Unix socket")
+    eq(sh("docker", "exec", a.name, "stat", "-c", "%a %F", "/tmp/oxide.sock"), "666 socket", "socket mode")
+    # A restart finds the old socket file: it must be replaced
+    sh("docker", "kill", a.name)
+    sh("docker", "start", a.name)
+    for _ in range(50):
+        out = sh("docker", "exec", a.name, "bash", "-c", cmd + "curl_unix /m", check=False)
+        if out == "method=GET":
+            break
+        time.sleep(0.1)
+    eq(out, "method=GET", "after an unclean restart")
+
+
 # --- fiber workers ------------------------------------------------------------------------------
 def fiber_oom_does_not_kill_the_pool(a):
     for _ in range(6):
@@ -398,12 +437,28 @@ def chaos_leaks_nothing(a):
         eq(a.get("/m")[2], b"method=GET", "after chaos")
 
 
+def make_public_tree():
+    pub = f"{TMP}/public"
+    os.makedirs(f"{pub}/css")
+    os.makedirs(f"{pub}/.well-known")
+    files = {"css/app.css": CSS, "x.php": b"SECRET", "x.PHP": b"SECRET", ".env": b"SECRET", "../secret.txt": b"SECRET",
+             "../public2": b"SECRET", "old.txt": b"old", ".well-known/token": b"token"}
+    for name, data in files.items():
+        with open(f"{pub}/{name}", "wb") as f:
+            f.write(data)
+    os.utime(f"{pub}/old.txt", (-86400, -86400))
+    for name, target in {"link.css": "css/app.css", "outside.txt": "../secret.txt", "sibling.txt": "../public2",
+                         "source.txt": "x.php", "env.txt": ".env", "loop": "loop"}.items():
+        os.symlink(target, f"{pub}/{name}")
+
+
 def main():
     os.makedirs(f"{TMP}/public")
     with open(f"{TMP}/public/big.bin", "wb") as f:
         f.write(os.urandom(1 << 20) * 40)
+    make_public_tree()
     subprocess.run(["chmod", "-R", "a+rX", TMP], check=True)
-    pub = (f"{TMP}/public:/var/www/public:ro",)
+    pub = (f"{TMP}:/var/www:ro",)
     sync = {"OXIDE_WORKERS": "4", "OXIDE_REQUEST_TIMEOUT": "3"}
     fiber = {"OXIDE_WORKERS": "2", "OXIDE_REQUEST_TIMEOUT": "2"}
     groups = [
@@ -415,6 +470,9 @@ def main():
           request_ids_are_unique, idle_workers_are_all_woken, exit_ends_only_the_request, sync_oom_is_500_and_recovers]),
         (lambda: App("memory", "sync.php", {**sync, "OXIDE_PUBLIC_DIR": "/var/www/public"}, pub),
          [large_static_file_is_streamed, stream_has_bounded_memory]),
+        (lambda: App("static", "sync.php", {**sync, "OXIDE_PUBLIC_DIR": "/var/www/public"}, pub),
+         [static_files_are_resolved_safely, static_files_ranges_and_encodings]),
+        (lambda: App("unix", "sync.php", {**sync, "OXIDE_UNIX_SOCKET": "/tmp/oxide.sock"}), [unix_socket_works]),
         (lambda: App("chaos", "sync.php", {**sync, "OXIDE_PUBLIC_DIR": "/var/www/public"}, pub), [chaos_leaks_nothing]),
         (lambda: App("fiber", "fiber.php", fiber),
          [fiber_oom_does_not_kill_the_pool, fiber_infinite_loop_times_out, health_reports_dead_workers_and_recovery]),

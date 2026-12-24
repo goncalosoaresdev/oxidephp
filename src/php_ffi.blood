@@ -111,33 +111,7 @@ pub shareable extern service PhpHost {
     fn stop_amqp_consumer(pool_handle: u64) = "oxide_blood_php_stop_amqp_consumer";
     fn amqp_stats(pool_handle: u64, mut out_stats: [u64]) = "oxide_blood_php_amqp_stats";
     fn amqp_redacted_url(pool_handle: u64, mut out_buf: [u8]) -> u64 = "oxide_blood_php_amqp_redacted_url";
-    fn unix_listen(path: [u8], backlog: i32) -> i32 = "oxide_blood_unix_listen";
-    fn unix_unlink(path: [u8]) = "oxide_blood_unix_unlink";
-    fn accept_fd(
-        listen_fd: i32,
-        is_unix: i32,
-        mut out_ip: [u8],
-        mut out_meta: [u64],
-    ) -> i32 = "oxide_blood_accept_fd";
-    fn static_resolve(
-        root: [u8],
-        req_path: [u8],
-        mut out_resolved: [u8],
-        mut out_meta: [u64],
-    ) -> i32 = "oxide_blood_static_resolve";
-    fn static_pread(
-        path: [u8],
-        offset: u64,
-        mut dst: [u8],
-    ) -> i64 = "oxide_blood_static_pread";
-    fn static_open(path: [u8]) -> i32 = "oxide_blood_static_open";
-    fn send_file(sock_fd: i32, file_fd: i32, offset: u64, len: u64) -> i64 = "oxide_blood_send_file";
-    fn compress_buf(
-        enc_flag: i32,
-        src: [u8],
-        mut dst: [u8],
-    ) -> u64 = "oxide_blood_compress_buf";
-    fn process_rss_bytes() -> u64 = "oxide_blood_process_rss_bytes";
+    fn zstd_compress(src: [u8], mut dst: [u8]) -> u64 = "oxide_blood_zstd_compress";
     fn begin_shutdown(pool_handle: u64) = "oxide_blood_php_begin_shutdown";
     fn destroy(pool_handle: u64) = "oxide_blood_php_destroy";
 }

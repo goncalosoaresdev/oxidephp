@@ -139,29 +139,17 @@ pub fn try_build_static_wire(
     date_37: [u8],
     keep_alive: bool,
     is_head: bool,
-) -> Option<StaticReply> needs { PhpHost, std.sys.Fs } {
+) -> Option<StaticReply> needs { PhpHost, std.os.Libc, std.sys.Fs } {
     if public_dir.len() == 0u64 || path_b.len() <= 1u64 {
         return Option.None
     }
-    let root_b: Vec<u8> = std.bytes.of_str(public_dir)
-    let resolved_buf: Vec<u8> = std.Vec.with_capacity_u8(4096u64)
-    std.Vec.resize_u8(mut resolved_buf, 4096u64, 0u8)
-    let meta: Vec<u64> = [0u64, 0u64, 0u64]
-
-    let ok: i32 = PhpHost.static_resolve(
-        root_b.view_of(),
-        path_b,
-        mut resolved_buf.view_of_mut(),
-        mut meta.view_of_mut(),
-    )
-    if ok != 1i32 {
-        return Option.None
+    let sf: StaticFile = match resolve_static(public_dir, path_b) {
+        .Some(f) => f,
+        .None => return Option.None,
     }
-
-    let rlen: u64 = meta[0u64]
-    let fsize: u64 = meta[1u64]
-    let fmtime: u64 = meta[2u64]
-    let resolved_path: str = std.text.from_utf8_lossy(resolved_buf.view_of()[0u64..rlen])
+    let fsize: u64 = sf.size
+    let fmtime: u64 = sf.mtime_secs
+    let resolved_path: str = sf.path
     let ct: str = guess_mime_type(resolved_path.clone())
     let etag: str = "\"${format_hex_u64(fmtime)}-${format_hex_u64(fsize)}\""
 
@@ -195,16 +183,18 @@ pub fn try_build_static_wire(
                 return static_reply(206u16, move w)
             }
             if rlen_req > STATIC_INLINE_MAX_BYTES {
-                let ffd: i32 = PhpHost.static_open(resolved_buf.view_of()[0u64..rlen])
-                if ffd < 0i32 { return Option.None }
+                let ffd: i32 = match open_static(resolved_path.clone()) {
+                    .Some(fd) => fd,
+                    .None => return Option.None,
+                }
                 let empty_v: Vec<u8> = Vec.new()
                 let (w, _, _) = format_wire_response_vec_len(206u16, ct, extra206, empty_v.view_of(), rlen_req, date_37, !keep_alive, true)
                 return Option.Some(StaticReply { status: 206u16, wire: move w, file_fd: ffd, file_off: rstart, file_len: rlen_req })
             }
-            let rbuf: Vec<u8> = std.Vec.with_capacity_u8(rlen_req)
-            std.Vec.resize_u8(mut rbuf, rlen_req, 0u8)
-            let got: i64 = PhpHost.static_pread(resolved_buf.view_of()[0u64..rlen], rstart, mut rbuf.view_of_mut())
-            if got < 0i64 || got.to_u64() != rlen_req { return Option.None }
+            let rbuf: std.bytes.Bytes = match read_static_range(resolved_path.clone(), rstart, rlen_req) {
+                .Some(v) => move v,
+                .None => return Option.None,
+            }
             let (w, _, _) = format_wire_response_vec(206u16, ct, extra206, rbuf.view_of(), date_37, !keep_alive, false)
             return static_reply(206u16, move w)
         }
@@ -225,8 +215,10 @@ pub fn try_build_static_wire(
         && is_compressible_content_type(ct.clone())
         && negotiate_encoding(Option.Some(std.text.from_utf8_lossy(accept_enc_b))) != Encoding.None
     if fsize > STATIC_INLINE_MAX_BYTES && !wants_enc {
-        let ffd: i32 = PhpHost.static_open(resolved_buf.view_of()[0u64..rlen])
-        if ffd < 0i32 { return Option.None }
+        let ffd: i32 = match open_static(resolved_path.clone()) {
+            .Some(fd) => fd,
+            .None => return Option.None,
+        }
         let empty_v: Vec<u8> = Vec.new()
         let (w, _, _) = format_wire_response_vec_len(200u16, ct, base_extra, empty_v.view_of(), fsize, date_37, !keep_alive, true)
         return Option.Some(StaticReply { status: 200u16, wire: move w, file_fd: ffd, file_off: 0u64, file_len: fsize })
@@ -237,25 +229,16 @@ pub fn try_build_static_wire(
 
     if data.len() >= COMPRESS_MIN_BYTES && data.len() <= STATIC_COMPRESS_MAX_BYTES && accept_enc_b.len() > 0u64 && is_compressible_content_type(ct.clone()) {
         let enc: Encoding = negotiate_encoding(Option.Some(std.text.from_utf8_lossy(accept_enc_b)))
-        let enc_flag: i32 = match enc {
-            Encoding.Zstd => 2i32,
-            Encoding.Gzip => 1i32,
-            Encoding.None => 0i32,
+        let packed: Option<Vec<u8>> = match enc {
+            Encoding.Zstd => zstd_if_smaller(data.view_of()),
+            Encoding.Gzip => gzip_if_smaller(data.view_of()),
+            Encoding.None => Option.None,
         }
-        if enc_flag != 0i32 {
-            let ccap: u64 = data.len() + 256u64
-            let cbuf: Vec<u8> = std.Vec.with_capacity_u8(ccap)
-            std.Vec.resize_u8(mut cbuf, ccap, 0u8)
-            let csz: u64 = PhpHost.compress_buf(enc_flag, data.view_of(), mut cbuf.view_of_mut())
-            if csz > 0u64 && csz < data.len() {
-                let ce_hdr: str = if enc_flag == 2i32 {
-                    "${base_extra}content-encoding: zstd\r\nvary: Accept-Encoding\r\n"
-                } else {
-                    "${base_extra}content-encoding: gzip\r\nvary: Accept-Encoding\r\n"
-                }
-                let (w, _, _) = format_wire_response_vec(200u16, ct, ce_hdr, cbuf.view_of()[0u64..csz], date_37, !keep_alive, false)
-                return static_reply(200u16, move w)
-            }
+        if move packed is .Some(body) {
+            let enc_name: str = if enc == Encoding.Zstd { "zstd" } else { "gzip" }
+            let ce_hdr: str = "${base_extra}content-encoding: $enc_name\r\nvary: Accept-Encoding\r\n"
+            let (w, _, _) = format_wire_response_vec(200u16, ct, ce_hdr, body.view_of(), date_37, !keep_alive, false)
+            return static_reply(200u16, move w)
         }
     }
 

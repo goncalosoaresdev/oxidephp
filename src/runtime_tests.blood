@@ -72,3 +72,84 @@ test "byte range and ETag helpers match HTTP semantics" {
     let (k2, _, _) = parse_byte_range("bytes=200-300", 100u64)
     assert k2 == 2u8
 }
+
+test "static path rules reject dot segments, NUL and backslash" {
+    assert static_segments_ok(b"/css/app.css")
+    assert static_segments_ok(b"/.well-known/acme/token")
+    assert static_segments_ok(b"/file..name")
+    assert !static_segments_ok(b"/.env")
+    assert !static_segments_ok(b"/a/../b")
+    assert !static_segments_ok(b"/a/.git/config")
+    assert !static_segments_ok(b"/.well-known")
+    assert !static_segments_ok(b"/.well-known2/x")
+    assert !static_segments_ok(b"/a\\b")
+    assert !static_segments_ok(b"/a\x00b")
+}
+
+test "PHP source is recognised by its last extension only" {
+    assert is_php_source(b"/index.php")
+    assert is_php_source(b"/INDEX.PhP")
+    assert is_php_source(b"/a/b.phtml")
+    assert is_php_source(b"/lib.inc")
+    assert !is_php_source(b"/app.php.js")
+    assert !is_php_source(b"/v1.php/file")
+    assert !is_php_source(b"/readme")
+    assert !is_php_source(b"/")
+}
+
+test "gzip_if_smaller round-trips and skips data that does not shrink" {
+    let text: str = "OxidePHP OxidePHP OxidePHP OxidePHP OxidePHP OxidePHP OxidePHP OxidePHP"
+    match gzip_if_smaller(text) {
+        .Some(gz) => {
+            assert gz.len() < text.len()
+            let back: Vec<u8> = std.compress.gzip.decompress(gz.view_of(), 1024u64)?
+            assert std.bytes.eq(back.view_of(), text)
+        },
+        .None => assert false,
+    }
+    assert gzip_if_smaller(b"abc") is .None
+}
+
+test "resolve_static serves regular files and keeps links inside the root" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let base: str = "/tmp/oxide-static-test"
+        std.sys.Fs.remove_tree(base.clone())?
+        defer { let _ = try { std.sys.Fs.remove_tree(base.clone())? } catch { _ => () } }
+        std.sys.Fs.make_dir_all("$base/public/css")?
+        std.sys.Fs.write("$base/public/css/app.css", std.bytes.of_str("body{}"))?
+        std.sys.Fs.write("$base/public/index.php", std.bytes.of_str("<?php"))?
+        std.sys.Fs.write("$base/public/.env", std.bytes.of_str("KEY=1"))?
+        std.sys.Fs.write("$base/public2", std.bytes.of_str("sibling"))?
+        std.sys.Fs.write("$base/secret.txt", std.bytes.of_str("secret"))?
+        std.sys.Fs.symlink("css/app.css", "$base/public/inside.css")?
+        std.sys.Fs.symlink("../secret.txt", "$base/public/outside.txt")?
+        std.sys.Fs.symlink("../public2", "$base/public/sibling.txt")?
+        std.sys.Fs.symlink("index.php", "$base/public/source.txt")?
+        std.sys.Fs.symlink(".env", "$base/public/env.txt")?
+        let root: str = "$base/public"
+
+        match resolve_static(root, b"/inside.css") {
+            .Some(f) => {
+                assert f.path.ends_with("/public/css/app.css")
+                assert f.size == 6u64
+                assert f.mtime_secs > 0u64
+                match read_static_range(f.path, 1u64, 3u64) {
+                    .Some(b) => assert std.bytes.eq(b.view_of(), b"ody"),
+                    .None => assert false,
+                }
+                // Asking for more than the file holds must fail, not return a short body
+                assert read_static_range(f.path, 4u64, 10u64) is .None
+            },
+            .None => assert false,
+        }
+        for p: str in ["/outside.txt", "/sibling.txt", "/source.txt", "/env.txt", "/index.php", "/.env", "/css", "/css/", "/", "/missing", "/css/app.css/x"] {
+            assert resolve_static(root, p) is .None
+        }
+    }
+}
+
+test "parse_statm_rss_pages reads the second field" {
+    assert parse_statm_rss_pages(b"12345 678 90 1 0 2 0\n") == 678u64
+    assert parse_statm_rss_pages(b"12345") == 0u64
+    assert parse_statm_rss_pages(b"") == 0u64
+}

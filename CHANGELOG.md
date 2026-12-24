@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- The Unix socket, connection accept, `sendfile()`, static file lookup and process memory helpers are now written in Blood instead of C. Behavior is unchanged.
+- Gzip compression of static files and edge cache entries uses Blood's own encoder, which is faster and usually produces smaller output. PHP responses are still compressed with zlib.
+
 ## [0.0.9] - 2026-12-24
 
 ### Added
