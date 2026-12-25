@@ -429,6 +429,21 @@ verify_livewire() {
     fi
 }
 
+# What a request changes in Laravel must be gone for the next one. Run after verify_livewire(), which shows a table.
+verify_left_behind() {
+    local url="http://matrix-test-app:8080" got
+    got="$(docker exec matrix-curl sh -c "for i in 1 2 3 4 5 6 7 8; do curl -sS '${url}/api/laravel/page-number?page=3'; echo; done" | sort | uniq -c | xargs)"
+    if [[ "${got}" != "8 ${url}/api/laravel/page-number?page=3&cursor=" ]]; then
+        echo "ASSERTION FAILED ($1 page number after a Livewire table): ${got}"
+        return 1
+    fi
+    got="$(docker exec matrix-curl sh -c "for i in 1 2 3 4 5 6 7 8; do curl -sS '${url}/api/laravel/callbacks'; echo; done" | sort | uniq -c | xargs)"
+    if [[ ! "${got}" =~ ^8\ ran:pp\ rebound:[0-9]+$ ]]; then
+        echo "ASSERTION FAILED ($1 container callbacks): expected '8 ran:pp rebound:<number>', got '${got}'"
+        return 1
+    fi
+}
+
 # OPcache keeps a view that Laravel compiled after the start, and every worker shows an edit of it
 verify_late_view() {
     local pages="for i in 1 2 3 4 5 6 7 8; do curl -sS http://matrix-test-app:8080/api/laravel/late-view; echo; done" expected got
@@ -471,6 +486,12 @@ verify_laravel_combo() {
     echo "${lcompiled}"
     assert_contains "${lcompiled}" "results are the same" "Laravel ${laravel_ver}/PHP ${php_ver} compiled classes"
 
+    # The AMQP worker gets its messages from the script here. scripts/verify-amqp.sh runs a plain PHP one with RabbitMQ.
+    local lamqp
+    lamqp="$(docker run --rm -v "${ROOT_DIR}/scripts/regressions/amqp-state.php:/tmp/amqp-state.php:ro" --entrypoint php "${laravel_img}" \
+        /tmp/amqp-state.php /app/laravel-amqp-worker.php 2>&1 || true)"
+    assert_contains "${lamqp}" "do not share a login" "Laravel ${laravel_ver}/PHP ${php_ver} AMQP worker"
+
     # Ensure mock upstream is up
     if ! docker ps --format '{{.Names}}' | grep -qx "matrix-mock-upstream"; then
         start_mock_upstream "${runtime_img}"
@@ -510,6 +531,8 @@ verify_laravel_combo() {
 
     verify_after_response "Laravel ${laravel_ver}/PHP ${php_ver} sync"
     verify_livewire "Laravel ${laravel_ver}/PHP ${php_ver} sync"
+    verify_left_behind "Laravel ${laravel_ver}/PHP ${php_ver} sync"
+    assert_contains "$(curl_net -i "http://matrix-test-app:8080/storage/upload.txt")" "accept-ranges: bytes" "Laravel ${laravel_ver}/PHP ${php_ver} file behind storage:link"
     verify_late_view "Laravel ${laravel_ver}/PHP ${php_ver} sync"
 
     assert_no_php_errors matrix-test-app "Laravel ${laravel_ver} / PHP ${php_ver} sync worker"
@@ -545,6 +568,7 @@ verify_laravel_combo() {
 
     verify_after_response "Laravel ${laravel_ver}/PHP ${php_ver} async"
     verify_livewire "Laravel ${laravel_ver}/PHP ${php_ver} async"
+    verify_left_behind "Laravel ${laravel_ver}/PHP ${php_ver} async"
     verify_late_view "Laravel ${laravel_ver}/PHP ${php_ver} async"
 
     assert_no_php_errors matrix-test-app "Laravel ${laravel_ver} / PHP ${php_ver} async worker"

@@ -117,7 +117,7 @@ Route::get('/api/laravel/context', function () {
         }
     }
     // A singleton lives longer than a request, but no other request may use it at the same time
-    $after = [...$read(), app(\App\Providers\Cart::class)->user, \App\Providers\Cart::currentUser(), request('user')];
+    $after = [...$read(), app(\Illuminate\Contracts\Auth\Guard::class)->id(), app(\App\Providers\Cart::class)->user, \App\Providers\Cart::currentUser(), request('user')];
 
     return array_unique($before) === [null] && array_unique($after) === [$user]
         ? 'isolated' : 'leaked: ' . json_encode([$before, $after]);
@@ -148,6 +148,25 @@ Route::get('/api/laravel/late-view', function () {
 
 // Livewire keeps what it knows about the current page in static properties
 Route::get('/api/laravel/livewire', fn () => view('livewire-page'));
+
+// The table on that page changes how Laravel finds the current page number. Later requests must not notice.
+Route::get('/api/laravel/page-number', fn () => \Illuminate\Pagination\Paginator::resolveCurrentPath() . '?page='
+    . \Illuminate\Pagination\Paginator::resolveCurrentPage() . '&cursor='
+    . \Illuminate\Pagination\CursorPaginator::resolveCurrentCursor()?->parameter('id'));
+
+// Callbacks that a request adds to the container (r) must not run for later ones. What a service provider adds
+// is meant for every request (p), also if it does so during a request. Guards add callbacks of their own.
+Route::get('/api/laravel/callbacks', function () {
+    app('late');
+    $ran = \App\Providers\Menu::getFacadeRoot()->ran;
+    \App\Providers\Menu::resolved(function ($menu) { $menu->ran .= 'r'; });
+    app()->beforeResolving(\App\Providers\MenuItems::class, function ($name, $parameters, $app) { $app->make('late')->user .= 'r'; });
+    app()->resolving(function ($service) { $service instanceof \App\Providers\MenuItems && $service->ran .= 'r'; });
+    \Illuminate\Support\Facades\Auth::guard();
+    $guards = count(Closure::bind(fn ($app) => $app->reboundCallbacks['request'], null, \Illuminate\Container\Container::class)(app()));
+
+    return 'ran:' . $ran . app('late')->user . " rebound:$guards";
+});
 EOF
 
 RUN cat <<'EOF' > /src/app/resources/views/livewire-page.blade.php
@@ -180,8 +199,12 @@ class Cart
     public static function currentUser(): ?string { return once(fn () => request('user')); }
 }
 
+class MenuItems { public string $ran = ''; }
+
 class Greeting extends \Livewire\Component
 {
+    use \Livewire\WithPagination;
+
     public string $user = '';
 
     public function render(): string
@@ -189,6 +212,8 @@ class Greeting extends \Livewire\Component
         if (env('UPSTREAM_URL')) {
             \Illuminate\Support\Facades\Http::get(env('UPSTREAM_URL')); // other requests run in the meantime
         }
+
+        \Illuminate\Pagination\Paginator::resolveCurrentPage(); // as paginate() does
 
         return '<p>Hello {{ $user }}. <livewire:signature :user="$user" /></p>';
     }
@@ -201,6 +226,7 @@ class Signature extends \Livewire\Component
     public function render(): string { return '<i>Bye {{ $user }}.</i>'; }
 }
 
+class Menu extends Facade { protected static function getFacadeAccessor() { return MenuItems::class; } }
 class ByAlias extends Facade { protected static function getFacadeAccessor() { return 'tenant'; } }
 class ByClosure extends Facade { protected static function getFacadeAccessor() { return Team::class; } }
 class NotShared extends Facade { protected static function getFacadeAccessor() { return Draft::class; } }
@@ -214,8 +240,11 @@ class AppServiceProvider extends ServiceProvider
         $this->app->scoped(fn (): Team => new Team);
         $this->app->bind(Draft::class);
         $this->app->singleton(Cart::class);
+        $this->app->scoped(MenuItems::class);
         $this->app->singleton('late', function ($app) {
             $app->terminating(fn () => file_put_contents(storage_path('framework/after-response'), 'p', FILE_APPEND));
+            $app->afterResolving(MenuItems::class, function ($menu) { $menu->ran .= 'p'; });
+            Menu::resolved(function ($menu) { $menu->ran .= 'p'; });
 
             return new Draft;
         });
@@ -238,6 +267,7 @@ EOF
 # The cached config has absolute paths, so the app must be in its final directory
 COPY php/compiler /app/compiler
 RUN mkdir -p /var/www && mv /src/app /var/www/laravel && cd /var/www/laravel && php artisan config:cache && php artisan route:cache \
+    && php artisan storage:link && echo 'uploaded file' > storage/app/public/upload.txt \
     && php /app/compiler/compile.php
 
 # Final minimal Laravel image on OxidePHP (Zero Octane, runs as non-root `oxide`)

@@ -307,10 +307,30 @@ final class RuntimeApplicationState
 {
     private const URL_PROPERTIES = ['forcedRoot', 'forceScheme', 'assetRoot'];
 
+    /** Callbacks that the container runs when it creates something */
+    private const CONTAINER_CALLBACKS = [
+        'globalBeforeResolvingCallbacks', 'globalResolvingCallbacks', 'globalAfterResolvingCallbacks',
+        'beforeResolvingCallbacks', 'resolvingCallbacks', 'afterResolvingCallbacks',
+    ];
+
+    /** How to find the current page number and show the links. Livewire replaces these for its own tables. */
+    private const PAGINATION = [
+        \Illuminate\Pagination\AbstractPaginator::class => [
+            'currentPathResolver', 'currentPageResolver', 'queryStringResolver', 'viewFactoryResolver', 'defaultView', 'defaultSimpleView',
+        ],
+        \Illuminate\Pagination\AbstractCursorPaginator::class => ['currentCursorResolver'],
+    ];
+
     /** @var array<string, mixed> */
     private array $config;
 
     private int $terminatingCallbacks;
+
+    /** @var array<string, array<mixed>> */
+    private array $containerCallbacks = [];
+
+    /** @var array<class-string, array<string, mixed>> */
+    private array $pagination = [];
 
     private string $locale;
 
@@ -382,15 +402,31 @@ final class RuntimeApplicationState
             }
         }
 
+        foreach (self::PAGINATION as $class => $properties) {
+            foreach ($properties as $property) {
+                $this->pagination[$class][$property] = self::get(null, $class, $property);
+            }
+        }
+
         // Last, because the lines above can add to them
         $this->config = $app->make('config')->all();
         $this->terminatingCallbacks = count(self::get($app, \Illuminate\Foundation\Application::class, 'terminatingCallbacks'));
+        foreach (self::CONTAINER_CALLBACKS as $property) {
+            $this->containerCallbacks[$property] = self::get($app, \Illuminate\Container\Container::class, $property);
+        }
     }
 
     public function restore(): void
     {
         $app = $this->app;
         $this->dropAfterResponseWork();
+        $this->dropContainerCallbacks();
+        $this->dropGuards();
+        foreach ($this->pagination as $class => $properties) {
+            foreach ($properties as $property => $value) {
+                self::set(null, $class, $property, $value);
+            }
+        }
 
         // Before the config, which these change too
         if ($app->getLocale() !== $this->locale) {
@@ -446,24 +482,91 @@ final class RuntimeApplicationState
 
     /**
      * dispatchAfterResponse() and terminating() add to a list that Laravel runs after each response and never
-     * clears. Drop what a request added, or it would run again after every later one. What a service provider
-     * registers is meant for all requests. That can happen during a request too: the view services do it when
-     * they are first used.
+     * clears. Drop what a request added, or it would run again after every later one.
      */
     private function dropAfterResponseWork(): void
     {
         $all = self::get($this->app, \Illuminate\Foundation\Application::class, 'terminatingCallbacks');
-        $keep = array_slice($all, 0, $this->terminatingCallbacks);
-        foreach (array_slice($all, $this->terminatingCallbacks) as $callback) {
-            $owner = $callback instanceof \Closure
-                ? (new \ReflectionFunction($callback))->getClosureScopeClass()?->name
-                : (is_array($callback) ? $callback[0] : null);
+        $keep = self::withoutCallbacksOfRequest($all, $this->terminatingCallbacks);
+        $this->terminatingCallbacks = count($keep);
+        self::set($this->app, \Illuminate\Foundation\Application::class, 'terminatingCallbacks', $keep);
+    }
+
+    /**
+     * The same for `resolving()`, `afterResolving()` and the `resolved()` method of facades. Admin panels use these
+     * on every page to add their colors, icons and page parts, which would also show up on other pages.
+     */
+    private function dropContainerCallbacks(): void
+    {
+        foreach ($this->containerCallbacks as $property => $known) {
+            $all = self::get($this->app, \Illuminate\Container\Container::class, $property);
+            if ($all === $known) {
+                continue;
+            }
+            if (str_starts_with($property, 'global')) {
+                $all = self::withoutCallbacksOfRequest($all, count($known));
+            } else {
+                foreach ($all as $service => $callbacks) {
+                    $all[$service] = self::withoutCallbacksOfRequest($callbacks, count($known[$service] ?? []));
+                }
+            }
+            $this->containerCallbacks[$property] = $all;
+            self::set($this->app, \Illuminate\Container\Container::class, $property, $all);
+        }
+    }
+
+    /**
+     * The worker forgets the guards after each request, so that nobody stays logged in. Two more places keep them,
+     * with their user: the instance behind the `Guard` contract, and callbacks that give each guard the new request.
+     */
+    private function dropGuards(): void
+    {
+        $this->app->forgetInstance('auth.driver');
+        $callbacks = self::get($this->app, \Illuminate\Container\Container::class, 'reboundCallbacks');
+        $callbacks['request'] = array_values(array_filter($callbacks['request'] ?? [], static function (\Closure $callback): bool {
+            $target = (new \ReflectionFunction($callback))->getStaticVariables()['target'] ?? null;
+
+            return !$target instanceof \Illuminate\Contracts\Auth\Guard;
+        }));
+        self::set($this->app, \Illuminate\Container\Container::class, 'reboundCallbacks', $callbacks);
+    }
+
+    /**
+     * Drops what was added after the first `$known` callbacks. What a service provider adds is meant for all
+     * requests, so that stays. It can happen during a request too: the view services do it when they are first used.
+     *
+     * @param array<mixed> $callbacks
+     * @return array<mixed>
+     */
+    private static function withoutCallbacksOfRequest(array $callbacks, int $known): array
+    {
+        if (count($callbacks) === $known) {
+            return $callbacks;
+        }
+        $keep = array_slice($callbacks, 0, $known);
+        foreach (array_slice($callbacks, $known) as $callback) {
+            $owner = self::owner($callback);
             if ($owner !== null && is_subclass_of($owner, \Illuminate\Support\ServiceProvider::class)) {
                 $keep[] = $callback;
             }
         }
-        $this->terminatingCallbacks = count($keep);
-        self::set($this->app, \Illuminate\Foundation\Application::class, 'terminatingCallbacks', $keep);
+
+        return $keep;
+    }
+
+    /** The class whose code created the callback */
+    private static function owner(mixed $callback): object|string|null
+    {
+        if (!$callback instanceof \Closure) {
+            return is_array($callback) ? $callback[0] : null;
+        }
+        $function = new \ReflectionFunction($callback);
+        $class = $function->getClosureScopeClass()?->name;
+
+        // The resolved() method of facades puts the callback inside one of its own
+        return $class === \Illuminate\Support\Facades\Facade::class
+            ? self::owner($function->getStaticVariables()['callback'] ?? null)
+            : $class;
     }
 
     /** @return array<string, \Illuminate\Cache\ArrayStore> */
@@ -491,15 +594,20 @@ final class RuntimeApplicationState
             : [];
     }
 
-    private static function get(object $object, string $class, string $property): mixed
+    /** Without an object, the property is a static one */
+    private static function get(?object $object, string $class, string $property): mixed
     {
-        return \Closure::bind(static fn () => $object->{$property}, null, $class)();
+        return \Closure::bind(static fn () => $object === null ? self::$$property : $object->{$property}, null, $class)();
     }
 
-    private static function set(object $object, string $class, string $property, mixed $value): void
+    private static function set(?object $object, string $class, string $property, mixed $value): void
     {
         \Closure::bind(static function () use ($object, $property, $value): void {
-            $object->{$property} = $value;
+            if ($object === null) {
+                self::$$property = $value;
+            } else {
+                $object->{$property} = $value;
+            }
         }, null, $class)();
     }
 
@@ -552,7 +660,7 @@ final class RuntimeSandboxSwitch
             'globalScopes', 'ignoreOnTouch', 'ignoreTimestampsOn', 'isBroadcasting', 'unguarded',
         ],
         \Illuminate\Pagination\AbstractPaginator::class => [
-            'currentPathResolver', 'currentPageResolver', 'queryStringResolver', 'viewFactoryResolver',
+            'currentPathResolver', 'currentPageResolver', 'queryStringResolver', 'viewFactoryResolver', 'defaultView', 'defaultSimpleView',
         ],
         \Illuminate\Pagination\AbstractCursorPaginator::class => ['currentCursorResolver'],
         \Illuminate\Support\Number::class => ['locale', 'currency'],

@@ -7,6 +7,7 @@ OxidePHP handles static assets, response compression, and L1 edge caching inside
 Set `OXIDE_PUBLIC_DIR` to serve static files directly (for example `/var/www/app/public`):
 
 - **Path safety**: Resolves paths with `realpath` containment, blocks directory traversal, dotfiles (except `/.well-known/`), symlinks escaping the root, and `.php` files.
+- **Laravel's storage link**: `php artisan storage:link` works, also with a `storage` directory outside of the public one. Only the link named `storage` is followed; dotfiles, `.php` files and links that leave that directory are blocked there too. Links with other names, such as more entries of `links` in `config/filesystems.php`, are blocked if they lead out of the public directory.
 - **Conditional requests**: Generates `ETag` headers and handles `If-None-Match` with `304 Not Modified`.
 - **Byte ranges**: Supports single HTTP `Range` requests (`206 Partial Content` and `416 Range Not Satisfiable`).
 - **Compression**: Compresses text, JS, JSON, SVG, and XML on the fly using `zstd` (preferred) or `gzip` based on `Accept-Encoding`.
@@ -21,13 +22,16 @@ OxidePHP includes an in-memory, shard-local HTTP response cache that serves pre-
 
 ### Enabling the Cache
 
-There are two ways responses enter the cache:
+Set `OXIDE_CACHE_PREFIXES` to a comma-separated list of `GET` path prefixes (for example `/api/public,/catalog`). Only these paths are cached. A `Cache-Control` header alone does not put any other response into the cache.
 
-1. **Prefix caching**: Set `OXIDE_CACHE_PREFIXES` to a comma-separated list of `GET` path prefixes (for example `/api/public,/catalog`). Cached entries expire after `OXIDE_CACHE_TTL` seconds.
-   - Note: The Docker image sets `OXIDE_CACHE_PREFIXES=/api/cached` and `OXIDE_CACHE_TTL=30` by default. Set `OXIDE_CACHE_PREFIXES=""` to disable prefix caching.
-2. **Standard `Cache-Control` headers**: Responses returning `Cache-Control: public, max-age=N` are cached for `N` seconds. `s-maxage=N` takes precedence over `max-age`.
+For these paths, the response decides how long it stays:
 
-Cached responses include `X-Oxide-Cache: HIT` or `X-Oxide-Cache: MISS`.
+- `Cache-Control: max-age=N` keeps it for `N` seconds. `s-maxage=N` takes precedence over `max-age`.
+- Without either, it stays for `OXIDE_CACHE_TTL` seconds.
+
+The Docker image sets `OXIDE_CACHE_PREFIXES=/api/cached` and `OXIDE_CACHE_TTL=30`. Set `OXIDE_CACHE_PREFIXES=""` or `OXIDE_CACHE_TTL=0` to turn the cache off.
+
+Responses from the cache include `X-Oxide-Cache: HIT`, and responses that were not in it yet `X-Oxide-Cache: MISS`.
 
 ### Cache Safety Rules
 
