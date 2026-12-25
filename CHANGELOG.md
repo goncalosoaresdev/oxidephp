@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.11] - 2026-12-25
+
 ### Security
 - **Laravel async worker: concurrent requests no longer share login, session, database connection or singletons.** While one request waited for I/O, another could run as its user. Every concurrent request now has an application of its own. Only `laravel-async-worker.php` was affected.
 - **Laravel: the default guard no longer carries over to the next request.** After a request passed `auth:admin`, for example, the plain `auth` middleware also checked the `admin` guard for later requests of the same worker. Customers appeared logged out, and an admin could open customer pages under the admin's own ID. This affects apps with more than one guard, on both Laravel HTTP workers.
@@ -16,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A `Range` header with a very large number no longer stops the server.** Any client could send one for a static file. The same applied to a very large `max-age` from the application, and to `X-Forwarded-For` from a trusted proxy.
 - **Edge cache: a response for a logged-in user is no longer stored when `Authorization` or `Cookie` is the only header of the request.** The next visitor could get that response. This needs a path in `OXIDE_CACHE_PREFIXES` and an HTTP/1.0 request without `Host`.
 - **Clients can no longer choose their IP by sending their own `X-Forwarded-For` header** when the trusted proxy adds a second header line instead of extending the first. Only the first line was read.
+- **Uploads can no longer fill the disk.** With more than 64 files in one request, the rest stayed in `/tmp` forever.
+- **Async HTTP client: only `http` and `https` addresses work, also after a redirect.** Before, an address chosen by a user could read local files with `file://`. Request headers with a line break are left out, and the size of response headers is limited.
+- The binaries are built with stack protection and other hardening flags, and the Docker build checks the compiler that it downloads.
 - Laravel: a header such as `X_Real_IP` or `X_Forwarded_For` can no longer replace the one that a proxy sets with dashes.
 
 ### Added
