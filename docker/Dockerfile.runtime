@@ -6,6 +6,8 @@ ARG ENABLE_PGO=1
 ARG TARGET_CPU=
 ARG PHPREDIS_VERSION=
 ARG BLOOD_VERSION=0.0.22
+ARG BLOOD_SHA256_AMD64=f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
+ARG BLOOD_SHA256_ARM64=2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468
 
 # Stage 0: Grab official PHP ZTS source tarball (supports PHP 8.2, 8.3, 8.4, 8.5, 8.6)
 FROM php:${PHP_VERSION}-zts-${DEBIAN_SUITE} AS php-src
@@ -100,7 +102,8 @@ RUN mkdir -p /usr/src/php \
         --with-mysqli=mysqlnd \
         --disable-cgi \
         --disable-phpdbg \
-        CFLAGS="-O3 ${PLT_CFLAG} -fno-omit-frame-pointer ${ARCH_CFLAG}" \
+        CFLAGS="-O3 ${PLT_CFLAG} -fno-omit-frame-pointer -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 ${ARCH_CFLAG}" \
+        LDFLAGS="-Wl,-z,relro,-z,now -Wl,-z,noexecstack" \
     && if [ "${ENABLE_PGO}" = "1" ]; then \
         make -j"$(nproc)" prof-gen \
         && ./sapi/cli/php -d opcache.enable_cli=1 Zend/bench.php >/dev/null \
@@ -114,8 +117,9 @@ RUN mkdir -p /usr/src/php \
     && mkdir -p /usr/local/lib/php/extensions \
     && ldconfig \
     && : "Relink the CLI against libphp.so: it otherwise contains a second 20 MB copy of the engine" \
-    && cc -O2 $(/usr/local/bin/php-config --includes) -o /usr/local/bin/php /tmp/php-cli-shared.c sapi/cli/*.o \
-        -L/usr/local/lib -lphp -Wl,-rpath,/usr/local/lib -Wl,--wrap=php_tsrm_startup \
+    && cc -O2 -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 \
+        $(/usr/local/bin/php-config --includes) -o /usr/local/bin/php /tmp/php-cli-shared.c sapi/cli/*.o \
+        -L/usr/local/lib -lphp -Wl,-rpath,/usr/local/lib -Wl,--wrap=php_tsrm_startup -Wl,-z,relro,-z,now -Wl,-z,noexecstack \
     && php -r 'exit(PHP_ZTS && PHP_SAPI === "cli" ? 0 : 1);' \
     && rm -rf /usr/src/php /usr/src/php.tar.xz /tmp/pgo-train.php /tmp/php-cli-shared.c
 
@@ -136,25 +140,77 @@ RUN REDIS_VER="${PHPREDIS_VERSION}" \
     && if [ -n "${TARGET_CPU}" ]; then ARCH_CFLAG="-march=${TARGET_CPU}"; fi \
     && PLT_CFLAG="" \
     && if [ "$(uname -m)" = "x86_64" ]; then PLT_CFLAG="-fno-plt"; fi \
-    && CFLAGS="-O3 ${PLT_CFLAG} ${ARCH_CFLAG}" ./configure --with-php-config=/usr/local/bin/php-config --enable-redis \
-    && make -j"$(nproc)" \
+    && CFLAGS="-O3 ${PLT_CFLAG} -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 ${ARCH_CFLAG}" \
+        LDFLAGS="-Wl,-z,relro,-z,now -Wl,-z,noexecstack" \
+        ./configure --with-php-config=/usr/local/bin/php-config --enable-redis \
+    && make -j"$(nproc)" EXTRA_LDFLAGS="-Wl,-z,relro,-z,now -Wl,-z,noexecstack" \
     && make install \
     && ldconfig \
     && rm -rf /usr/src/phpredis /tmp/redis.tgz
 
 # Layer 3: Install pinned Blood toolchain & fetch package dependencies (cached independently of PHP & source edits)
 ARG BLOOD_VERSION
+ARG BLOOD_SHA256_AMD64
+ARG BLOOD_SHA256_ARM64
 ENV BLOOD_HOME=/opt/blood
 ENV PATH="/opt/blood/bin:${PATH}"
 
-RUN curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh \
-    && sh install.sh --version "${BLOOD_VERSION}" --root /opt/blood \
-    && rm -f install.sh \
-    && blood --version
+RUN set -eu; \
+    case "$(uname -m)" in \
+        x86_64)  BLOOD_ARCH="linux-x86_64"; BLOOD_SHA256="${BLOOD_SHA256_AMD64}" ;; \
+        aarch64) BLOOD_ARCH="linux-arm64";  BLOOD_SHA256="${BLOOD_SHA256_ARM64}" ;; \
+        *) echo "Unsupported architecture: $(uname -m)" >&2; exit 1 ;; \
+    esac; \
+    BLOOD_ARCHIVE="blood-${BLOOD_VERSION}-${BLOOD_ARCH}.tar.gz"; \
+    curl --proto '=https' --tlsv1.2 -fsSL \
+        "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${BLOOD_ARCHIVE}" \
+        -o "/tmp/${BLOOD_ARCHIVE}"; \
+    printf '%s  %s\n' "${BLOOD_SHA256}" "/tmp/${BLOOD_ARCHIVE}" | sha256sum -c -; \
+    mkdir -p "/opt/blood/toolchains/v${BLOOD_VERSION}" /opt/blood/bin; \
+    tar -xzf "/tmp/${BLOOD_ARCHIVE}" -C "/opt/blood/toolchains/v${BLOOD_VERSION}"; \
+    chmod +x "/opt/blood/toolchains/v${BLOOD_VERSION}/blood"; \
+    printf 'anomalyco/blood\n' > "/opt/blood/toolchains/v${BLOOD_VERSION}/.source-repo"; \
+    printf '%s\n' "${BLOOD_SHA256}" > "/opt/blood/toolchains/v${BLOOD_VERSION}/.archive-sha256"; \
+    ln -sfn "toolchains/v${BLOOD_VERSION}" /opt/blood/default; \
+    ln -sfn "../default/blood" /opt/blood/bin/blood; \
+    if [ -f "/opt/blood/toolchains/v${BLOOD_VERSION}/blood-dev" ]; then \
+        chmod +x "/opt/blood/toolchains/v${BLOOD_VERSION}/blood-dev"; \
+        ln -sfn "../default/blood-dev" /opt/blood/bin/blood-dev; \
+    fi; \
+    rm -f "/tmp/${BLOOD_ARCHIVE}"; \
+    blood --version
 
 WORKDIR /build
 COPY package.blood package.lock ./
 RUN blood pkg fetch
+
+# Blood's package.blood allowlist accepts macro flags (-D_FORTIFY_SOURCE=2) but rejects
+# -fstack-protector-strong; wrap clang via BLOOD_CC so C FFI objects are compiled with
+# stack protection and linked with Full RELRO + non-executable stack. Keep the `clang-`
+# basename so Blood detects clang and preserves ld.lld + full LTO.
+RUN printf '%s\n' \
+        '#!/bin/sh' \
+        'is_compile=0' \
+        'is_link_rsp=0' \
+        'for arg in "$@"; do' \
+        '    case "$arg" in' \
+        '        -c) is_compile=1 ;;' \
+        '        @*.rsp) is_link_rsp=1 ;;' \
+        '    esac' \
+        'done' \
+        'if [ "$is_compile" = "1" ]; then' \
+        '    for arg in "$@"; do' \
+        '        case "$arg" in' \
+        '            *.c) exec /usr/bin/clang-19 -fstack-protector-strong "$@" ;;' \
+        '        esac' \
+        '    done' \
+        'elif [ "$is_link_rsp" = "1" ]; then' \
+        '    exec /usr/bin/clang-19 "$@" -Wl,-z,relro,-z,now -Wl,-z,noexecstack' \
+        'fi' \
+        'exec /usr/bin/clang-19 "$@"' \
+    > /usr/local/bin/clang-hardened \
+    && chmod 0755 /usr/local/bin/clang-hardened
+ENV BLOOD_CC=/usr/local/bin/clang-hardened
 # END OF TOOLCHAIN: scripts/ci-toolchain-key.sh hashes this file up to here. CI caches this stage under
 # that hash, so edits below this line never recompile PHP.
 
@@ -199,7 +255,8 @@ RUN set -eu; \
     strip --strip-unneeded /usr/local/bin/php /usr/local/lib/libphp.so* /usr/local/lib/php/extensions/*/*.so 2>/dev/null || true
 
 # oxide_amqp_publish() for the php CLI: artisan commands, the scheduler and the outbox sender
-RUN cc -shared -fPIC -O2 -s -Wall -fvisibility=hidden -Wl,-Bsymbolic $(/usr/local/bin/php-config --includes) -Icsrc \
+RUN cc -shared -fPIC -O2 -s -Wall -fvisibility=hidden -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 \
+        -Wl,-Bsymbolic -Wl,-z,relro,-z,now -Wl,-z,noexecstack $(/usr/local/bin/php-config --includes) -Icsrc \
         csrc/cli/oxide_cli.c csrc/amqp_host.c csrc/oxide_log.c -lrabbitmq -lpthread \
         -o "$(/usr/local/bin/php-config --extension-dir)/oxide_cli.so" \
     && php -d extension=oxide_cli.so -r 'exit(function_exists("oxide_amqp_publish") ? 0 : 1);'
