@@ -79,11 +79,25 @@ Route::get('/api/laravel/context', function () {
         \Illuminate\Support\Facades\Auth::id(),
         session('user'),
         \Illuminate\Support\Facades\DB::transactionLevel() > 0 ? $user : null,
+        \Illuminate\Support\Facades\Auth::getDefaultDriver() === 'web' ? null : $user,
+        config('services.tenant'),
+        \Illuminate\Support\Facades\URL::getDefaultParameters()['tenant'] ?? null,
+        \Illuminate\Support\Facades\View::shared('tenant'),
+        \Illuminate\Support\Facades\Cache::store('array')->get('tenant'),
+        \Illuminate\Support\Number::defaultCurrency() === 'USD' ? null : $user,
+        date_default_timezone_get() === 'UTC' ? null : $user,
         ...array_map(fn ($f) => $f::getFacadeRoot()->user, $facades),
     ];
 
     $before = $read();
     \Illuminate\Support\Facades\Context::add('user', $user);
+    config(['services.tenant' => $user, 'auth.guards.other' => ['driver' => 'session', 'provider' => 'users']]);
+    \Illuminate\Support\Facades\Auth::shouldUse('other'); // the `auth:other` middleware does this
+    \Illuminate\Support\Facades\URL::defaults(['tenant' => $user]);
+    \Illuminate\Support\Facades\View::share('tenant', $user);
+    \Illuminate\Support\Facades\Cache::store('array')->put('tenant', $user);
+    \Illuminate\Support\Number::useCurrency('EUR');
+    date_default_timezone_set('Asia/Tokyo');
     \Illuminate\Support\Facades\Auth::setUser(new \Illuminate\Auth\GenericUser(['id' => $user]));
     session(['user' => $user]);
     \Illuminate\Support\Facades\DB::beginTransaction(); // left open: the worker must roll it back
@@ -97,7 +111,7 @@ Route::get('/api/laravel/context', function () {
     // A singleton lives longer than a request, but no other request may use it at the same time
     $after = [...$read(), app(\App\Providers\Cart::class)->user, \App\Providers\Cart::currentUser(), request('user')];
 
-    return $before === array_fill(0, 7, null) && $after === array_fill(0, 10, $user)
+    return array_unique($before) === [null] && array_unique($after) === [$user]
         ? 'isolated' : 'leaked: ' . json_encode([$before, $after]);
 });
 

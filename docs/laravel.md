@@ -42,15 +42,23 @@ OXIDE_SYNC_SUPERGLOBALS=true
 Because the Laravel container stays in memory between requests, OxidePHP automatically flushes per-request state in a `finally` block after every response is sent:
 
 - Scoped container instances (`forgetScopedInstances()`)
-- Auth guards (`forgetGuards()`)
+- Auth guards (`forgetGuards()`), and the default guard, which `auth:admin` or `auth:api` middleware changes
+- Everything that a request changes with `config([...])`
 - Session driver data and IDs (only for drivers already instantiated, keeping stateless APIs fast)
 - Queued cookies (`flushQueuedCookies()`)
-- View shared state (`flushState()`)
+- View state (`flushState()`) and data from `View::share()`
+- `URL::defaults()`, `URL::forceRootUrl()`, `URL::forceScheme()` and Vite settings such as the CSP nonce
+- `array` cache stores
 - Uncommitted database transactions (rolled back automatically)
-- Application locale (restored to the boot-time default)
+- Query log, query durations (`DB::whenQueryingForLongerThan()`) and `sticky` reads from the primary database
+- Application locale, date and number formats, and `date_default_timezone_set()`
 - Values remembered with `once()`
 - Log context (`Log::withContext()` and `Log::shareContext()`)
 - Work for after the response (`dispatchAfterResponse()` and `app()->terminating()`), once it has run. To run something after every request, register it in a service provider.
+
+Settings return to what they were when the application had booted, so make changes that are meant for every request in a service provider. Deferred service providers of packages, which Laravel normally loads when they are first needed, load at startup for the same reason.
+
+These stay until the worker restarts: other PHP settings (`ini_set()`, `putenv()`), static properties, and event listeners that a request registers.
 
 The HTTP response is flushed to the client before `$kernel->terminate()` and state resets run, so cleanup does not add to response latency.
 
