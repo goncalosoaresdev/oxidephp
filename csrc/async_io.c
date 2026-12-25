@@ -244,7 +244,7 @@ static size_t curl_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata
     size_t n = size * nmemb;
     if (n == 0) return 0;
     OxideIoCompletion *c = t->comp;
-    if (c->body_len + n > OXIDE_MAX_ASYNC_HTTP_BYTES) {
+    if (n > OXIDE_MAX_ASYNC_HTTP_BYTES - c->body_len) {
         t->body_overflow = 1;
         return 0;
     }
@@ -268,8 +268,17 @@ static size_t curl_header_cb(char *buf, size_t size, size_t nitems, void *userda
     size_t len = n;
     while (len > 0 && (buf[len - 1] == '\r' || buf[len - 1] == '\n')) len--;
     if (len == 0) return n;
+
+    OxideIoCompletion *c = t->comp;
+    if (len >= 6 && strncasecmp(buf, "HTTP/", 5) == 0 && buf[5] >= '0' && buf[5] <= '9') {
+        /* New status line (e.g. final response after interim 1xx): discard prior header block */
+        c->http_headers_len = 0;
+        c->hdr_arena_len = 0;
+        return n;
+    }
+
     const char *colon = (const char *)memchr(buf, ':', len);
-    if (!colon) return n; /* status line */
+    if (!colon) return n;
 
     size_t nlen = (size_t)(colon - buf);
     while (nlen > 0 && (buf[nlen - 1] == ' ' || buf[nlen - 1] == '\t')) nlen--;
@@ -278,11 +287,18 @@ static size_t curl_header_cb(char *buf, size_t size, size_t nitems, void *userda
     while (vlen > 0 && (val[0] == ' ' || val[0] == '\t')) { val++; vlen--; }
     if (nlen == 0) return n;
 
-    OxideIoCompletion *c = t->comp;
+    if (c->http_headers_len >= OXIDE_MAX_ASYNC_HTTP_HEADERS) return n;
+    if (nlen > OXIDE_MAX_ASYNC_HTTP_HEADER_BYTES || vlen > OXIDE_MAX_ASYNC_HTTP_HEADER_BYTES) return n;
     size_t need = nlen + 1 + vlen + 1;
+    if (need > OXIDE_MAX_ASYNC_HTTP_HEADER_BYTES ||
+        c->hdr_arena_len > OXIDE_MAX_ASYNC_HTTP_HEADER_BYTES - need) {
+        return n;
+    }
+
     if (c->hdr_arena_len + need > c->hdr_arena_cap) {
         size_t ncap = c->hdr_arena_cap ? c->hdr_arena_cap * 2 : 2048;
         while (ncap < c->hdr_arena_len + need) ncap *= 2;
+        if (ncap > OXIDE_MAX_ASYNC_HTTP_HEADER_BYTES) ncap = OXIDE_MAX_ASYNC_HTTP_HEADER_BYTES;
         char *old_base = c->hdr_arena;
         char *na = (char *)realloc(c->hdr_arena, ncap);
         if (!na) return n;
@@ -298,6 +314,7 @@ static size_t curl_header_cb(char *buf, size_t size, size_t nitems, void *userda
     }
     if (c->http_headers_len == c->http_headers_cap) {
         size_t ncap = c->http_headers_cap ? c->http_headers_cap * 2 : 16;
+        if (ncap > OXIDE_MAX_ASYNC_HTTP_HEADERS) ncap = OXIDE_MAX_ASYNC_HTTP_HEADERS;
         RuntimeHeader *nh = (RuntimeHeader *)realloc(c->http_headers, ncap * sizeof(RuntimeHeader));
         if (!nh) return n;
         c->http_headers = nh;
@@ -376,6 +393,13 @@ static void start_http_task(OxideAsyncIoEngine *eng, HttpTask *t) {
     curl_easy_setopt(easy, CURLOPT_URL, t->url);
     curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 0L);
+#if LIBCURL_VERSION_NUM >= 0x075500
+    curl_easy_setopt(easy, CURLOPT_PROTOCOLS_STR, "http,https");
+    curl_easy_setopt(easy, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+#else
+    curl_easy_setopt(easy, CURLOPT_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+    curl_easy_setopt(easy, CURLOPT_REDIR_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+#endif
     curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT, 10L);
     curl_easy_setopt(easy, CURLOPT_TIMEOUT, 30L);
     curl_easy_setopt(easy, CURLOPT_TCP_NODELAY, 1L);
@@ -912,6 +936,12 @@ static void *redis_worker_main(void *arg) {
         pthread_mutex_unlock(&eng->redis_q_mu);
 
         OxideIoCompletion *c = comp_new(t->op_id, RUNTIME_IO_KIND_REDIS);
+        if (!c) {
+            free(t->url);
+            free(t->encoded_cmd);
+            free(t);
+            continue;
+        }
         char err[256] = {0};
         RedisUrlPool *pool = get_redis_pool(eng, t->url, err, sizeof(err));
         if (!pool) {
@@ -1141,6 +1171,13 @@ int oxide_async_io_submit_sleep(
     return 1;
 }
 
+static int has_crlf_or_nul(const char *s, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] == '\r' || s[i] == '\n' || s[i] == '\0') return 1;
+    }
+    return 0;
+}
+
 int oxide_async_io_submit_http(
     OxideAsyncIoEngine *eng,
     void *worker_ctx,
@@ -1166,7 +1203,7 @@ int oxide_async_io_submit_http(
     t->url = (char *)malloc(url_len + 1);
     if (!t->comp || !t->method || !t->url) {
         oxide_io_completion_free(t->comp);
-        free(t->method); free(t->url); free(t);
+        http_task_free(t);
         return 0;
     }
     if (method && method_len) memcpy(t->method, method, method_len);
@@ -1176,11 +1213,23 @@ int oxide_async_io_submit_http(
 
     for (size_t i = 0; i < headers_len; i++) {
         if (!headers[i].name || headers[i].name_len == 0) continue;
+        if (headers[i].value_len > 0 && !headers[i].value) continue;
+        if (has_crlf_or_nul(headers[i].name, headers[i].name_len)) continue;
+        if (headers[i].value_len > 0 && has_crlf_or_nul(headers[i].value, headers[i].value_len)) continue;
         if (headers[i].name_len == 4 && strncasecmp(headers[i].name, "host", 4) == 0) continue;
         if (headers[i].name_len == 14 && strncasecmp(headers[i].name, "content-length", 14) == 0) continue;
+        if (headers[i].name_len > SIZE_MAX - 3 || headers[i].value_len > SIZE_MAX - 3 - headers[i].name_len) {
+            oxide_io_completion_free(t->comp);
+            http_task_free(t);
+            return 0;
+        }
         size_t line_len = headers[i].name_len + 2 + headers[i].value_len;
         char *line = (char *)malloc(line_len + 1);
-        if (!line) continue;
+        if (!line) {
+            oxide_io_completion_free(t->comp);
+            http_task_free(t);
+            return 0;
+        }
         memcpy(line, headers[i].name, headers[i].name_len);
         line[headers[i].name_len] = ':';
         line[headers[i].name_len + 1] = ' ';
@@ -1188,16 +1237,21 @@ int oxide_async_io_submit_http(
             memcpy(line + headers[i].name_len + 2, headers[i].value, headers[i].value_len);
         }
         line[line_len] = '\0';
-        t->req_headers = curl_slist_append(t->req_headers, line);
+        struct curl_slist *next_hdrs = curl_slist_append(t->req_headers, line);
         free(line);
+        if (!next_hdrs) {
+            oxide_io_completion_free(t->comp);
+            http_task_free(t);
+            return 0;
+        }
+        t->req_headers = next_hdrs;
     }
 
     if (body && body_len > 0) {
         t->req_body = (uint8_t *)malloc(body_len);
         if (!t->req_body) {
             oxide_io_completion_free(t->comp);
-            if (t->req_headers) curl_slist_free_all(t->req_headers);
-            free(t->method); free(t->url); free(t);
+            http_task_free(t);
             return 0;
         }
         memcpy(t->req_body, body, body_len);

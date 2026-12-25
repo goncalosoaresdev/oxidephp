@@ -10,6 +10,13 @@ $h = static function (int $id, array $r): void {
         Fiber::suspend(oxide_submit_sleep((int) $q['ms']));
         error_log('woke ' . $q['tag']);
     }
+    if ($r['path'] === '/http') {
+        parse_str($r['query'] ?? '', $q);
+        $op = oxide_submit_http('GET', $q['url'] ?? '');
+        $res = $op ? Fiber::suspend($op) : ['ok' => false, 'error' => 'rejected'];
+        oxide_finish_request($id, 200, ['content-type' => 'application/json'], json_encode($res));
+        return;
+    }
     oxide_finish_request($id, 200, ['content-type' => 'text/plain'], 'ok');
 };
 $waiting = [];
@@ -17,7 +24,7 @@ while (($e = oxide_poll_event(count($waiting), 64)) !== null) {
     if ($e['type'] !== 'request') {
         $f = $waiting[$e['op_id']] ?? null;
         unset($waiting[$e['op_id']]);
-        $f?->resume();
+        $f?->resume($e);
         continue;
     }
     $f = new Fiber($h);
