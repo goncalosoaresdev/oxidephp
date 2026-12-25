@@ -73,8 +73,11 @@ final class Archive
         $in = @fopen($source, 'rb') ?: fail("cannot read {$source}");
         $stat = fstat($in);
         $this->entry('f', $path, $stat['size'], ($stat['mode'] & 0111) !== 0, $stat['mtime']);
-        if (stream_copy_to_stream($in, $this->stream) !== $stat['size']) {
-            fail("cannot pack {$source}");
+        // Not stream_copy_to_stream(): PHP 8.6 stops after 64 KB when it copies to a pipe
+        for ($left = $stat['size']; $left > 0; $left -= strlen($data)) {
+            $data = (string) fread($in, min($left, 1 << 18));
+            $data !== '' || fail("cannot pack {$source}");
+            $this->write($data);
         }
         fclose($in);
         $this->files++;
