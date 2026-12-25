@@ -113,9 +113,6 @@ const REUSE_STATEMENTS = <<<'PHP'
     {
         return $this->run($query, $bindings, function ($query, $bindings) use ($useReadPdo, $fetchUsing) {
             $pdo = $this->getPdoForSelect($useReadPdo);
-            if ($pdo->inTransaction()) { // where the second attempt below is not possible
-                return $this->oxideFetch($pdo->prepare($query), $bindings, $fetchUsing);
-            }
             $id = spl_object_id($pdo);
             if (($this->oxideStatements[$id][0] ?? null) !== $pdo) {
                 $this->oxideStatements[$id] = [$pdo, []];
@@ -123,8 +120,21 @@ const REUSE_STATEMENTS = <<<'PHP'
             $statements = &$this->oxideStatements[$id][1];
             $key = count($bindings) . ' ' . $query; // a statement remembers its values, so a missing one would go unnoticed
             $known = $statements[$key] ?? null;
-            unset($statements[$key]); // it goes to the end of the list below, unless it fails
 
+            // Many queries never come back, because they contain ids. A statement also keeps its last result in memory.
+            if ($known === null && ! isset($this->oxideSeen[$key])) {
+                if (count($this->oxideSeen) >= 500) {
+                    $this->oxideSeen = [];
+                }
+                $this->oxideSeen[$key] = true;
+
+                return $this->oxideFetch($pdo->prepare($query), $bindings, $fetchUsing);
+            }
+            if ($pdo->inTransaction()) { // where the second attempt below is not possible
+                return $this->oxideFetch($pdo->prepare($query), $bindings, $fetchUsing);
+            }
+
+            unset($statements[$key]); // it goes to the end of the list below, unless it fails
             try {
                 $statement = $known ?? $pdo->prepare($query);
                 $rows = $this->oxideFetch($statement, $bindings, $fetchUsing);
@@ -136,20 +146,11 @@ const REUSE_STATEMENTS = <<<'PHP'
                 $statement = $pdo->prepare($query);
                 $rows = $this->oxideFetch($statement, $bindings, $fetchUsing);
             }
-
-            // Many queries never come back, because they contain ids. A statement also keeps its last result in memory.
-            if ($known !== null || isset($this->oxideSeen[$key])) {
-                if (count($rows) <= 100) {
-                    $statements[$key] = $statement;
-                    if (count($statements) > 100) {
-                        unset($statements[array_key_first($statements)]);
-                    }
+            if (count($rows) <= 100) {
+                $statements[$key] = $statement;
+                if (count($statements) > 100) {
+                    unset($statements[array_key_first($statements)]);
                 }
-            } else {
-                if (count($this->oxideSeen) >= 500) {
-                    $this->oxideSeen = [];
-                }
-                $this->oxideSeen[$key] = true;
             }
 
             return $rows;
