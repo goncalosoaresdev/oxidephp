@@ -278,6 +278,25 @@ priv fn find_header_val_slice(raw: [u8], target_lower: [u8]) -> Option<[u8]> fro
     Option.None
 }
 
+/// All values of a header, joined with commas in the order they arrived. Sending a header twice means the
+/// same as sending one list, so reading only the first line would let a client hide what a proxy added.
+@overflow(wrap)
+priv fn join_header_vals(raw: [u8], target_lower: [u8]) -> str {
+    let n: u64 = raw.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    while pos < n {
+        let start: u64 = pos
+        while pos < n && raw[pos] != 10u8 { pos += 1u64 }
+        if pos < n { pos += 1u64 }
+        if find_header_val_slice(raw[start..pos], target_lower) is .Some(v) {
+            if out.len() > 0u64 { out.push_byte(44u8) }
+            out.push_bytes(v)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 priv const HDR_AUTHORIZATION_BYTES: [u8; 13] = [97u8, 117u8, 116u8, 104u8, 111u8, 114u8, 105u8, 122u8, 97u8, 116u8, 105u8, 111u8, 110u8]
 priv const HDR_COOKIE_BYTES: [u8; 6] = [99u8, 111u8, 111u8, 107u8, 105u8, 101u8]
 priv const HDR_ACCEPT_ENC_BYTES: [u8; 15] = [97u8, 99u8, 99u8, 101u8, 112u8, 116u8, 45u8, 101u8, 110u8, 99u8, 111u8, 100u8, 105u8, 110u8, 103u8]
@@ -287,7 +306,6 @@ priv const HDR_HOST_BYTES: [u8; 4] = [104u8, 111u8, 115u8, 116u8]
 @inline
 priv fn head_cache_eligible(head: http.RequestHead, raw_hdrs: [u8]) -> bool {
     if head.method != http.Method.Get && head.method != http.Method.Head { return false }
-    if head.header_count <= 1u32 { return true }
     if slice_has_header_ci(raw_hdrs, HDR_AUTHORIZATION_BYTES[0u64..13u64]) { return false }
     if slice_has_header_ci(raw_hdrs, HDR_COOKIE_BYTES[0u64..6u64]) { return false }
     true
@@ -638,10 +656,7 @@ priv fn client_trace_id(raw_hdrs: [u8]) -> str needs { PhpHost } {
 /// Client IP after resolving X-Forwarded-For from trusted proxies.
 priv fn slot_client_ip(opts: ShardOpts, slot: FastConn, raw_hdrs: [u8]) -> str {
     if !opts.has_trusted_proxies { return slot.peer_ip.clone() }
-    let xff_s: str = match find_header_val_slice(raw_hdrs, HDR_XFF_BYTES[0u64..15u64]) {
-        .Some(v) => std.text.from_utf8_lossy(v),
-        .None => "",
-    }
+    let xff_s: str = join_header_vals(raw_hdrs, HDR_XFF_BYTES[0u64..15u64])
     resolve_client_ip(opts.trusted_proxies, slot.peer_ip.clone(), xff_s)
 }
 

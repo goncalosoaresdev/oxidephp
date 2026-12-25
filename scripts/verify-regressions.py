@@ -219,6 +219,14 @@ def head_does_not_poison_cache(a):
     ok("x-oxide-cache: hit" in a.get("/api/cached/h")[1], "GET should still be cached")
 
 
+def private_responses_are_not_cached_without_a_host(a):
+    """HTTP/1.0 needs no Host header, so Authorization or Cookie can be the only header of a request."""
+    for h in (b"Authorization: secret", b"Cookie: sid=secret"):
+        ok(b"who=" in a.raw(b"GET /api/cached/who HTTP/1.0\r\n" + h + b"\r\n\r\n"), "request with a login")
+        got = a.raw(b"GET /api/cached/who HTTP/1.0\r\n\r\n")
+        ok(got.endswith(b"who=nobody"), f"{h.decode()}: another visitor got {got[-30:]!r}")
+
+
 def cached_responses_have_a_current_date(a):
     path = "/api/cached/big"
     a.get(path)
@@ -475,6 +483,14 @@ def forwarded_proto_needs_trusted_proxy(a):
 
 def forwarded_proto_from_trusted_proxy(a):
     eq(a.get("/https", headers={"X-Forwarded-Proto": "https"})[2], b"HTTPS=on", "trusted X-Forwarded-Proto")
+
+
+def client_ip_comes_from_every_forwarded_for_line(a):
+    """A proxy may add its own X-Forwarded-For line below the one that the client sent."""
+    for lines, want in ((["203.0.113.9"], "203.0.113.9"), (["6.6.6.6", "203.0.113.9"], "203.0.113.9"), (["6.6.6.6, 203.0.113.9"], "203.0.113.9"),
+                        (["6.6.6.6", "203.0.113.9, 10.0.0.5"], "203.0.113.9"), (["6.6.6.6", "203.0.113.9", "10.0.0.5"], "203.0.113.9"), (["", "203.0.113.9"], "203.0.113.9")):
+        req = "GET /ip HTTP/1.1\r\nHost: t\r\nConnection: close\r\n" + "".join(f"X-Forwarded-For: {v}\r\nX-Other: 1\r\n" for v in lines) + "\r\n"
+        eq(a.raw(req.encode()).split(b"\r\n\r\n", 1)[1].decode(), want, f"client IP for {lines}")
 
 
 def input_vars_are_limited(a):
@@ -787,7 +803,7 @@ def main():
          [stream_is_delivered_incrementally, stream_then_pipelined_request, stream_outlives_request_timeout_while_active,
           stream_notices_client_disconnect, broken_stream_is_not_terminated_cleanly, http10_stream_is_not_chunked]),
         (lambda: App("http", "sync.php", sync),
-         [head_does_not_poison_cache, cached_responses_have_a_current_date, cache_lifetime_is_respected, unknown_method_is_501, single_date_header, large_request_headers,
+         [head_does_not_poison_cache, private_responses_are_not_cached_without_a_host, cached_responses_have_a_current_date, cache_lifetime_is_respected, unknown_method_is_501, single_date_header, large_request_headers,
           request_ids_are_unique, idle_workers_are_all_woken, php_code_can_report_metrics, exit_ends_only_the_request, sync_oom_is_500_and_recovers]),
         (lambda: App("memory", "sync.php", {**sync, "OXIDE_PUBLIC_DIR": "/var/www/public"}, pub),
          [large_static_file_is_streamed, stream_has_bounded_memory]),
@@ -802,6 +818,8 @@ def main():
          [upload_survives_concurrent_fiber, upload_names_are_kept, upload_over_limit_does_not_leak_tmp_files, underscore_headers_cannot_replace_others, forwarded_proto_needs_trusted_proxy, input_vars_are_limited]),
         (lambda: App("trusted", "hydration.php", {"OXIDE_WORKERS": "1", "OXIDE_TRUSTED_PROXIES": "*"}),
          [forwarded_proto_from_trusted_proxy]),
+        (lambda: App("proxied", "hydration.php", {"OXIDE_WORKERS": "1", "OXIDE_TRUSTED_PROXIES": "private"}),
+         [client_ip_comes_from_every_forwarded_for_line]),
         (lambda: App("timer", "sync.php", {"OXIDE_WORKERS": "1", "OXIDE_REQUEST_TIMEOUT": "3", "OXIDE_MAX_REQUESTS": "3"}),
          [php_timer_does_not_outlive_request]),
         (lambda: App("timer2", "sync.php", {"OXIDE_WORKERS": "1", "OXIDE_REQUEST_TIMEOUT": "30"}),
