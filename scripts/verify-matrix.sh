@@ -429,6 +429,21 @@ verify_livewire() {
     fi
 }
 
+# OPcache keeps a view that Laravel compiled after the start, and every worker shows an edit of it
+verify_late_view() {
+    local pages="for i in 1 2 3 4 5 6 7 8; do curl -sS http://matrix-test-app:8080/api/laravel/late-view; echo; done" expected got
+    for expected in first second; do
+        if [ "${expected}" = second ]; then
+            docker exec matrix-test-app sh -c "echo '{{ \"second\" }}' > resources/views/late.blade.php"
+        fi
+        got="$(docker exec matrix-curl sh -c "${pages}" | sort | uniq -c | xargs)"
+        if [ "${got}" != "8 ${expected} cached" ]; then
+            echo "ASSERTION FAILED ($1 view compiled after the start): expected '8 ${expected} cached', got '${got}'"
+            return 1
+        fi
+    done
+}
+
 verify_laravel_combo() {
     local laravel_ver="$1"
     local php_ver="$2"
@@ -495,6 +510,7 @@ verify_laravel_combo() {
 
     verify_after_response "Laravel ${laravel_ver}/PHP ${php_ver} sync"
     verify_livewire "Laravel ${laravel_ver}/PHP ${php_ver} sync"
+    verify_late_view "Laravel ${laravel_ver}/PHP ${php_ver} sync"
 
     assert_no_php_errors matrix-test-app "Laravel ${laravel_ver} / PHP ${php_ver} sync worker"
     docker rm -f matrix-test-app >/dev/null
@@ -529,6 +545,7 @@ verify_laravel_combo() {
 
     verify_after_response "Laravel ${laravel_ver}/PHP ${php_ver} async"
     verify_livewire "Laravel ${laravel_ver}/PHP ${php_ver} async"
+    verify_late_view "Laravel ${laravel_ver}/PHP ${php_ver} async"
 
     assert_no_php_errors matrix-test-app "Laravel ${laravel_ver} / PHP ${php_ver} async worker"
     docker rm -f matrix-test-app >/dev/null

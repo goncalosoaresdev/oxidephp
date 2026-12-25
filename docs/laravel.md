@@ -37,6 +37,16 @@ By default, OxidePHP skips populating `$_SERVER`, `$_GET`, `$_POST`, `$_COOKIE`,
 OXIDE_SYNC_SUPERGLOBALS=true
 ```
 
+## Compile Views When You Build
+
+Laravel compiles a Blade view when it is first shown. Do it when you build your image, so that no visitor has to wait for it:
+
+```dockerfile
+RUN php artisan view:cache
+```
+
+Without Livewire, a view that you edit on a running server is shown right away. All other changes to PHP files need a restart, and so do views in apps with Livewire.
+
 ## Compile Laravel for Less CPU per Request
 
 Laravel works out the same things again for every model it creates and every attribute it reads, such as the casts of the model. The compiler writes copies of four Laravel classes that remember the answers. Pages that load many models gain the most. This is experimental, and off unless you run it.
