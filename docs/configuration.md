@@ -43,7 +43,7 @@ Fixed limits: request line plus headers up to 32 KB and 100 headers (`431` above
 | --- | --- | --- | --- |
 | `OXIDE_PUBLIC_DIR` | `--public-dir` | *(unset)* | Serve static files from this directory (e.g. `/var/www/app/public`) |
 | `OXIDE_CACHE_PREFIXES` | `--cache-prefixes` | `""` (`/api/cached` in Docker) | Comma-separated `GET` path prefixes eligible for edge caching |
-| `OXIDE_CACHE_TTL` | `--cache-ttl` | `10` (`30` in Docker) | Default edge cache TTL in seconds |
+| `OXIDE_CACHE_TTL` | `--cache-ttl` | `10` (`30` in Docker) | Edge cache TTL in seconds for responses without `max-age` or `s-maxage`. `0` turns the cache off |
 
 ## Logging, Errors & Proxies
 

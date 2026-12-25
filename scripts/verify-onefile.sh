@@ -120,6 +120,8 @@ for name in alpine empty; do
     check "${name}: page" '"framework":"laravel"' "$(curl -sS "${url}/api/laravel/json")"
     check "${name}: Blade view" "</html>" "$(curl -sS "${url}/")"
     check "${name}: static file" "User-agent" "$(curl -sS "${url}/robots.txt")"
+    check "${name}: uploaded file" "a new upload" "$(docker exec "${id}-${name}" /srv/shop php -r '
+        file_put_contents("storage/app/public/new.txt", "a new upload");' && curl -sS "${url}/storage/new.txt")"
     check "${name}: PHP" 'é 12,50 € yes' "$(docker exec "${id}-${name}" /srv/shop php -r '
         echo iconv("ISO-8859-1", "UTF-8", "\xe9"), " ", str_replace("\u{a0}", " ", (new NumberFormatter("pt_PT", 2))->formatCurrency(12.5, "EUR")),
             is_readable(ini_get("openssl.cafile")) && openssl_pkey_new() ? " yes" : " no";')"

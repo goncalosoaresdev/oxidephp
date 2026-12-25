@@ -170,7 +170,8 @@ pub fn is_php_source(p: [u8]) -> bool {
 }
 
 /// Find the regular file that `req_path` names under `public_dir`. Symlinks are resolved before the
-/// checks, so a link cannot reach outside the directory, a dotfile or PHP source.
+/// checks, so a link cannot reach outside the directory, a dotfile or PHP source. The one exception is
+/// `storage`, which `php artisan storage:link` links to the uploads: the same checks then apply there.
 pub fn resolve_static(public_dir: str, req_path: [u8]) -> Option<StaticFile> needs { std.os.Libc, std.sys.Fs } {
     let n: u64 = req_path.len
     if n < 2u64 || n > 2048u64 || req_path[0u64] != 47u8 || req_path[n - 1u64] == 47u8 { return Option.None }
@@ -185,6 +186,9 @@ pub fn resolve_static(public_dir: str, req_path: [u8]) -> Option<StaticFile> nee
         let root: str = std.sys.Fs.resolve(public_dir)?
         let path: str = std.sys.Fs.resolve("$root$rel")?
         let prefix: str = if root == "/" { "/" } else { "$root/" }
+        if !path.starts_with(prefix) && rel.starts_with("/storage/") {
+            prefix = "${std.sys.Fs.resolve("$root/storage")?}/"
+        }
         if !path.starts_with(prefix) { return Option.None }
         let below_root: [u8] = path[(prefix.len() - 1u64)..path.len()]
         if is_php_source(below_root) || !static_segments_ok(below_root) { return Option.None }

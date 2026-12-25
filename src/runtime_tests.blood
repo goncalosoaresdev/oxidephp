@@ -169,6 +169,51 @@ test "resolve_static serves regular files and keeps links inside the root" {
     }
 }
 
+test "resolve_static follows only the storage link out of the root" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let base: str = "/tmp/oxide-storage-link-test"
+        std.sys.Fs.remove_tree(base.clone())?
+        defer { let _ = try { std.sys.Fs.remove_tree(base.clone())? } catch { _ => () } }
+        std.sys.Fs.make_dir_all("$base/public")?
+        std.sys.Fs.make_dir_all("$base/storage/app/public/photos")?
+        std.sys.Fs.write("$base/public/app.css", std.bytes.of_str("body{}"))?
+        std.sys.Fs.write("$base/storage/secret.txt", std.bytes.of_str("secret"))?
+        std.sys.Fs.write("$base/storage/app/public-2.txt", std.bytes.of_str("sibling"))?
+        std.sys.Fs.write("$base/storage/app/public/photos/1.txt", std.bytes.of_str("photo"))?
+        std.sys.Fs.write("$base/storage/app/public/shell.php", std.bytes.of_str("<?php"))?
+        std.sys.Fs.write("$base/storage/app/public/.env", std.bytes.of_str("KEY=1"))?
+        // As `php artisan storage:link` does
+        std.sys.Fs.symlink("../storage/app/public", "$base/public/storage")?
+        std.sys.Fs.symlink("../storage/app/public", "$base/public/uploads")?
+        std.sys.Fs.symlink("../../secret.txt", "$base/storage/app/public/outside.txt")?
+        std.sys.Fs.symlink("../public-2.txt", "$base/storage/app/public/sibling.txt")?
+        std.sys.Fs.symlink("shell.php", "$base/storage/app/public/source.txt")?
+        std.sys.Fs.symlink(".env", "$base/storage/app/public/env.txt")?
+        std.sys.Fs.symlink("photos/1.txt", "$base/storage/app/public/latest.txt")?
+        std.sys.Fs.symlink("../../../public/app.css", "$base/storage/app/public/app.css")?
+        let root: str = "$base/public"
+
+        for p: str in ["/storage/photos/1.txt", "/storage/latest.txt"] {
+            match resolve_static(root, p) {
+                .Some(f) => assert f.path.ends_with("/storage/app/public/photos/1.txt"),
+                .None => assert false,
+            }
+        }
+        // Into the root is as good as a file of the root
+        assert resolve_static(root, b"/storage/app.css") is .Some(_)
+        for p: str in [
+            "/storage", "/storage/", "/storage/photos", "/storage/missing", "/storage/outside.txt", "/storage/sibling.txt",
+            "/storage/shell.php", "/storage/source.txt", "/storage/.env", "/storage/env.txt", "/storage/../storage/photos/1.txt",
+            "/uploads/photos/1.txt",
+        ] {
+            assert resolve_static(root, p) is .None
+        }
+        // A link to a file is not a storage directory
+        std.sys.Fs.symlink("../storage/secret.txt", "$base/public/storage-2")?
+        assert resolve_static(root, b"/storage-2") is .None
+    }
+}
+
 test "parse_statm_rss_pages reads the second field" {
     assert parse_statm_rss_pages(b"12345 678 90 1 0 2 0\n") == 678u64
     assert parse_statm_rss_pages(b"12345") == 0u64

@@ -35,8 +35,8 @@ ENV OXIDE_PUBLIC_DIR=/var/www/app/public
 ENV OXIDE_LISTEN=0.0.0.0:8080
 ENV OXIDE_ADMIN_LISTEN=127.0.0.1:9090
 
-# Start with edge prefix caching disabled while verifying app behavior;
-# re-enable selectively later (e.g. /api/public) or rely on Cache-Control headers.
+# Start with the edge cache off while verifying app behavior. Later, list the public paths to cache,
+# e.g. /api/public. Cache-Control headers then set for how long.
 ENV OXIDE_CACHE_PREFIXES=
 
 # Allow up to 64 MiB request bodies for multipart file uploads

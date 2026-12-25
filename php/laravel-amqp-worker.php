@@ -22,6 +22,7 @@ declare(strict_types=1);
  */
 
 use Illuminate\Container\Container;
+use Illuminate\Contracts\Auth\Guard;
 use Illuminate\Contracts\Console\Kernel as ConsoleKernel;
 use Illuminate\Database\Connection as DatabaseConnection;
 use Illuminate\Foundation\Application;
@@ -106,9 +107,20 @@ $forgetScoped = static function (Application $app): void {
     Once::flush(); // values that once() remembers outside of objects
 };
 
+// Two more places keep the guards of a message, with their user: the instance behind the `Guard` contract, and
+// callbacks that give each guard the new request
+$dropGuards = Closure::bind(static function (Application $app): void {
+    unset($app->instances['auth.driver']);
+    $app->reboundCallbacks['request'] = array_values(array_filter(
+        $app->reboundCallbacks['request'] ?? [],
+        static fn (Closure $callback): bool => !((new ReflectionFunction($callback))->getStaticVariables()['target'] ?? null) instanceof Guard,
+    ));
+}, null, Container::class);
+
 $flushDeliveryState = static function () use (
     $app,
     $forgetScoped,
+    $dropGuards,
     $defaultLocale,
     $cachedConfig,
     &$cachedAuth,
@@ -126,6 +138,7 @@ $flushDeliveryState = static function () use (
     }
     if ($canForgetGuards) {
         $cachedAuth->forgetGuards();
+        $dropGuards($app);
     }
 
     if ($cachedDb === null && $app->resolved('db')) {

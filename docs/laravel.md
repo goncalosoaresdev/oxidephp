@@ -70,12 +70,13 @@ It lists what it changed and writes the copies to `bootstrap/cache/oxide`. All t
 Because the Laravel container stays in memory between requests, OxidePHP automatically flushes per-request state in a `finally` block after every response is sent:
 
 - Scoped container instances (`forgetScopedInstances()`)
-- Auth guards (`forgetGuards()`), and the default guard, which `auth:admin` or `auth:api` middleware changes
+- Auth guards (`forgetGuards()`), also the one injected as `Illuminate\Contracts\Auth\Guard`, and the default guard, which `auth:admin` or `auth:api` middleware changes
 - Everything that a request changes with `config([...])`
 - Session driver data and IDs (only for drivers already instantiated, keeping stateless APIs fast)
 - Queued cookies (`flushQueuedCookies()`)
 - View state (`flushState()`) and data from `View::share()`
-- Livewire state (`flushState()`)
+- Livewire state (`flushState()`), and what its tables change about pagination
+- Callbacks registered with `resolving()`, `beforeResolving()`, `afterResolving()` or a facade's `resolved()`, as Filament does for render hooks, colors and icons. The ones from service providers stay.
 - `URL::defaults()`, `URL::forceRootUrl()`, `URL::forceScheme()` and Vite settings such as the CSP nonce
 - `array` cache stores
 - Uncommitted database transactions (rolled back automatically)
