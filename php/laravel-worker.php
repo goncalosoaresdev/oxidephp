@@ -20,9 +20,222 @@ use Illuminate\Foundation\Application;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Facade;
 use Illuminate\Support\Once;
-use Illuminate\Support\ServiceProvider;
 use Symfony\Component\HttpFoundation\BinaryFileResponse;
 use Symfony\Component\HttpFoundation\StreamedResponse;
+
+/**
+ * The state of an application right after it booted. `restore()` undoes what a request changed.
+ *
+ * An application normally ends with its request, so Laravel and apps freely change settings on the way. An
+ * `auth:admin` middleware, for example, makes `admin` the default guard in the config. The next request
+ * must not start with that. The other Laravel HTTP worker has the same class.
+ */
+final class RuntimeApplicationState
+{
+    private const URL_PROPERTIES = ['forcedRoot', 'forceScheme', 'assetRoot'];
+
+    /** @var array<string, mixed> */
+    private array $config;
+
+    private int $terminatingCallbacks;
+
+    private string $locale;
+
+    private string $fallbackLocale;
+
+    private string $dateLocale;
+
+    /** @var array{string, string} Locale and currency */
+    private array $number;
+
+    private string $timezone;
+
+    /** @var array<string, mixed> */
+    private array $url = [];
+
+    /** @var array<string, mixed> */
+    private array $urlDefaults = [];
+
+    /** @var array<string, mixed> */
+    private array $viewData = [];
+
+    /** @var array<string, mixed> */
+    private array $vite = [];
+
+    /** @var array<string, array<string, mixed>> Contents of the `array` cache stores */
+    private array $cache = [];
+
+    /** @var array<string, true> Connections that log their queries */
+    private array $queryLogs = [];
+
+    public function __construct(private readonly \Illuminate\Foundation\Application $app)
+    {
+        // Packages can have service providers that Laravel loads when they are first needed. Load them now: they
+        // add their default config only once, and restore() would remove it if that happened during a request.
+        foreach ($app->getDeferredServices() as $service => $provider) {
+            if (!str_starts_with($provider, 'Illuminate\\')) {
+                try {
+                    $app->loadDeferredProvider($service);
+                } catch (\Throwable $e) {
+                    report($e); // Only requests that use the package should fail
+                }
+            }
+        }
+
+        $this->locale = $app->getLocale();
+        $this->fallbackLocale = $app->getFallbackLocale();
+        $this->dateLocale = \Carbon\Carbon::getLocale();
+        $this->number = [\Illuminate\Support\Number::defaultLocale(), \Illuminate\Support\Number::defaultCurrency()];
+        $this->timezone = date_default_timezone_get();
+
+        // Create these now. One that a request creates might already have the settings of that request.
+        $url = $app->make('url');
+        foreach (self::URL_PROPERTIES as $property) {
+            $this->url[$property] = self::get($url, \Illuminate\Routing\UrlGenerator::class, $property);
+        }
+        $this->urlDefaults = $url->getDefaultParameters();
+        $view = $app->bound('view') ? $app->make('view') : null;
+        if ($view instanceof \Illuminate\View\Factory) {
+            $this->viewData = $view->getShared();
+        }
+        $this->vite = self::viteSettings($app->make(\Illuminate\Foundation\Vite::class));
+
+        foreach ($this->arrayStores() as $name => $store) {
+            $this->cache[$name] = self::get($store, \Illuminate\Cache\ArrayStore::class, 'storage');
+        }
+        foreach ($this->connections() as $name => $connection) {
+            if ($connection->logging()) {
+                $this->queryLogs[$name] = true;
+            }
+        }
+
+        // Last, because the lines above can add to them
+        $this->config = $app->make('config')->all();
+        $this->terminatingCallbacks = count(self::get($app, \Illuminate\Foundation\Application::class, 'terminatingCallbacks'));
+    }
+
+    public function restore(): void
+    {
+        $app = $this->app;
+        $this->dropAfterResponseWork();
+
+        // Before the config, which these change too
+        if ($app->getLocale() !== $this->locale) {
+            $app->setLocale($this->locale);
+        }
+        if ($app->getFallbackLocale() !== $this->fallbackLocale) {
+            $app->setFallbackLocale($this->fallbackLocale);
+        }
+        if (\Carbon\Carbon::getLocale() !== $this->dateLocale) {
+            \Carbon\Carbon::setLocale($this->dateLocale);
+        }
+        \Illuminate\Support\Number::useLocale($this->number[0]);
+        \Illuminate\Support\Number::useCurrency($this->number[1]);
+        if (date_default_timezone_get() !== $this->timezone) {
+            date_default_timezone_set($this->timezone);
+        }
+
+        self::set($app->make('config'), \Illuminate\Config\Repository::class, 'items', $this->config);
+
+        $url = $app->make('url');
+        foreach ($this->url as $property => $value) {
+            self::set($url, \Illuminate\Routing\UrlGenerator::class, $property, $value);
+        }
+        if ($url->getDefaultParameters() !== $this->urlDefaults) {
+            self::set($url, \Illuminate\Routing\UrlGenerator::class, 'routeGenerator', null); // holds the defaults
+            $url->defaults($this->urlDefaults);
+        }
+        $view = $app->bound('view') ? $app->make('view') : null;
+        if ($view instanceof \Illuminate\View\Factory) {
+            self::set($view, \Illuminate\View\Factory::class, 'shared', $this->viewData);
+        }
+        $vite = $app->make(\Illuminate\Foundation\Vite::class);
+        foreach (self::viteSettings($vite) as $property => $value) {
+            if (array_key_exists($property, $this->vite) && $value !== $this->vite[$property]) {
+                self::set($vite, \Illuminate\Foundation\Vite::class, $property, $this->vite[$property]);
+            }
+        }
+
+        foreach ($this->arrayStores() as $name => $store) {
+            self::set($store, \Illuminate\Cache\ArrayStore::class, 'storage', $this->cache[$name] ?? []);
+            $store->locks = [];
+        }
+        foreach ($this->connections() as $name => $connection) {
+            $connection->flushQueryLog();
+            if ($connection->logging() && !isset($this->queryLogs[$name])) {
+                $connection->disableQueryLog();
+            }
+            $connection->forgetRecordModificationState(); // `sticky` reads from the primary after a write
+            $connection->resetTotalQueryDuration(); // DB::whenQueryingForLongerThan()
+            $connection->allowQueryDurationHandlersToRunAgain();
+        }
+    }
+
+    /**
+     * dispatchAfterResponse() and terminating() add to a list that Laravel runs after each response and never
+     * clears. Drop what a request added, or it would run again after every later one. What a service provider
+     * registers is meant for all requests. That can happen during a request too: the view services do it when
+     * they are first used.
+     */
+    private function dropAfterResponseWork(): void
+    {
+        $all = self::get($this->app, \Illuminate\Foundation\Application::class, 'terminatingCallbacks');
+        $keep = array_slice($all, 0, $this->terminatingCallbacks);
+        foreach (array_slice($all, $this->terminatingCallbacks) as $callback) {
+            $owner = $callback instanceof \Closure
+                ? (new \ReflectionFunction($callback))->getClosureScopeClass()?->name
+                : (is_array($callback) ? $callback[0] : null);
+            if ($owner !== null && is_subclass_of($owner, \Illuminate\Support\ServiceProvider::class)) {
+                $keep[] = $callback;
+            }
+        }
+        $this->terminatingCallbacks = count($keep);
+        self::set($this->app, \Illuminate\Foundation\Application::class, 'terminatingCallbacks', $keep);
+    }
+
+    /** @return array<string, \Illuminate\Cache\ArrayStore> */
+    private function arrayStores(): array
+    {
+        $cache = $this->app->resolved('cache') ? $this->app->make('cache') : null;
+        $stores = [];
+        if ($cache instanceof \Illuminate\Cache\CacheManager) {
+            foreach (self::get($cache, \Illuminate\Cache\CacheManager::class, 'stores') as $name => $repository) {
+                $store = $repository instanceof \Illuminate\Cache\Repository ? $repository->getStore() : null;
+                if ($store instanceof \Illuminate\Cache\ArrayStore) {
+                    $stores[$name] = $store;
+                }
+            }
+        }
+        return $stores;
+    }
+
+    /** @return array<string, \Illuminate\Database\Connection> */
+    private function connections(): array
+    {
+        $db = $this->app->resolved('db') ? $this->app->make('db') : null;
+        return $db instanceof \Illuminate\Database\DatabaseManager
+            ? array_filter($db->getConnections(), static fn ($c): bool => $c instanceof \Illuminate\Database\Connection)
+            : [];
+    }
+
+    private static function get(object $object, string $class, string $property): mixed
+    {
+        return \Closure::bind(static fn () => $object->{$property}, null, $class)();
+    }
+
+    private static function set(object $object, string $class, string $property, mixed $value): void
+    {
+        \Closure::bind(static function () use ($object, $property, $value): void {
+            $object->{$property} = $value;
+        }, null, $class)();
+    }
+
+    /** @return array<string, mixed> */
+    private static function viteSettings(\Illuminate\Foundation\Vite $vite): array
+    {
+        return \Closure::bind(static fn () => get_object_vars($vite), null, \Illuminate\Foundation\Vite::class)();
+    }
+}
 
 $appDir = getenv('LARAVEL_APP_DIR') ?: getcwd();
 require $appDir . '/vendor/autoload.php';
@@ -49,26 +262,7 @@ $kernel->terminate($warmupReq, $warmupResp);
 $forgetScoped($app);
 gc_collect_cycles();
 
-$defaultLocale = $app->getLocale();
-
-// dispatchAfterResponse() and terminating() add to a list that Laravel runs after each response and never
-// clears, because an application normally ends with its request. Drop what a request added, or it would run
-// again after every later one. What a service provider registers is meant for all requests. That can happen
-// during a request too: the view services do it when they are first used.
-$dropAfterResponseWork = \Closure::bind(static function (Application $app, int $keep): int {
-    $callbacks = array_slice($app->terminatingCallbacks, 0, $keep);
-    foreach (array_slice($app->terminatingCallbacks, $keep) as $callback) {
-        $owner = $callback instanceof \Closure
-            ? (new \ReflectionFunction($callback))->getClosureScopeClass()?->name
-            : (is_array($callback) ? $callback[0] : null);
-        if ($owner !== null && is_subclass_of($owner, ServiceProvider::class)) {
-            $callbacks[] = $callback;
-        }
-    }
-    $app->terminatingCallbacks = $callbacks;
-    return count($callbacks);
-}, null, Application::class);
-$terminatingCallbacks = $dropAfterResponseWork($app, PHP_INT_MAX);
+$applicationState = new RuntimeApplicationState($app);
 
 // Optional user-supplied per-request flush hook (PHP file returning callable(Application): void)
 $customFlushHook = null;
@@ -94,7 +288,6 @@ Container::setInstance($app);
 
 // Lazily cached singleton handles & method checks to avoid per-request container/reflection overhead
 $cachedUrl = $app->resolved('url') ? $app->make('url') : null;
-$cachedConfig = $app->resolved('config') ? $app->make('config') : null;
 $cachedAuth = null;
 $canForgetGuards = false;
 $cachedSession = null;
@@ -110,12 +303,9 @@ $canClearLogContext = false;
 
 $flushRequestState = static function () use (
     $app,
-    $defaultLocale,
-    $cachedConfig,
+    $applicationState,
     $customFlushHook,
     $forgetScoped,
-    $dropAfterResponseWork,
-    &$terminatingCallbacks,
     &$cachedAuth,
     &$canForgetGuards,
     &$cachedSession,
@@ -129,7 +319,6 @@ $flushRequestState = static function () use (
     &$cachedLog,
     &$canClearLogContext
 ): void {
-    $terminatingCallbacks = $dropAfterResponseWork($app, $terminatingCallbacks);
     $forgetScoped($app);
 
     if ($cachedAuth === null && $app->resolved('auth')) {
@@ -209,10 +398,7 @@ $flushRequestState = static function () use (
         $cachedLog->flushSharedContext();
     }
 
-    $currentLocale = $cachedConfig !== null ? $cachedConfig->get('app.locale') : $app->getLocale();
-    if ($currentLocale !== $defaultLocale) {
-        $app->setLocale($defaultLocale);
-    }
+    $applicationState->restore();
 
     if ($customFlushHook !== null) {
         $customFlushHook($app);

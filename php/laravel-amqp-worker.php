@@ -114,6 +114,9 @@ $flushDeliveryState = static function () use (
     if ($canGetDbConnections) {
         foreach ($cachedDb->getConnections() as $connection) {
             if ($connection instanceof DatabaseConnection) {
+                // DB::whenQueryingForLongerThan() counts per message, as in Laravel's queue worker
+                $connection->resetTotalQueryDuration();
+                $connection->allowQueryDurationHandlersToRunAgain();
                 while ($connection->transactionLevel() > 0) {
                     try {
                         $connection->rollBack();
