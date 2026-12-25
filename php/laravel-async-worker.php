@@ -307,6 +307,9 @@ final class RuntimeSandbox
 
     public string $locale;
 
+    /** How many callbacks run after every response. Later ones in the application's list belong to one request. */
+    public int $terminatingCallbacks;
+
     /** @var array<class-string, array<string, mixed>> Static properties, while another sandbox is active */
     public array $statics = [];
 
@@ -425,7 +428,25 @@ final class RuntimeSandboxSwitch
 
 $switch = new RuntimeSandboxSwitch();
 
-$bootSandbox = static function (bool $first) use ($appDir, $switch, $enableAsyncRedis, $defaultRedisUrl): RuntimeSandbox {
+// dispatchAfterResponse() and terminating() add to a list that Laravel runs after each response and never
+// clears, because an application normally ends with its request. Drop what a request added, or it would run
+// again after every later one. What a service provider registers is meant for all requests. That can happen
+// during a request too: the view services do it when they are first used.
+$dropAfterResponseWork = \Closure::bind(static function (\Illuminate\Foundation\Application $app, int $keep): int {
+    $callbacks = array_slice($app->terminatingCallbacks, 0, $keep);
+    foreach (array_slice($app->terminatingCallbacks, $keep) as $callback) {
+        $owner = $callback instanceof \Closure
+            ? (new \ReflectionFunction($callback))->getClosureScopeClass()?->name
+            : (is_array($callback) ? $callback[0] : null);
+        if ($owner !== null && is_subclass_of($owner, \Illuminate\Support\ServiceProvider::class)) {
+            $callbacks[] = $callback;
+        }
+    }
+    $app->terminatingCallbacks = $callbacks;
+    return count($callbacks);
+}, null, \Illuminate\Foundation\Application::class);
+
+$bootSandbox = static function (bool $first) use ($appDir, $switch, $dropAfterResponseWork, $enableAsyncRedis, $defaultRedisUrl): RuntimeSandbox {
     $switch->to(null);
 
     /** @var \Illuminate\Foundation\Application $app */
@@ -483,6 +504,7 @@ $bootSandbox = static function (bool $first) use ($appDir, $switch, $enableAsync
 
     \Illuminate\Support\Facades\Facade::clearResolvedInstances();
     $sandbox->locale = $app->getLocale();
+    $sandbox->terminatingCallbacks = $dropAfterResponseWork($app, PHP_INT_MAX);
     $switch->adopt($sandbox);
     return $sandbox;
 };
@@ -549,8 +571,9 @@ if (is_string($flushHookPath) && $flushHookPath !== '') {
     $customFlushHook = $loadedHook;
 }
 
-$resetSandbox = static function (RuntimeSandbox $sandbox) use ($customFlushHook): void {
+$resetSandbox = static function (RuntimeSandbox $sandbox) use ($customFlushHook, $dropAfterResponseWork): void {
     $app = $sandbox->app;
+    $sandbox->terminatingCallbacks = $dropAfterResponseWork($app, $sandbox->terminatingCallbacks);
     $app->forgetScopedInstances();
     if ($app->resolved('auth')) {
         $auth = $app->make('auth');

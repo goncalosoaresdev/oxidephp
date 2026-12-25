@@ -392,6 +392,17 @@ verify_php_version() {
     echo ">>> PASS: PHP ${exact_php}"
 }
 
+# One request leaves two things to do after its response, and eight more follow. See the route in Dockerfile.laravel.
+verify_after_response() {
+    local url="http://matrix-test-app:8080/api/laravel/after-response" runs
+    runs="$(docker exec matrix-curl sh -c "curl -sS '${url}?add=1'; for i in 1 2 3 4 5 6 7 8; do curl -sS '${url}'; done >/dev/null; sleep 1; curl -sS '${url}'")"
+    runs="$(grep -o . <<<"${runs##*runs:}" | sort | tr -d '\n')"
+    if [[ "${runs}" != "jpppppppppt" ]]; then
+        echo "ASSERTION FAILED ($1 after-response work): expected jpppppppppt, got '${runs}'"
+        return 1
+    fi
+}
+
 verify_laravel_combo() {
     local laravel_ver="$1"
     local php_ver="$2"
@@ -447,6 +458,8 @@ verify_laravel_combo() {
         return 1
     fi
 
+    verify_after_response "Laravel ${laravel_ver}/PHP ${php_ver} sync"
+
     assert_no_php_errors matrix-test-app "Laravel ${laravel_ver} / PHP ${php_ver} sync worker"
     docker rm -f matrix-test-app >/dev/null
 
@@ -475,6 +488,8 @@ verify_laravel_combo() {
         echo "ASSERTION FAILED (Laravel ${laravel_ver}/PHP ${php_ver} async request isolation): ${lctx}"
         return 1
     fi
+
+    verify_after_response "Laravel ${laravel_ver}/PHP ${php_ver} async"
 
     assert_no_php_errors matrix-test-app "Laravel ${laravel_ver} / PHP ${php_ver} async worker"
     docker rm -f matrix-test-app >/dev/null
