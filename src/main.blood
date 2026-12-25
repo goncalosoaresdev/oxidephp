@@ -420,6 +420,11 @@ priv fn close_signals_quiet(move w: std.sys.SignalWatcher) needs { std.sys.Signa
 }
 
 pub fn shard_put_entry(st: RuntimeShared, key: str, entry: CachedEntry, ttl_ns: u64, now_ns: u64) {
+    if entry.raw_wire.len() >= entry.raw_head_len
+        && !is_edge_cacheable_body_len(entry.raw_wire.len() - entry.raw_head_len)
+    {
+        return
+    }
     let shard: view std.sync.Mutex<cache.Cache<str, CachedEntry>> = st.edge_cache.shard_for_str(key)
     let k: str = key.clone()
     let e: CachedEntry = entry.clone()

@@ -251,3 +251,183 @@ test "guess_mime_type knows the usual web assets" {
     assert guess_mime_type("/dir.css/file") == "application/octet-stream"
     assert guess_mime_type("/a.unknown") == "application/octet-stream"
 }
+
+test "duplicate X-Forwarded-For headers are joined in wire order to prevent spoofing" {
+    let tp: TrustedProxies = parse_trusted_proxies(["private"])
+    let dup_hdrs: str = "Host: example.com\r\nX-Forwarded-For: 1.2.3.4\r\nX-Forwarded-For: 203.0.113.77, 10.0.0.5\r\n"
+    let joined: str = collect_header_vals_joined(dup_hdrs, b"x-forwarded-for")
+    assert joined == "1.2.3.4, 203.0.113.77, 10.0.0.5"
+    assert resolve_client_ip_from_headers(tp, "10.0.0.1", dup_hdrs) == "203.0.113.77"
+
+    // Attacker sends trusted-looking IP first, reverse proxy appends real client IP in a second header
+    let spoof_hdrs: str = "X-Forwarded-For: 127.0.0.1\r\nx-forwarded-for: 198.51.100.42\r\n"
+    assert resolve_client_ip_from_headers(tp, "10.0.0.1", spoof_hdrs) == "198.51.100.42"
+
+    // Untrusted peer cannot spoof via X-Forwarded-For at all
+    assert resolve_client_ip_from_headers(tp, "198.51.100.9", spoof_hdrs) == "198.51.100.9"
+
+    // Single-header fast path and missing-header path
+    assert collect_header_vals_joined("X-Forwarded-For: 203.0.113.5\r\n", b"x-forwarded-for") == "203.0.113.5"
+    assert collect_header_vals_joined("Host: example.com\r\n", b"x-forwarded-for") == ""
+}
+
+test "HTTP/1.0 single-header Authorization, Cookie, and Range cannot bypass cache checks" {
+    let limits: http.ConnLimits = http.ConnLimits {
+        max_head: 32768u64,
+        max_headers: 100u64,
+        max_body: 1048576u64,
+    }
+    let req_auth: str = "GET /api/cached/secret HTTP/1.0\r\nAuthorization: Bearer tok\r\n\r\n"
+    let h_auth: http.RequestHead = http.parse_head(req_auth, req_auth.len(), limits)?
+    assert h_auth.header_count == 1u32
+    assert !head_cache_eligible(h_auth, span_slice(req_auth, h_auth.headers))
+
+    let req_cookie: str = "GET /api/cached/secret HTTP/1.0\r\nCookie: sid=1\r\n\r\n"
+    let h_cookie: http.RequestHead = http.parse_head(req_cookie, req_cookie.len(), limits)?
+    assert h_cookie.header_count == 1u32
+    assert !head_cache_eligible(h_cookie, span_slice(req_cookie, h_cookie.headers))
+
+    let req_range: str = "GET /api/cached/secret HTTP/1.0\r\nRange: bytes=0-10\r\n\r\n"
+    let h_range: http.RequestHead = http.parse_head(req_range, req_range.len(), limits)?
+    assert h_range.header_count == 1u32
+    assert !head_cache_eligible(h_range, span_slice(req_range, h_range.headers))
+
+    // Zero-header HTTP/1.0 GET and single-Host GET remain cache-eligible
+    let req_plain: str = "GET /api/cached/public HTTP/1.0\r\n\r\n"
+    let h_plain: http.RequestHead = http.parse_head(req_plain, req_plain.len(), limits)?
+    assert head_cache_eligible(h_plain, span_slice(req_plain, h_plain.headers))
+
+    let req_host: str = "GET /api/cached/public HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    let h_host: http.RequestHead = http.parse_head(req_host, req_host.len(), limits)?
+    assert head_cache_eligible(h_host, span_slice(req_host, h_host.headers))
+}
+
+test "pretty access logs sanitize control characters, newlines, and ANSI escapes" {
+    assert sanitize_log_str("/api/users") == "/api/users"
+    assert sanitize_log_str("/a\r\n[access] forged") == "/a\\x0d\\x0a[access] forged"
+    assert sanitize_log_str("/ansi\x1b[31mred\x7f") == "/ansi\\x1b[31mred\\x7f"
+
+    let line: str = format_access_log_line(
+        LOG_FMT_PRETTY,
+        "GET",
+        "/p\r\nforged",
+        200u16,
+        1000u64,
+        "1.2.3.4\x1b[2J",
+        "id\nfake",
+        "",
+    )
+    assert line == "[access] GET /p\\x0d\\x0aforged -> 200 (1.00ms) ip=1.2.3.4\\x1b[2J req_id=id\\x0afake"
+}
+
+test "gateway deadline respects peer trust and uses last X-Oxide-Deadline-Ms header" {
+    let hdrs_single: str = "Host: a\r\nX-Oxide-Deadline-Ms: 500\r\n"
+    assert resolve_gateway_deadline_ms(hdrs_single, 30000u64, false) == 30000u64
+    assert resolve_gateway_deadline_ms(hdrs_single, 30000u64, true) == 500u64
+
+    // Duplicate headers: last gateway-appended value overrides attacker's first value
+    let hdrs_dup: str = "X-Oxide-Deadline-Ms: 10\r\nX-Oxide-Deadline-Ms: 2500\r\n"
+    assert resolve_gateway_deadline_ms(hdrs_dup, 30000u64, true) == 2500u64
+    assert resolve_gateway_deadline_ms(hdrs_dup, 1000u64, true) == 1000u64
+}
+
+test "edge cache key normalizes Host case and separates http vs https schemes" {
+    assert build_edge_cache_key(b"Example.COM", false, b"/api/cached/x") == "example.com|http|/api/cached/x"
+    assert build_edge_cache_key(b"example.com", false, b"/api/cached/x") == "example.com|http|/api/cached/x"
+    assert build_edge_cache_key(b"Example.COM", true, b"/api/cached/x") == "example.com|https|/api/cached/x"
+    assert build_edge_cache_key(b"", false, b"/api/cached/x") == "localhost|http|/api/cached/x"
+
+    // X-Forwarded-Proto only counts when peer is trusted, and last header/token wins
+    let h_https: str = "Host: example.com\r\nX-Forwarded-Proto: HTTPS\r\n"
+    assert !request_is_https(h_https, false)
+    assert request_is_https(h_https, true)
+    let h_spoof: str = "X-Forwarded-Proto: https\r\nX-Forwarded-Proto: http\r\n"
+    assert !request_is_https(h_spoof, true)
+    let h_csv: str = "X-Forwarded-Proto: https, http\r\n"
+    assert !request_is_https(h_csv, true)
+}
+
+test "edge cache enforces EDGE_CACHE_MAX_BODY_BYTES and emits single Vary: Accept-Encoding" {
+    assert is_edge_cacheable_body_len(EDGE_CACHE_MAX_BODY_BYTES)
+    assert !is_edge_cacheable_body_len(EDGE_CACHE_MAX_BODY_BYTES + 1u64)
+
+    provide { PhpHost } {
+        let date_37: Vec<u8> = std.bytes.of_str("Date: Wed, 23 Dec 2026 08:00:00 GMT\r\n")
+
+        // Oversized response (> EDGE_CACHE_MAX_BODY_BYTES) must NOT produce a CachedEntry
+        let big: Vec<u8> = std.Vec.with_capacity_u8(EDGE_CACHE_MAX_BODY_BYTES + 1u64)
+        std.Vec.resize_u8(mut big, EDGE_CACHE_MAX_BODY_BYTES + 1u64, 65u8)
+        let (big_entry, big_wire, big_comp) = build_cache_entry_and_miss_wire(
+            200u16,
+            "text/plain",
+            "",
+            big.view_of(),
+            1_000_000_000u64,
+            date_37.view_of(),
+            Encoding.Gzip,
+            false,
+            false,
+        )
+        assert big_entry is .None
+        assert !big_comp
+        assert big_wire.len() > EDGE_CACHE_MAX_BODY_BYTES
+
+        // Compressible response emits Vary: Accept-Encoding on raw_wire too when compressed variants exist
+        let rep: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+        let i: u64 = 0u64
+        while i < 32u64 {
+            rep.push_str("OxidePHP edge cache compression! ")
+            i += 1u64
+        }
+        let (e1_opt, miss1, _) = build_cache_entry_and_miss_wire(
+            200u16,
+            "text/plain",
+            "",
+            rep.view_of(),
+            1_000_000_000u64,
+            date_37.view_of(),
+            Encoding.None,
+            false,
+            false,
+        )
+        match move e1_opt {
+            .Some(e1) => {
+                assert e1.gzip_wire is .Some(_)
+                let raw_s: str = std.text.from_utf8_lossy(e1.raw_wire.view_of()[0u64..e1.raw_head_len])
+                assert raw_s.contains("vary: Accept-Encoding\r\n")
+            },
+            .None => assert false,
+        }
+        let miss1_s: str = std.text.from_utf8_lossy(miss1.view_of())
+        assert miss1_s.contains("vary: Accept-Encoding\r\n")
+
+        // When PHP already emitted Vary: Accept-Encoding, do NOT emit a duplicate Vary header
+        let (e2_opt, _, _) = build_cache_entry_and_miss_wire(
+            200u16,
+            "text/plain",
+            "Vary: Accept-Encoding\r\n",
+            rep.view_of(),
+            1_000_000_000u64,
+            date_37.view_of(),
+            Encoding.Gzip,
+            false,
+            false,
+        )
+        match move e2_opt {
+            .Some(e2) => {
+                let raw2_s: str = std.text.from_utf8_lossy(e2.raw_wire.view_of()[0u64..e2.raw_head_len])
+                assert raw2_s.contains("Vary: Accept-Encoding\r\n")
+                assert !raw2_s.contains("vary: Accept-Encoding\r\n")
+                match e2.gzip_wire {
+                    .Some(gw) => {
+                        let gw_s: str = std.text.from_utf8_lossy(gw.view_of()[0u64..e2.gzip_head_len])
+                        assert gw_s.contains("Vary: Accept-Encoding\r\n")
+                        assert !gw_s.contains("vary: Accept-Encoding\r\n")
+                    },
+                    .None => assert false,
+                }
+            },
+            .None => assert false,
+        }
+    }
+}

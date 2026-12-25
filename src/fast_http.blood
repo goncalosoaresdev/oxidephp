@@ -52,6 +52,10 @@ priv const PATH_HEALTHZ_BYTES: [u8; 8] = [47u8, 104u8, 101u8, 97u8, 108u8, 116u8
 priv const PATH_UP_BYTES: [u8; 3] = [47u8, 117u8, 112u8]
 priv const PATH_STATS_BYTES: [u8; 13] = [47u8, 95u8, 111u8, 120u8, 105u8, 100u8, 101u8, 47u8, 115u8, 116u8, 97u8, 116u8, 115u8]
 priv const HDR_XFF_BYTES: [u8; 15] = [120u8, 45u8, 102u8, 111u8, 114u8, 119u8, 97u8, 114u8, 100u8, 101u8, 100u8, 45u8, 102u8, 111u8, 114u8]
+priv const HDR_X_FORWARDED_PROTO_BYTES: [u8; 17] = [
+    120u8, 45u8, 102u8, 111u8, 114u8, 119u8, 97u8, 114u8, 100u8, 101u8, 100u8,
+    45u8, 112u8, 114u8, 111u8, 116u8, 111u8,
+]
 priv const HDR_XREQID_BYTES: [u8; 12] = [120u8, 45u8, 114u8, 101u8, 113u8, 117u8, 101u8, 115u8, 116u8, 45u8, 105u8, 100u8]
 priv const HDR_IF_NONE_MATCH_BYTES: [u8; 13] = [105u8, 102u8, 45u8, 110u8, 111u8, 110u8, 101u8, 45u8, 109u8, 97u8, 116u8, 99u8, 104u8]
 priv const HDR_RANGE_BYTES: [u8; 5] = [114u8, 97u8, 110u8, 103u8, 101u8]
@@ -95,6 +99,7 @@ priv struct FastConn {
     req_id: str,
     req_trace_id: str,
     cache_host: Vec<u8>,
+    cache_https: bool,
     cache_target: Vec<u8>,
     rx: std.bytes.Bytes,
     rx_at: u64,
@@ -131,6 +136,7 @@ priv fn new_fast_conn(gen: u32) -> FastConn {
         req_id: "",
         req_trace_id: "",
         cache_host: Vec.new(),
+        cache_https: false,
         cache_target: Vec.new(),
         rx: std.bytes.Bytes.new(),
         rx_at: 0u64,
@@ -164,6 +170,7 @@ priv fn new_fast_conn(gen: u32) -> FastConn {
 /// Zero-copy per-shard L1 edge cache holding pre-serialized HTTP/1.1 wire responses.
 priv struct FastShardL1 {
     host_bytes: Vec<u8>,
+    is_https: bool,
     target_bytes: Vec<u8>,
     date_ms_sec: u64,
     entry: Option<CachedEntry>,
@@ -172,6 +179,7 @@ priv struct FastShardL1 {
 priv fn new_fast_shard_l1() -> FastShardL1 {
     FastShardL1 {
         host_bytes: Vec.new(),
+        is_https: false,
         target_bytes: Vec.new(),
         date_ms_sec: 0u64,
         entry: Option.None,
@@ -203,6 +211,22 @@ priv fn fast_bytes_eq(a: [u8], b: [u8]) -> bool {
     let i: u64 = 0u64
     while i < n {
         if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Zero-allocation comparison of a pre-lowercased ASCII byte slice against an incoming slice.
+@overflow(wrap)
+@inline
+priv fn fast_bytes_eq_ascii_ci(lower_stored: [u8], incoming: [u8]) -> bool {
+    let n: u64 = lower_stored.len()
+    if n != incoming.len() { return false }
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = incoming[i]
+        let lc: u8 = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        if lower_stored[i] != lc { return false }
         i += 1u64
     }
     true
@@ -278,6 +302,162 @@ priv fn find_header_val_slice(raw: [u8], target_lower: [u8]) -> Option<[u8]> fro
     Option.None
 }
 
+/// Return the LAST matching header value slice in wire order so proxy-appended headers win over
+/// earlier attacker-supplied headers with the same name.
+@overflow(wrap)
+@inline
+priv fn find_last_header_val_slice(raw: [u8], target_lower: [u8]) -> Option<[u8]> from { raw } {
+    let n: u64 = raw.len()
+    let tlen: u64 = target_lower.len()
+    let pos: u64 = 0u64
+    let found: Option<[u8]> = Option.None
+    while pos < n {
+        let start: u64 = pos
+        while pos < n && raw[pos] != 10u8 { pos += 1u64 }
+        let end: u64 = pos
+        if pos < n { pos += 1u64 }
+        if end > start && raw[end - 1u64] == 13u8 { end -= 1u64 }
+        let colon: u64 = start
+        while colon < end && raw[colon] != 58u8 { colon += 1u64 }
+        if colon - start == tlen {
+            let i: u64 = 0u64
+            let eq: bool = true
+            while i < tlen {
+                let c: u8 = raw[start + i]
+                let lc: u8 = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+                if lc != target_lower[i] {
+                    eq = false
+                    break
+                }
+                i += 1u64
+            }
+            if eq {
+                let vs: u64 = colon + 1u64
+                while vs < end && (raw[vs] == 32u8 || raw[vs] == 9u8) { vs += 1u64 }
+                let ve: u64 = end
+                while ve > vs && (raw[ve - 1u64] == 32u8 || raw[ve - 1u64] == 9u8) { ve -= 1u64 }
+                found = Option.Some(raw[vs..ve])
+            }
+        }
+    }
+    found
+}
+
+/// Collect ALL matching header values in wire order joined with `", "`.
+/// Preserves a zero-buffer fast path when 0 or 1 header lines match.
+@overflow(wrap)
+pub fn collect_header_vals_joined(raw: [u8], target_lower: [u8]) -> str {
+    let n: u64 = raw.len()
+    let tlen: u64 = target_lower.len()
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    let first_start: u64 = 0u64
+    let first_end: u64 = 0u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while pos < n {
+        let start: u64 = pos
+        while pos < n && raw[pos] != 10u8 { pos += 1u64 }
+        let end: u64 = pos
+        if pos < n { pos += 1u64 }
+        if end > start && raw[end - 1u64] == 13u8 { end -= 1u64 }
+        let colon: u64 = start
+        while colon < end && raw[colon] != 58u8 { colon += 1u64 }
+        if colon - start == tlen {
+            let i: u64 = 0u64
+            let eq: bool = true
+            while i < tlen {
+                let c: u8 = raw[start + i]
+                let lc: u8 = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+                if lc != target_lower[i] {
+                    eq = false
+                    break
+                }
+                i += 1u64
+            }
+            if eq {
+                let vs: u64 = colon + 1u64
+                while vs < end && (raw[vs] == 32u8 || raw[vs] == 9u8) { vs += 1u64 }
+                let ve: u64 = end
+                while ve > vs && (raw[ve - 1u64] == 32u8 || raw[ve - 1u64] == 9u8) { ve -= 1u64 }
+                if ve > vs {
+                    if count == 0u64 {
+                        first_start = vs
+                        first_end = ve
+                        count = 1u64
+                    } else if count == 1u64 {
+                        out = std.bytes.Bytes.with_capacity((first_end - first_start) + 2u64 + (ve - vs))
+                        out.push_bytes(raw[first_start..first_end])
+                        out.push_str(", ")
+                        out.push_bytes(raw[vs..ve])
+                        count = 2u64
+                    } else {
+                        out.push_str(", ")
+                        out.push_bytes(raw[vs..ve])
+                        count += 1u64
+                    }
+                }
+            }
+        }
+    }
+    if count == 0u64 {
+        ""
+    } else if count == 1u64 {
+        std.text.from_utf8_lossy(raw[first_start..first_end])
+    } else {
+        std.text.from_utf8_lossy(out.view_of())
+    }
+}
+
+/// Resolve client IP across all wire-order `X-Forwarded-For` header lines when `peer_ip` is trusted.
+pub fn resolve_client_ip_from_headers(tp: TrustedProxies, peer_ip: str, raw_hdrs: [u8]) -> str {
+    if trusted_proxies_empty(tp) { return peer_ip.clone() }
+    if !is_ip_trusted(tp, peer_ip.clone()) { return peer_ip.clone() }
+    let xff_s: str = collect_header_vals_joined(raw_hdrs, HDR_XFF_BYTES[0u64..15u64])
+    resolve_client_ip(tp, peer_ip, xff_s)
+}
+
+/// Determine whether a request arrived over HTTPS according to a trusted peer's `X-Forwarded-Proto`.
+/// Uses the last matching header line (and rightmost comma-separated token) so proxy-appended values win.
+@overflow(wrap)
+pub fn request_is_https(raw_hdrs: [u8], peer_trusted: bool) -> bool {
+    if !peer_trusted { return false }
+    match find_last_header_val_slice(raw_hdrs, HDR_X_FORWARDED_PROTO_BYTES[0u64..17u64]) {
+        .Some(v) => {
+            let end: u64 = v.len()
+            while end > 0u64 && (v[end - 1u64] == 32u8 || v[end - 1u64] == 9u8) { end -= 1u64 }
+            let start: u64 = end
+            while start > 0u64 && v[start - 1u64] != 44u8 { start -= 1u64 }
+            while start < end && (v[start] == 32u8 || v[start] == 9u8) { start += 1u64 }
+            if end - start != 5u64 { return false }
+            let https_b: [u8; 5] = [104u8, 116u8, 116u8, 112u8, 115u8]
+            let i: u64 = 0u64
+            while i < 5u64 {
+                let c: u8 = v[start + i]
+                let lc: u8 = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+                if lc != https_b[i] { return false }
+                i += 1u64
+            }
+            true
+        },
+        .None => false,
+    }
+}
+
+/// Clamp request timeout from `X-Oxide-Deadline-Ms` when the peer is authorized to set gateway deadlines.
+/// Uses the last matching header value so a gateway-appended header overrides earlier spoofed values.
+pub fn resolve_gateway_deadline_ms(raw_hdrs: [u8], base_timeout_ms: u64, peer_allowed: bool) -> u64 {
+    if !peer_allowed { return base_timeout_ms }
+    if find_last_header_val_slice(raw_hdrs, HDR_DEADLINE_MS_BYTES[0u64..19u64]) is .Some(dl_b) {
+        if parse_u64_simple(trim_ascii(std.text.from_utf8_lossy(dl_b))) is .Some(dl_ms) {
+            if dl_ms > 0u64 {
+                let clamped: u64 = std.num.max<u64>(dl_ms, 10u64)
+                if clamped < base_timeout_ms { return clamped }
+            }
+        }
+    }
+    base_timeout_ms
+}
+
 priv const HDR_AUTHORIZATION_BYTES: [u8; 13] = [97u8, 117u8, 116u8, 104u8, 111u8, 114u8, 105u8, 122u8, 97u8, 116u8, 105u8, 111u8, 110u8]
 priv const HDR_COOKIE_BYTES: [u8; 6] = [99u8, 111u8, 111u8, 107u8, 105u8, 101u8]
 priv const HDR_ACCEPT_ENC_BYTES: [u8; 15] = [97u8, 99u8, 99u8, 101u8, 112u8, 116u8, 45u8, 101u8, 110u8, 99u8, 111u8, 100u8, 105u8, 110u8, 103u8]
@@ -285,11 +465,12 @@ priv const HDR_HOST_BYTES: [u8; 4] = [104u8, 111u8, 115u8, 116u8]
 
 @overflow(wrap)
 @inline
-priv fn head_cache_eligible(head: http.RequestHead, raw_hdrs: [u8]) -> bool {
+pub fn head_cache_eligible(head: http.RequestHead, raw_hdrs: [u8]) -> bool {
     if head.method != http.Method.Get && head.method != http.Method.Head { return false }
-    if head.header_count <= 1u32 { return true }
+    if raw_hdrs.len() == 0u64 { return true }
     if slice_has_header_ci(raw_hdrs, HDR_AUTHORIZATION_BYTES[0u64..13u64]) { return false }
     if slice_has_header_ci(raw_hdrs, HDR_COOKIE_BYTES[0u64..6u64]) { return false }
+    if slice_has_header_ci(raw_hdrs, HDR_RANGE_BYTES[0u64..5u64]) { return false }
     true
 }
 
@@ -350,6 +531,15 @@ priv fn close_slot_file(mut slot: FastConn) needs { std.sys.Net } {
     }
 }
 
+@inline
+priv fn reset_chunk_buffers(mut slot: FastConn) {
+    slot.chunk_head_rx = Vec.new()
+    slot.chunk_body.clear()
+    if slot.chunk_body.cap() > RX_COMPACT_CAP {
+        slot.chunk_body = std.bytes.Bytes.new()
+    }
+}
+
 priv fn close_fast_slot(
     mut poller: std.sys.Poller,
     mut slot: FastConn,
@@ -387,9 +577,9 @@ priv fn close_fast_slot(
     }
     slot.tx_sent = 0u64
     slot.chunked_active = false
-    slot.chunk_head_rx.clear()
-    slot.chunk_body.clear()
+    reset_chunk_buffers(mut slot)
     slot.cache_host.clear()
+    slot.cache_https = false
     slot.cache_target.clear()
     let next_gen: u32 = if slot.gen >= 0x7FFF_FFFEu32 { 1u32 } else { slot.gen + 1u32 }
     slot.gen = next_gen
@@ -572,6 +762,9 @@ priv fn flush_slot_tx(
     }
     if slot.tx_sent >= slot.tx.len() {
         slot.tx.clear()
+        if slot.tx.cap() > RX_COMPACT_CAP {
+            slot.tx = std.bytes.Bytes.new()
+        }
         slot.tx_sent = 0u64
         if slot.file_fd >= 0i32 {
             slot.state = CONN_SENDFILE
@@ -635,14 +828,10 @@ priv fn client_trace_id(raw_hdrs: [u8]) -> str needs { PhpHost } {
     }
 }
 
-/// Client IP after resolving X-Forwarded-For from trusted proxies.
+/// Client IP after resolving all X-Forwarded-For header lines from trusted proxies.
 priv fn slot_client_ip(opts: ShardOpts, slot: FastConn, raw_hdrs: [u8]) -> str {
     if !opts.has_trusted_proxies { return slot.peer_ip.clone() }
-    let xff_s: str = match find_header_val_slice(raw_hdrs, HDR_XFF_BYTES[0u64..15u64]) {
-        .Some(v) => std.text.from_utf8_lossy(v),
-        .None => "",
-    }
-    resolve_client_ip(opts.trusted_proxies, slot.peer_ip.clone(), xff_s)
+    resolve_client_ip_from_headers(opts.trusted_proxies, slot.peer_ip.clone(), raw_hdrs)
 }
 
 /// Latency and access log for a static file or an edge cache hit (`source`: TIME_SRC_*).
@@ -748,6 +937,7 @@ priv fn try_serve_fast_cache_hit(
     raw_hdrs: [u8],
     target_b: [u8],
     host_b: [u8],
+    is_https: bool,
     date_37: [u8],
     now_ms: u64,
     now_ns: u64,
@@ -770,7 +960,11 @@ priv fn try_serve_fast_cache_hit(
     let cur_sec: u64 = now_ms / 1000u64
 
     // 1. ZERO-ALLOC, ZERO-COPY shard-local L1 wire cache hit!
-    if host_b.len() > 0u64 && fast_bytes_eq(l1.target_bytes.view_of(), target_b) && fast_bytes_eq(l1.host_bytes.view_of(), host_b) {
+    if host_b.len() > 0u64
+        && l1.is_https == is_https
+        && fast_bytes_eq(l1.target_bytes.view_of(), target_b)
+        && fast_bytes_eq_ascii_ci(l1.host_bytes.view_of(), host_b)
+    {
         if l1.date_ms_sec != cur_sec {
             if move std.Option.take(mut l1.entry) is .Some(e) {
                 patch_entry_dates(mut e, date_37)
@@ -801,9 +995,7 @@ priv fn try_serve_fast_cache_hit(
     }
 
     // 2. Fallback to shared ShardedCache; on hit promote into shard-local L1!
-    let host_s: str = if host_b.len() > 0u64 { std.text.from_utf8_lossy(host_b) } else { "localhost" }
-    let target_s: str = std.text.from_utf8_lossy(target_b)
-    let key: str = "$host_s|$target_s"
+    let key: str = build_edge_cache_key(host_b, is_https, target_b)
     let promoted: Option<CachedEntry> = std.sync.Shared.with<RuntimeShared, Option<CachedEntry>>(
         shared,
         |st: RuntimeShared| -> Option<CachedEntry> { shard_get_entry(st, shard_idx, key, now_ns) },
@@ -823,7 +1015,8 @@ priv fn try_serve_fast_cache_hit(
         }
         let closed: bool = send_wire_direct(mut poller, mut slot, slot_idx, wire_v, !keep_alive, now_ms, idle_ms, write_ms)
         if host_b.len() > 0u64 {
-            l1.host_bytes = host_b.to_vec()
+            l1.host_bytes = to_ascii_lower_bytes(host_b)
+            l1.is_https = is_https
             l1.target_bytes = target_b.to_vec()
             l1.date_ms_sec = cur_sec
             l1.entry = Option.Some(move entry)
@@ -996,6 +1189,8 @@ priv fn dispatch_parsed_request(
         }
     }
 
+    let peer_trusted: bool = opts.has_trusted_proxies && is_ip_trusted(opts.trusted_proxies, slot.peer_ip.clone())
+
     // 4. Fast path: GET/HEAD on OXIDE_CACHE_PREFIXES -> shard-local L1 / shared L2 wire cache!
     //    On cache miss, falls through to non-blocking async PHP execution with REQ_FLAG_CACHE_FILL!
     let want_cache_fill: bool = false
@@ -1009,6 +1204,7 @@ priv fn dispatch_parsed_request(
         } else {
             find_header_val_slice(raw_hdrs, HDR_HOST_BYTES[0u64..4u64]) ?? target_b[0u64..0u64]
         }
+        let is_https: bool = request_is_https(raw_hdrs, peer_trusted)
         let (hit, closed) = try_serve_fast_cache_hit(
             mut poller,
             mut slot,
@@ -1020,6 +1216,7 @@ priv fn dispatch_parsed_request(
             raw_hdrs,
             target_b,
             host_b,
+            is_https,
             date_37,
             now_ms,
             now_ns,
@@ -1034,7 +1231,8 @@ priv fn dispatch_parsed_request(
         // Only a GET may fill the cache: a HEAD response has no body to store
         if opts.cache_ttl_secs > 0u64 && head.method == http.Method.Get {
             want_cache_fill = true
-            slot.cache_host = host_b.to_vec()
+            slot.cache_host = to_ascii_lower_bytes(host_b)
+            slot.cache_https = is_https
             slot.cache_target = target_b.to_vec()
         }
     }
@@ -1049,7 +1247,7 @@ priv fn dispatch_parsed_request(
         | (if keep_alive { REQ_FLAG_KEEP_ALIVE } else { 0i32 })
         | (if want_cache_fill { REQ_FLAG_CACHE_FILL } else { 0i32 })
         | (if head.minor == 0u8 { REQ_FLAG_HTTP10 } else { 0i32 })
-        | (if opts.has_trusted_proxies && is_ip_trusted(opts.trusted_proxies, slot.peer_ip.clone()) { REQ_FLAG_TRUST_FORWARDED } else { 0i32 })
+        | (if peer_trusted { REQ_FLAG_TRUST_FORWARDED } else { 0i32 })
 
     // Optional trusted proxy client IP resolution (zero cost when trusted_proxies is empty!)
     let resolved_ip_owned: Vec<u8> = Vec.new()
@@ -1074,17 +1272,12 @@ priv fn dispatch_parsed_request(
         }
     }
 
-    // Optional gateway deadline clamping (X-Oxide-Deadline-Ms)
-    let eff_timeout_ms: u64 = req_timeout_ms
-    if opts.gateway_mode {
-        if find_header_val_slice(raw_hdrs, HDR_DEADLINE_MS_BYTES[0u64..19u64]) is .Some(dl_b) {
-            if parse_u64_simple(trim_ascii(std.text.from_utf8_lossy(dl_b))) is .Some(dl_ms) {
-                if dl_ms > 0u64 {
-                    let clamped: u64 = std.num.max<u64>(dl_ms, 10u64)
-                    if clamped < eff_timeout_ms { eff_timeout_ms = clamped }
-                }
-            }
-        }
+    // Optional gateway deadline clamping (X-Oxide-Deadline-Ms): when trusted_proxies is configured,
+    // only trusted peers may clamp deadlines; otherwise preserve standalone gateway_mode behavior.
+    let eff_timeout_ms: u64 = if opts.gateway_mode {
+        resolve_gateway_deadline_ms(raw_hdrs, req_timeout_ms, !opts.has_trusted_proxies || peer_trusted)
+    } else {
+        req_timeout_ms
     }
 
     if opts.access_log != ACCESS_LOG_OFF {
@@ -1221,8 +1414,7 @@ priv fn process_slot_rx(
             let head: http.RequestHead = slot.chunk_head
             let h_bytes: Vec<u8> = slot.chunk_head_rx.clone()
             let b_bytes: Vec<u8> = slot.chunk_body.view_of().to_vec()
-            slot.chunk_head_rx.clear()
-            slot.chunk_body.clear()
+            reset_chunk_buffers(mut slot)
             compact_slot_rx(mut slot)
             let closed: bool = dispatch_parsed_request(
                 mut poller,
@@ -1572,61 +1764,76 @@ priv fn drain_fast_php_completions(
                     }
                 }
             } else if is_cacheable && deferred_job != 0u64 {
-                let csizes: Vec<u64> = [0u64, 0u64, 0u64]
-                PhpHost.cache_job_sizes(deferred_job, mut csizes.view_of_mut())
-                let ct_len: u64 = csizes[0u64]
-                let hdr_len: u64 = csizes[1u64]
-                let body_len: u64 = csizes[2u64]
-                let ct_b: Vec<u8> = std.Vec.with_capacity_u8(std.num.max<u64>(ct_len, 1u64))
-                std.Vec.resize_u8(mut ct_b, std.num.max<u64>(ct_len, 1u64), 0u8)
-                let hdr_b: Vec<u8> = std.Vec.with_capacity_u8(std.num.max<u64>(hdr_len, 1u64))
-                std.Vec.resize_u8(mut hdr_b, std.num.max<u64>(hdr_len, 1u64), 0u8)
-                let body_b: Vec<u8> = std.Vec.with_capacity_u8(std.num.max<u64>(body_len, 1u64))
-                std.Vec.resize_u8(mut body_b, std.num.max<u64>(body_len, 1u64), 0u8)
-                PhpHost.take_cache_job(pool_handle, deferred_job, mut ct_b.view_of_mut(), mut hdr_b.view_of_mut(), mut body_b.view_of_mut())
+                if !slot_alive {
+                    let empty1: Vec<u8> = [0u8]
+                    let empty2: Vec<u8> = [0u8]
+                    let empty3: Vec<u8> = [0u8]
+                    PhpHost.take_cache_job(pool_handle, deferred_job, mut empty1.view_of_mut(), mut empty2.view_of_mut(), mut empty3.view_of_mut())
+                } else {
+                    let csizes: Vec<u64> = [0u64, 0u64, 0u64]
+                    PhpHost.cache_job_sizes(deferred_job, mut csizes.view_of_mut())
+                    let ct_len: u64 = csizes[0u64]
+                    let hdr_len: u64 = csizes[1u64]
+                    let body_len: u64 = csizes[2u64]
+                    let ct_b: Vec<u8> = std.Vec.with_capacity_u8(std.num.max<u64>(ct_len, 1u64))
+                    std.Vec.resize_u8(mut ct_b, std.num.max<u64>(ct_len, 1u64), 0u8)
+                    let hdr_b: Vec<u8> = std.Vec.with_capacity_u8(std.num.max<u64>(hdr_len, 1u64))
+                    std.Vec.resize_u8(mut hdr_b, std.num.max<u64>(hdr_len, 1u64), 0u8)
+                    let body_b: Vec<u8> = std.Vec.with_capacity_u8(std.num.max<u64>(body_len, 1u64))
+                    std.Vec.resize_u8(mut body_b, std.num.max<u64>(body_len, 1u64), 0u8)
+                    PhpHost.take_cache_job(pool_handle, deferred_job, mut ct_b.view_of_mut(), mut hdr_b.view_of_mut(), mut body_b.view_of_mut())
 
-                if slot_alive {
                     let ct_s: str = if ct_len > 0u64 { std.text.from_utf8_lossy(ct_b.view_of()[0u64..ct_len]) } else { "text/plain; charset=utf-8" }
                     let hdr_s: str = if hdr_len > 0u64 { std.text.from_utf8_lossy(hdr_b.view_of()[0u64..hdr_len]) } else { "" }
                     let ttl_s: u64 = parse_cache_control_ttl(hdr_s.clone()) ?? opts.cache_ttl_secs
-                    let ttl_ns: u64 = ttl_s * 1_000_000_000u64
-                    let req_enc: Encoding = if enc_bits == 2u64 { Encoding.Zstd } else if enc_bits == 1u64 { Encoding.Gzip } else { Encoding.None }
-                    let (entry, miss_wire, did_comp) = build_cache_entry_and_miss_wire(
-                        resp_status,
-                        ct_s,
-                        hdr_s,
-                        body_b.view_of()[0u64..body_len],
-                        done_ns + ttl_ns,
-                        date_37,
-                        req_enc,
-                        close_after,
-                        is_head_req,
-                    )
-                    let host_s: str = if slots[sidx_u64].cache_host.len() > 0u64 {
-                        std.text.from_utf8_lossy(slots[sidx_u64].cache_host.view_of())
-                    } else {
-                        "localhost"
-                    }
-                    let target_s: str = std.text.from_utf8_lossy(slots[sidx_u64].cache_target.view_of())
-                    let cache_key: str = "$host_s|$target_s"
-                    std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| {
-                        shard_put_entry(st, cache_key, entry, ttl_ns, done_ns)
-                        let _ = st.cache_misses.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
-                        if did_comp {
-                            let _ = st.compressed_responses.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                    let body_v: [u8] = body_b.view_of()[0u64..body_len]
+
+                    let resp_wire: Vec<u8> = if ttl_s > 0u64 && is_edge_cacheable_body_len(body_len) {
+                        let ttl_ns: u64 = ttl_s * 1_000_000_000u64
+                        let req_enc: Encoding = if enc_bits == 2u64 { Encoding.Zstd } else if enc_bits == 1u64 { Encoding.Gzip } else { Encoding.None }
+                        let (entry_opt, miss_wire, did_comp) = build_cache_entry_and_miss_wire(
+                            resp_status,
+                            ct_s,
+                            hdr_s,
+                            body_v,
+                            done_ns + ttl_ns,
+                            date_37,
+                            req_enc,
+                            close_after,
+                            is_head_req,
+                        )
+                        if move entry_opt is .Some(entry) {
+                            let cache_key: str = build_edge_cache_key(
+                                slots[sidx_u64].cache_host.view_of(),
+                                slots[sidx_u64].cache_https,
+                                slots[sidx_u64].cache_target.view_of(),
+                            )
+                            std.sync.Shared.with<RuntimeShared, ()>(shared, |st: RuntimeShared| {
+                                shard_put_entry(st, cache_key, entry, ttl_ns, done_ns)
+                                let _ = st.cache_misses.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                                if did_comp {
+                                    let _ = st.compressed_responses.value.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                                }
+                            })
+                            if slots[sidx_u64].cache_host.len() > 0u64 {
+                                l1.host_bytes = slots[sidx_u64].cache_host.clone()
+                                l1.is_https = slots[sidx_u64].cache_https
+                                l1.target_bytes = slots[sidx_u64].cache_target.clone()
+                                l1.date_ms_sec = now_ms / 1000u64
+                                l1.entry = Option.Some(move entry)
+                            }
                         }
-                    })
-                    if slots[sidx_u64].cache_host.len() > 0u64 {
-                        l1.host_bytes = slots[sidx_u64].cache_host.clone()
-                        l1.target_bytes = slots[sidx_u64].cache_target.clone()
-                        l1.date_ms_sec = now_ms / 1000u64
-                        l1.entry = Option.Some(move entry)
+                        move miss_wire
+                    } else {
+                        let (w, _, _) = format_wire_response_vec(resp_status, ct_s, hdr_s, body_v, date_37, close_after, is_head_req)
+                        move w
                     }
                     slots[sidx_u64].cache_host.clear()
+                    slots[sidx_u64].cache_https = false
                     slots[sidx_u64].cache_target.clear()
                     if complete_php_slot(
                         mut poller, mut slots[sidx_u64], sidx, shard_idx, pool_handle, shared, opts,
-                        cache_prefixes, mut l1, conn_limits, max_body, miss_wire.view_of(),
+                        cache_prefixes, mut l1, conn_limits, max_body, resp_wire.view_of(),
                         resp_status, is_stream, timed_out, close_after, date_37,
                         healthz_ok_wire, healthz_starting_wire, healthz_draining_wire, overloaded_wire,
                         now_ms, done_ns, draining, idle_ms, write_ms, req_timeout_ms, mut req_seq,

@@ -193,7 +193,7 @@ pub fn escape_json_str(s: str) -> str {
     let i: u64 = 0u64
     while i < n {
         let c: u8 = s.byte(i)
-        if c == 34u8 || c == 92u8 || c < 32u8 {
+        if c == 34u8 || c == 92u8 || c < 32u8 || c == 127u8 {
             needs_esc = true
             break
         }
@@ -209,8 +209,45 @@ pub fn escape_json_str(s: str) -> str {
         else if c == 10u8 { out.push_str("\\n") }
         else if c == 13u8 { out.push_str("\\r") }
         else if c == 9u8 { out.push_str("\\t") }
+        else if c == 127u8 { out.push_str("\\u007f") }
         else if c < 32u8 { out.push_byte(32u8) }
         else { out.push_byte(c) }
+        j += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Escape ASCII control characters (`< 0x20` and `0x7f`) in pretty access log fields so
+/// untrusted input (path, client_ip, req_id) cannot forge log lines or inject ANSI escapes.
+pub fn sanitize_log_str(s: str) -> str {
+    let n: u64 = s.len()
+    let needs_esc: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = s.byte(i)
+        if c < 32u8 || c == 127u8 {
+            needs_esc = true
+            break
+        }
+        i += 1u64
+    }
+    if !needs_esc { return s.clone() }
+    let hex: [u8; 16] = [
+        48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+        56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+    ]
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 16u64)
+    let j: u64 = 0u64
+    while j < n {
+        let c: u8 = s.byte(j)
+        if c < 32u8 || c == 127u8 {
+            out.push_byte(92u8)  // '\'
+            out.push_byte(120u8) // 'x'
+            out.push_byte(hex[(c >> 4u8).to_u64()])
+            out.push_byte(hex[(c & 15u8).to_u64()])
+        } else {
+            out.push_byte(c)
+        }
         j += 1u64
     }
     std.text.from_utf8_lossy(out.view_of())
@@ -246,8 +283,12 @@ pub fn format_access_log_line(
         let tid: str = if trace_id.len() > 0u64 { ",\"trace_id\":\"$trace_id\"" } else { "" }
         "{\"event\":\"http_access\",\"method\":\"$method\",\"path\":\"$ep\",\"status\":$status,\"latency_ms\":$lat_ms,\"client_ip\":\"$eip\",\"request_id\":\"$erid\"$tid}"
     } else {
-        let tid: str = if trace_id.len() > 0u64 { " trace_id=$trace_id" } else { "" }
-        "[access] $method $path -> $status (${lat_ms}ms) ip=$client_ip req_id=$req_id$tid"
+        let sp: str = sanitize_log_str(path)
+        let sip: str = sanitize_log_str(client_ip)
+        let srid: str = sanitize_log_str(req_id)
+        let stid: str = sanitize_log_str(trace_id)
+        let tid: str = if stid.len() > 0u64 { " trace_id=$stid" } else { "" }
+        "[access] $method $sp -> $status (${lat_ms}ms) ip=$sip req_id=$srid$tid"
     }
 }
 

@@ -1,6 +1,14 @@
 namespace oxidephp
 
 pub const COMPRESS_MIN_BYTES: u64 = 256u64
+/// Cap cacheable response bodies at 1 MiB (matching STATIC_COMPRESS_MAX_BYTES) so huge responses
+/// cannot pin multi-GB RAM across raw + gzip + zstd variants in the edge cache.
+pub const EDGE_CACHE_MAX_BODY_BYTES: u64 = 1048576u64
+
+@inline
+pub fn is_edge_cacheable_body_len(body_len: u64) -> bool {
+    body_len <= EDGE_CACHE_MAX_BODY_BYTES
+}
 
 @derive(Copy, std.Eq, std.Show)
 pub enum Encoding {
@@ -24,6 +32,33 @@ pub struct CachedEntry {
 
 priv fn ascii_lower(b: u8) -> u8 {
     if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// ASCII-lowercase a byte slice into a newly allocated `Vec<u8>`.
+@overflow(wrap)
+pub fn to_ascii_lower_bytes(b: [u8]) -> Vec<u8> {
+    let n: u64 = b.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(ascii_lower(b[i]))
+        i += 1u64
+    }
+    move out
+}
+
+/// Canonical edge-cache key `"<host_lower>|<scheme>|<target>"` so Host casing is normalized
+/// and HTTP vs HTTPS responses behind TLS-terminating proxies cannot poison each other.
+pub fn build_edge_cache_key(host_b: [u8], is_https: bool, target_b: [u8]) -> str {
+    let host_lower: str = if host_b.len() > 0u64 {
+        let lb: Vec<u8> = to_ascii_lower_bytes(host_b)
+        std.text.from_utf8_lossy(lb.view_of())
+    } else {
+        "localhost"
+    }
+    let scheme: str = if is_https { "https" } else { "http" }
+    let target_s: str = std.text.from_utf8_lossy(target_b)
+    "$host_lower|$scheme|$target_s"
 }
 
 /// Zero-allocation ASCII case-insensitive equality of `s[from..to]` against `lit`.
@@ -422,6 +457,8 @@ pub fn patch_entry_dates(mut entry: CachedEntry, date_37: [u8]) {
 }
 
 /// Build a compact wire-only `CachedEntry` and matching MISS wire response in one pass using native C libzstd/zlib.
+/// Returns `(None, wire, false)` when `raw_body` exceeds `EDGE_CACHE_MAX_BODY_BYTES` so oversized responses
+/// are streamed directly to the caller without being stored in the edge cache.
 pub fn build_cache_entry_and_miss_wire(
     status: u16,
     content_type: str,
@@ -432,26 +469,38 @@ pub fn build_cache_entry_and_miss_wire(
     req_enc: Encoding,
     req_close: bool,
     req_is_head: bool,
-) -> (CachedEntry, Vec<u8>, bool) needs { PhpHost } {
+) -> (Option<CachedEntry>, Vec<u8>, bool) needs { PhpHost } {
+    if !is_edge_cacheable_body_len(raw_body.len()) {
+        let (w, _, _) = format_wire_response_vec(status, content_type, headers, raw_body, date_37, req_close, req_is_head)
+        return (Option.None, move w, false)
+    }
+
     let compressible: bool = raw_body.len() >= COMPRESS_MIN_BYTES
         && is_compressible_content_type(content_type.clone())
         && !headers_contain_name(headers.clone(), "content-encoding")
 
     let zstd_opt: Option<Vec<u8>> = if compressible { zstd_if_smaller(raw_body) } else { Option.None }
     let gzip_opt: Option<Vec<u8>> = if compressible { gzip_if_smaller(raw_body) } else { Option.None }
+    let has_compressed: bool = (zstd_opt is .Some(_)) || (gzip_opt is .Some(_))
+    let vary_line: str = if has_compressed && !headers_contain_name(headers.clone(), "vary") {
+        "vary: Accept-Encoding\r\n"
+    } else {
+        ""
+    }
 
-    let hit_headers: str = if headers.len() == 0u64 {
+    let hit_base: str = if headers.len() == 0u64 {
         "x-oxide-cache: HIT\r\n"
     } else {
         "${headers}x-oxide-cache: HIT\r\n"
     }
-    let hit_gzip_headers: str = "${hit_headers}content-encoding: gzip\r\nvary: Accept-Encoding\r\n"
-    let hit_zstd_headers: str = "${hit_headers}content-encoding: zstd\r\nvary: Accept-Encoding\r\n"
+    let hit_raw_headers: str = "${hit_base}${vary_line}"
+    let hit_gzip_headers: str = "${hit_base}content-encoding: gzip\r\n${vary_line}"
+    let hit_zstd_headers: str = "${hit_base}content-encoding: zstd\r\n${vary_line}"
 
     let (raw_wire, date_off, raw_head_len) = format_wire_response_vec(
         status,
         content_type.clone(),
-        hit_headers,
+        hit_raw_headers,
         raw_body,
         date_37,
         false,
@@ -480,6 +529,7 @@ pub fn build_cache_entry_and_miss_wire(
     } else {
         "${headers}x-oxide-cache: MISS\r\n"
     }
+    let miss_raw_hdrs: str = "${miss_base_hdrs}${vary_line}"
     let did_comp: bool = false
     let miss_wire: Vec<u8> = match req_enc {
         Encoding.Zstd => match zstd_opt {
@@ -488,7 +538,7 @@ pub fn build_cache_entry_and_miss_wire(
                 let (w, _, _) = format_wire_response_vec(
                     status,
                     content_type.clone(),
-                    "${miss_base_hdrs}content-encoding: zstd\r\nvary: Accept-Encoding\r\n",
+                    "${miss_base_hdrs}content-encoding: zstd\r\n${vary_line}",
                     zb.view_of(),
                     date_37,
                     req_close,
@@ -497,7 +547,7 @@ pub fn build_cache_entry_and_miss_wire(
                 move w
             },
             .None => {
-                let (w, _, _) = format_wire_response_vec(status, content_type.clone(), miss_base_hdrs.clone(), raw_body, date_37, req_close, req_is_head)
+                let (w, _, _) = format_wire_response_vec(status, content_type.clone(), miss_raw_hdrs.clone(), raw_body, date_37, req_close, req_is_head)
                 move w
             },
         },
@@ -507,7 +557,7 @@ pub fn build_cache_entry_and_miss_wire(
                 let (w, _, _) = format_wire_response_vec(
                     status,
                     content_type.clone(),
-                    "${miss_base_hdrs}content-encoding: gzip\r\nvary: Accept-Encoding\r\n",
+                    "${miss_base_hdrs}content-encoding: gzip\r\n${vary_line}",
                     gb.view_of(),
                     date_37,
                     req_close,
@@ -516,18 +566,18 @@ pub fn build_cache_entry_and_miss_wire(
                 move w
             },
             .None => {
-                let (w, _, _) = format_wire_response_vec(status, content_type.clone(), miss_base_hdrs.clone(), raw_body, date_37, req_close, req_is_head)
+                let (w, _, _) = format_wire_response_vec(status, content_type.clone(), miss_raw_hdrs.clone(), raw_body, date_37, req_close, req_is_head)
                 move w
             },
         },
         Encoding.None => {
-            let (w, _, _) = format_wire_response_vec(status, content_type, miss_base_hdrs, raw_body, date_37, req_close, req_is_head)
+            let (w, _, _) = format_wire_response_vec(status, content_type, miss_raw_hdrs, raw_body, date_37, req_close, req_is_head)
             move w
         },
     }
 
     (
-        CachedEntry {
+        Option.Some(CachedEntry {
             date_off,
             raw_head_len,
             raw_wire: move raw_wire,
@@ -536,7 +586,7 @@ pub fn build_cache_entry_and_miss_wire(
             zstd_head_len,
             zstd_wire: move zstd_wire,
             expires_at_ns,
-        },
+        }),
         move miss_wire,
         did_comp,
     )
