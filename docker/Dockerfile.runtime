@@ -261,6 +261,11 @@ RUN cc -shared -fPIC -O2 -s -Wall -fvisibility=hidden -fstack-protector-strong -
         -o "$(/usr/local/bin/php-config --extension-dir)/oxide_cli.so" \
     && php -d extension=oxide_cli.so -r 'exit(function_exists("oxide_amqp_publish") ? 0 : 1);'
 
+# `oxide build`: the start of a one-file app (static, so that it runs everywhere) and the compressor
+RUN mkdir -p /usr/local/lib/oxide \
+    && cc -static -s -O2 -Wall -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -o /usr/local/lib/oxide/launcher csrc/onefile/launcher.c -lzstd \
+    && cc -s -O2 -Wall -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -Wl,-z,relro,-z,now -o /usr/local/lib/oxide/compress csrc/onefile/compress.c -lzstd
+
 # Optional test stage: runs Blood type/effect checker + unit tests (in parallel with the release build)
 FROM toolchain AS test
 COPY csrc ./csrc
@@ -297,7 +302,9 @@ COPY --from=builder /usr/local/bin/phpize /usr/local/bin/phpize
 COPY --from=builder /usr/local/bin/php-config /usr/local/bin/php-config
 COPY --from=builder /usr/local/bin/oxidephp /usr/local/bin/oxidephp
 COPY scripts/install-oxide-extensions /usr/local/bin/install-oxide-extensions
-RUN chmod +x /usr/local/bin/install-oxide-extensions
+COPY --from=builder /usr/local/lib/oxide /usr/local/lib/oxide
+COPY php/oxide.php /usr/local/bin/oxide
+RUN chmod +x /usr/local/bin/install-oxide-extensions /usr/local/bin/oxide
 
 RUN ldconfig \
     && mkdir -p /usr/local/etc/php/conf.d \

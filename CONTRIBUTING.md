@@ -55,6 +55,7 @@ docker run --rm -v "$(pwd):/src:ro" php:8.3-cli-alpine sh -c \
 - `csrc/`: Embedded ZTS `libphp` C SAPI bridge (`sapi_bridge.c`), lock-free Vyukov ring pool & wire formatter (`blood_php_host.c`), lazy zero-copy Laravel/multipart hydration (`php_hydration.c`), non-blocking epoll Fiber async I/O (`async_io.c`), and `librabbitmq` AMQP publisher/consumer host (`amqp_host.c`).
 - `php/`: Persistent PHP and Laravel workers (sync, Fiber async, and AMQP modes).
 - `php/compiler/`: Writes faster copies of some Laravel classes when an image is built. When a new Laravel version changes a method that it relies on, `compile.php` skips that change. To support the version, compare the methods in both versions, then add the new fingerprint from `php php/compiler/compile.php --fingerprints <framework/src>` next to the old one. `scripts/regressions/compiler.php` compares the results of the original and the compiled classes.
+- `php/oxide.php` and `csrc/onefile/`: `oxide build` packs an app into one file, and the launcher at the start of that file unpacks and runs it. `scripts/verify-onefile.sh <Laravel image>` checks both, as part of `verify-matrix.sh`.
 
 ## Reporting Security Issues
 
