@@ -130,6 +130,16 @@ Route::get('/api/laravel/after-response', function () {
     return 'runs:' . (is_file($log) ? file_get_contents($log) : '');
 });
 
+// OPcache must keep a view that Laravel compiled after the start of the worker, until somebody edits it.
+// Laravel looks for edits once per request. Livewire's view engine does not, so ask for it here.
+Route::get('/api/laravel/late-view', function () {
+    app('view.engine.resolver')->resolve('blade')->forgetCompiledOrNotExpired();
+    $html = trim(view('late')->render());
+    $compiled = app('blade.compiler')->getCompiledPath(view()->getFinder()->find('late'));
+
+    return $html . (opcache_is_script_cached($compiled) ? ' cached' : ' not-cached');
+});
+
 // Livewire keeps what it knows about the current page in static properties
 Route::get('/api/laravel/livewire', fn () => view('livewire-page'));
 EOF
@@ -137,6 +147,8 @@ EOF
 RUN cat <<'EOF' > /src/app/resources/views/livewire-page.blade.php
 <html><head></head><body><livewire:greeting :user="request('user')" /></body></html>
 EOF
+
+RUN echo '{{ "first" }}' > /src/app/resources/views/late.blade.php
 
 RUN cat <<'EOF' > /src/app/app/Providers/AppServiceProvider.php
 <?php

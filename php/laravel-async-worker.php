@@ -666,11 +666,28 @@ final class RuntimeSandboxSwitch
 
 $switch = new RuntimeSandboxSwitch();
 
+// OPcache skips files that are newer than the start of the PHP request, and for a worker that is its own start.
+// Views that Laravel compiles later would be compiled by PHP again for every page, so switch that off.
+ini_set('opcache.file_update_protection', '0');
+
 $bootSandbox = static function (bool $first) use ($appDir, $switch, $enableAsyncRedis, $defaultRedisUrl): RuntimeSandbox {
     $switch->to(null);
 
     /** @var \Illuminate\Foundation\Application $app */
     $app = require $appDir . '/bootstrap/app.php';
+
+    // OPcache does not look for changes either. Drop its copy when Laravel compiles a view again after an edit.
+    $app->afterResolving('blade.compiler', static function (\Illuminate\View\Compilers\BladeCompiler $blade): void {
+        $blade->precompiler(static function (string $template) use ($blade): string {
+            $view = (string) $blade->getPath();
+            $compiled = $blade->getCompiledPath($view);
+            if (is_file($view) && is_file($compiled) && filemtime($view) >= filemtime($compiled) && function_exists('opcache_invalidate')) {
+                opcache_invalidate($compiled, true);
+            }
+
+            return $template;
+        });
+    });
 
     // Register the non-blocking clients before the app boots. A service that is created while it boots, such
     // as the session store, would keep using the client it was given.
