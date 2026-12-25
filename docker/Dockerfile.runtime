@@ -335,6 +335,7 @@ COPY php/laravel-worker.php /app/laravel-worker.php
 COPY php/laravel-async-worker.php /app/laravel-async-worker.php
 COPY php/amqp-worker.php /app/amqp-worker.php
 COPY php/laravel-amqp-worker.php /app/laravel-amqp-worker.php
+COPY php/compiler /app/compiler
 
 # Run as non-root user (uid=1000) by default for container security hardening.
 # Downstream Dockerfiles calling install-oxide-extensions can switch to USER root temporarily.

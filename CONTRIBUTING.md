@@ -36,7 +36,7 @@ bash -n scripts/*.sh
 
 # PHP worker scripts
 docker run --rm -v "$(pwd):/src:ro" php:8.3-cli-alpine sh -c \
-  'set -e; for f in /src/php/*.php /src/docker/pgo-train.php; do php -l "$f"; done'
+  'set -e; for f in /src/php/*.php /src/php/compiler/*.php /src/docker/pgo-train.php; do php -l "$f"; done'
 ```
 
 ## Making Changes
@@ -54,6 +54,7 @@ docker run --rm -v "$(pwd):/src:ro" php:8.3-cli-alpine sh -c \
 - `src/`: Blood runtime sources — direct zero-copy RFC-9112 HTTP/1.1 epoll shards (`fast_http.blood`), sharded edge cache + pre-serialized wire buffers (`edge_cache.blood`), hardened static files (`static_files.blood`), CLI/env config (`cli.blood`), trusted proxy & structured logging (`proxy_log.blood`), FFI bindings (`php_ffi.blood`), and orchestration/admin server (`main.blood`).
 - `csrc/`: Embedded ZTS `libphp` C SAPI bridge (`sapi_bridge.c`), lock-free Vyukov ring pool & wire formatter (`blood_php_host.c`), lazy zero-copy Laravel/multipart hydration (`php_hydration.c`), non-blocking epoll Fiber async I/O (`async_io.c`), and `librabbitmq` AMQP publisher/consumer host (`amqp_host.c`).
 - `php/`: Persistent PHP and Laravel workers (sync, Fiber async, and AMQP modes).
+- `php/compiler/`: Writes faster copies of some Laravel classes when an image is built. When a new Laravel version changes a method that it relies on, `compile.php` skips that change. To support the version, compare the methods in both versions, then add the new fingerprint from `php php/compiler/compile.php --fingerprints <framework/src>` next to the old one. `scripts/regressions/compiler.php` compares the results of the original and the compiled classes.
 
 ## Reporting Security Issues
 

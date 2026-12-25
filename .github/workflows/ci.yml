@@ -33,7 +33,7 @@ jobs:
         run: |
           docker run --rm -v "${{ github.workspace }}:/src:ro" php:8.3-cli-alpine sh -c '
             set -e
-            for f in /src/php/*.php /src/scripts/regressions/*.php /src/docker/pgo-train.php; do
+            for f in /src/php/*.php /src/php/compiler/*.php /src/scripts/regressions/*.php /src/docker/pgo-train.php; do
               php -l "$f"
             done
           '

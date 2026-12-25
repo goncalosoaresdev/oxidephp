@@ -108,6 +108,12 @@ Route::get('/api/laravel/context', function () {
     if (env('UPSTREAM_URL')) {
         \Illuminate\Support\Facades\Http::get(env('UPSTREAM_URL'));
     }
+    // Every application must boot a model itself, or its global scopes are missing
+    foreach ([1, 2] as $time) {
+        if (!str_contains(\App\Providers\Note::query()->toSql(), 'tenant')) {
+            return 'leaked: a model without its global scope';
+        }
+    }
     // A singleton lives longer than a request, but no other request may use it at the same time
     $after = [...$read(), app(\App\Providers\Cart::class)->user, \App\Providers\Cart::currentUser(), request('user')];
 
@@ -136,6 +142,11 @@ namespace App\Providers;
 
 use Illuminate\Support\Facades\Facade;
 use Illuminate\Support\ServiceProvider;
+
+class Note extends \Illuminate\Database\Eloquent\Model
+{
+    protected static function booted(): void { static::addGlobalScope('tenant', fn ($query) => $query->where('tenant', 1)); }
+}
 
 class Tenant { public ?string $user = null; }
 class Team { public ?string $user = null; }
@@ -170,8 +181,16 @@ class AppServiceProvider extends ServiceProvider
 }
 EOF
 
+# Which class files the worker uses: the compiled ones, or Laravel's own
+RUN cat <<'EOF' >> /src/app/routes/web.php
+
+Route::get('/api/laravel/model-file', fn () => (new ReflectionClass(\Illuminate\Database\Eloquent\Model::class))->getFileName());
+EOF
+
 # The cached config has absolute paths, so the app must be in its final directory
-RUN mkdir -p /var/www && mv /src/app /var/www/laravel && cd /var/www/laravel && php artisan config:cache && php artisan route:cache
+COPY php/compiler /app/compiler
+RUN mkdir -p /var/www && mv /src/app /var/www/laravel && cd /var/www/laravel && php artisan config:cache && php artisan route:cache \
+    && php /app/compiler/compile.php
 
 # Final minimal Laravel image on OxidePHP (Zero Octane, runs as non-root `oxide`)
 FROM ${RUNTIME_IMAGE} AS laravel
@@ -179,6 +198,7 @@ FROM ${RUNTIME_IMAGE} AS laravel
 COPY --chown=oxide:oxide --from=laravel-app /var/www/laravel /var/www/laravel
 COPY --chown=oxide:oxide php/laravel-worker.php /app/laravel-worker.php
 COPY --chown=oxide:oxide php/laravel-async-worker.php /app/laravel-async-worker.php
+COPY --chown=oxide:oxide php/compiler /app/compiler
 
 WORKDIR /var/www/laravel
 ENV LARAVEL_APP_DIR=/var/www/laravel

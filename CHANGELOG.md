@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Laravel: a header such as `X_Real_IP` or `X_Forwarded_For` can no longer replace the one that a proxy sets with dashes.
 
 ### Added
+- A Laravel compiler (experimental). `php /app/compiler/compile.php`, run when you build your image, writes copies of some Laravel classes that need less CPU for each request. See [the guide](docs/laravel.md#compile-laravel-for-less-cpu-per-request).
 - Static files: content types for `gif`, `avif`, `pdf`, `mp4`, `webm`, `mp3`, `ogg`, `wav`, `woff`, `ttf`, `otf`, `wasm`, `webmanifest`, `csv` and `zip`.
 
 ### Changed

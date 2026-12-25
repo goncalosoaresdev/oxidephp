@@ -61,6 +61,7 @@ These variables are read by the bundled PHP worker scripts:
 | Environment Variable | Default | Description |
 | --- | --- | --- |
 | `LARAVEL_APP_DIR` | current directory | Path to the Laravel application root |
+| `OXIDE_LARAVEL_COMPILED` | `1` | `0` ignores the classes that the [Laravel compiler](laravel.md#compile-laravel-for-less-cpu-per-request) wrote |
 | `OXIDE_FLUSH_HOOK` | *(unset)* | PHP file returning `callable(Application): void` run after each Laravel request |
 | `OXIDE_SYNC_SUPERGLOBALS` | `false` | Sync `$_SERVER`/`$_GET`/`$_POST`/`$_COOKIE`/`$_FILES` per request in `laravel-worker.php` |
 | `OXIDE_REDIS_URL` | *(unset)* | Default Redis URI (`redis://[user:pass@]host:port/db`) for async Redis calls |

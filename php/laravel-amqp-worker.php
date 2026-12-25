@@ -29,7 +29,11 @@ use Illuminate\Support\Facades\Facade;
 use Illuminate\Support\Once;
 
 $appDir = getenv('LARAVEL_APP_DIR') ?: getcwd();
-require $appDir . '/vendor/autoload.php';
+$loader = require $appDir . '/vendor/autoload.php';
+// Faster copies of some Laravel classes, if /app/compiler/compile.php ran when the image was built
+if (is_file($appDir . '/bootstrap/cache/oxide/load.php')) {
+    (require $appDir . '/bootstrap/cache/oxide/load.php')($loader);
+}
 
 /** @var Application $app */
 $app = require $appDir . '/bootstrap/app.php';

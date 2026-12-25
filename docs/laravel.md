@@ -37,6 +37,24 @@ By default, OxidePHP skips populating `$_SERVER`, `$_GET`, `$_POST`, `$_COOKIE`,
 OXIDE_SYNC_SUPERGLOBALS=true
 ```
 
+## Compile Laravel for Less CPU per Request
+
+Laravel works out the same things again for every model it creates and every attribute it reads, such as casts and table names. The compiler writes copies of five Laravel classes that remember the answers. Pages that load many models gain the most. This is experimental, and off unless you run it.
+
+Run it when you build your image, after `composer install`:
+
+```dockerfile
+RUN php /app/compiler/compile.php /var/www/app
+```
+
+It lists what it changed and writes the copies to `bootstrap/cache/oxide`. All three Laravel workers load them from there. `artisan` and your tests keep using Laravel's own classes, and nothing in `vendor/` changes.
+
+- **Laravel versions:** each change applies only to versions of Laravel's code that it was checked against, and is left out otherwise. The output then says `skipped`. Laravel 13 gets all five changes, Laravel 12 only two: attributes and table names.
+- **After an update:** run it again when you update Laravel. Until then, the workers use Laravel's own classes, and say so in the log when they start.
+- **Your models:** models with their own constructor, or with casts that depend on the request, keep using Laravel's code where it matters.
+- **PostgreSQL:** a `select` that runs more than once on a connection, outside of a transaction, keeps its prepared statement. PostgreSQL may then use one plan for all values. If a query is fast for some values and slow for others, set `plan_cache_mode` to `force_custom_plan` for your database user.
+- **Turn it off:** set `OXIDE_LARAVEL_COMPILED=0` and restart.
+
 ## Automatic State Cleanup
 
 Because the Laravel container stays in memory between requests, OxidePHP automatically flushes per-request state in a `finally` block after every response is sent:
