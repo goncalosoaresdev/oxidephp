@@ -443,7 +443,7 @@ verify_laravel_combo() {
 
     lctx="$(docker exec matrix-curl sh -c 'for i in $(seq 1 24); do curl -sS "http://matrix-test-app:8080/api/laravel/context?user=u$i" & done; wait')"
     if [[ "$(grep -o isolated <<<"${lctx}" | wc -l | tr -d ' ')" != 24 || "${lctx}" == *leaked* ]]; then
-        echo "ASSERTION FAILED (Laravel ${laravel_ver}/PHP ${php_ver} sync Context isolation): ${lctx}"
+        echo "ASSERTION FAILED (Laravel ${laravel_ver}/PHP ${php_ver} sync request isolation): ${lctx}"
         return 1
     fi
 
@@ -472,7 +472,7 @@ verify_laravel_combo() {
 
     lctx="$(docker exec matrix-curl sh -c 'for i in $(seq 1 24); do curl -sS "http://matrix-test-app:8080/api/laravel/context?user=u$i" & done; wait')"
     if [[ "$(grep -o isolated <<<"${lctx}" | wc -l | tr -d ' ')" != 24 || "${lctx}" == *leaked* ]]; then
-        echo "ASSERTION FAILED (Laravel ${laravel_ver}/PHP ${php_ver} async Context isolation): ${lctx}"
+        echo "ASSERTION FAILED (Laravel ${laravel_ver}/PHP ${php_ver} async request isolation): ${lctx}"
         return 1
     fi
 

@@ -25,7 +25,7 @@ There are two ways responses enter the cache:
 
 1. **Prefix caching**: Set `OXIDE_CACHE_PREFIXES` to a comma-separated list of `GET` path prefixes (for example `/api/public,/catalog`). Cached entries expire after `OXIDE_CACHE_TTL` seconds.
    - Note: The Docker image sets `OXIDE_CACHE_PREFIXES=/api/cached` and `OXIDE_CACHE_TTL=30` by default. Set `OXIDE_CACHE_PREFIXES=""` to disable prefix caching.
-2. **Standard `Cache-Control` headers**: Responses returning `Cache-Control: public, max-age=N` are cached for `N` seconds.
+2. **Standard `Cache-Control` headers**: Responses returning `Cache-Control: public, max-age=N` are cached for `N` seconds. `s-maxage=N` takes precedence over `max-age`.
 
 Cached responses include `X-Oxide-Cache: HIT` or `X-Oxide-Cache: MISS`.
 
@@ -36,7 +36,7 @@ The cache follows RFC HTTP semantics to avoid leaking private data:
 - Entries are partitioned by `Host` header.
 - Only `GET` responses are stored. `HEAD` requests can be answered from the cache but never fill it.
 - Requests carrying `Authorization` or `Cookie` headers bypass the cache.
-- Responses with `Set-Cookie`, `Cache-Control: private`, `no-store`, or `no-cache` are never cached.
+- Responses with `Set-Cookie`, `Cache-Control: private`, `no-store`, `no-cache`, or a lifetime of `0` are never cached.
 - `Vary` headers are respected.
 
 ## Trusted Proxies & Request Tracing

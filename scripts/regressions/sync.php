@@ -3,6 +3,9 @@
 $t = static fn (string $b, array $h = []): array => ['status' => 200, 'headers' => ['content-type' => 'text/plain'] + $h, 'body' => $b];
 $after = null;
 $handler = static function (array $r) use ($t, &$after): ?array {
+    if (str_starts_with($r['path'], '/api/cached/cc/')) { // Cache-Control taken from the path
+        return $t('ok', ['cache-control' => 'public, ' . rawurldecode(substr($r['path'], 15))]);
+    }
     switch ($r['path']) {
         case '/stream':
             oxide_stream_start(200, ['content-type' => 'text/event-stream']);

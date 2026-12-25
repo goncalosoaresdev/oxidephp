@@ -24,7 +24,7 @@ Every option can be set via an environment variable or a CLI flag (`oxidephp --h
 | `OXIDE_SCRIPT` | `--script` | `/app/worker.php` | Persistent PHP worker script (use `/app/laravel-worker.php` for Laravel) |
 | `OXIDE_WORKERS` | `--workers` | cgroup vCPUs | Dedicated ZTS PHP worker OS threads |
 | `OXIDE_HTTP_THREADS` | `--http-threads` | `min(vCPUs, 2)` | Dedicated epoll HTTP shard threads |
-| `OXIDE_MAX_FIBERS` | `--max-fibers` | `64` | Max concurrent PHP Fibers per worker in async mode |
+| `OXIDE_MAX_FIBERS` | `--max-fibers` | `64` | Max concurrent PHP Fibers per worker in async mode. The async Laravel worker can stop at fewer when memory is short |
 | `OXIDE_MAX_QUEUE` | `--max-queue` | `workers * max(max_fibers, 8)` | Max bounded in-flight PHP requests |
 | `OXIDE_HEADER_READ_TIMEOUT` | `--header-read-timeout` | `10` | HTTP header read timeout in seconds |
 | `OXIDE_BODY_READ_TIMEOUT` | `--body-read-timeout` | `15` | Request body read timeout in seconds (`408`) |

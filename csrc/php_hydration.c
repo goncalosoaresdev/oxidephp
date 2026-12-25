@@ -299,29 +299,46 @@ static int extract_multipart_boundary(const char *ct, size_t ct_len, char *out, 
     return 0;
 }
 
-static int parse_disp_param(const char *hval, size_t hlen, const char *param, char *out, size_t out_cap, size_t *out_len) {
+/* Reads `param` of a Content-Disposition value into the arena. In a quoted value, `;` is an ordinary
+ * character and `\"` and `\\` stand for `"` and `\`, as in PHP's own multipart parser. */
+static int parse_disp_param(OxideHydrationState *hs, const char *hval, size_t hlen, const char *param, HStrRef *out) {
     size_t plen = strlen(param);
     const char *p = hval;
     const char *end = hval + hlen;
     while (p < end) {
-        const char *semi = (const char *)memchr(p, ';', (size_t)(end - p));
-        const char *seg_end = semi ? semi : end;
-        while (p < seg_end && (*p == ' ' || *p == '\t')) p++;
-        size_t sl = (size_t)(seg_end - p);
-        if (sl > plen && istarts_with(p, sl, param, plen) && p[plen] == '=') {
-            const char *val = p + plen + 1;
-            size_t vl = sl - plen - 1;
-            while (vl > 0 && (val[vl - 1] == ' ' || val[vl - 1] == '\t')) vl--;
-            if (vl >= 2 && val[0] == '"' && val[vl - 1] == '"') { val++; vl -= 2; }
-            if (vl < out_cap) {
-                memcpy(out, val, vl);
-                out[vl] = '\0';
-                *out_len = vl;
-                return 1;
-            }
+        while (p < end && (*p == ' ' || *p == '\t' || *p == ';')) p++;
+        const char *name = p;
+        while (p < end && *p != '=' && *p != ';') p++;
+        size_t nlen = (size_t)(p - name);
+        while (nlen > 0 && (name[nlen - 1] == ' ' || name[nlen - 1] == '\t')) nlen--;
+        if (p == end || *p == ';') continue; /* no value, like the leading `form-data` */
+        p++;
+        while (p < end && (*p == ' ' || *p == '\t')) p++;
+
+        int quoted = p < end && *p == '"';
+        if (quoted) p++;
+        const char *val = p;
+        while (p < end && *p != (quoted ? '"' : ';')) {
+            if (quoted && *p == '\\' && p + 1 < end && (p[1] == '"' || p[1] == '\\')) p++;
+            p++;
         }
-        if (!semi) break;
-        p = semi + 1;
+        size_t vlen = (size_t)(p - val);
+        while (p < end && *p != ';') p++;
+        if (!ieq_n(name, nlen, param, plen)) continue;
+
+        while (!quoted && vlen > 0 && (val[vlen - 1] == ' ' || val[vlen - 1] == '\t')) vlen--;
+        HStrRef r = href_arena_alloc(hs, vlen);
+        if (!r.is_arena) return 0;
+        char *dst = hs->arena + r.off;
+        size_t n = 0;
+        for (size_t i = 0; i < vlen; i++) {
+            if (quoted && val[i] == '\\' && i + 1 < vlen && (val[i + 1] == '"' || val[i + 1] == '\\')) i++;
+            dst[n++] = val[i];
+        }
+        dst[n] = '\0';
+        r.len = n;
+        *out = r;
+        return 1;
     }
     return 0;
 }
@@ -416,8 +433,8 @@ static void parse_multipart(
         const char *data = sep + sep_len;
         size_t data_len = part_len - hdr_len - sep_len;
 
-        char field_name[512]; size_t field_len = 0; int has_field = 0;
-        char filename[512];   size_t fname_len = 0; int has_fname = 0;
+        HStrRef field = {0, "", 0, 0}; int has_field = 0;
+        HStrRef fname = {0, "", 0, 0}; int has_fname = 0;
         char mime_type[256];  size_t mime_len = 0;  int has_mime = 0;
 
         size_t hp = 0;
@@ -434,8 +451,8 @@ static void parse_multipart(
                 size_t vl = (size_t)((part + hp + ll) - vp);
                 while (vl > 0 && (vp[0] == ' ' || vp[0] == '\t')) { vp++; vl--; }
                 if (ieq_n(part + hp, nl, "content-disposition", 19)) {
-                    if (parse_disp_param(vp, vl, "name", field_name, sizeof(field_name), &field_len)) has_field = 1;
-                    if (parse_disp_param(vp, vl, "filename", filename, sizeof(filename), &fname_len)) has_fname = 1;
+                    if (parse_disp_param(hs, vp, vl, "name", &field)) has_field = 1;
+                    if (parse_disp_param(hs, vp, vl, "filename", &fname)) has_fname = 1;
                 } else if (ieq_n(part + hp, nl, "content-type", 12)) {
                     size_t cpy = vl < sizeof(mime_type) - 1 ? vl : sizeof(mime_type) - 1;
                     memcpy(mime_type, vp, cpy);
@@ -450,8 +467,11 @@ static void parse_multipart(
         if (!has_field) continue;
 
         if (has_fname) {
-            if (fname_len == 0 && data_len == 0) {
-                push_staged_file(hs, field_name, field_len, "", 0, "", 0, NULL, 0, 0, UPLOAD_ERR_NO_FILE_VAL);
+            /* Valid until the next allocation from the arena, which is after this part */
+            const char *field_name = hs->arena + field.off;
+            const char *filename = hs->arena + fname.off;
+            if (fname.len == 0 && data_len == 0) {
+                push_staged_file(hs, field_name, field.len, "", 0, "", 0, NULL, 0, 0, UPLOAD_ERR_NO_FILE_VAL);
                 continue;
             }
             const char *ct = has_mime ? mime_type : "application/octet-stream";
@@ -459,7 +479,7 @@ static void parse_multipart(
             char tmpl[] = "/tmp/oxide-upload-XXXXXX";
             int fd = mkstemp(tmpl);
             if (fd < 0) {
-                push_staged_file(hs, field_name, field_len, filename, fname_len, ct, ctl, NULL, 0, 0, UPLOAD_ERR_CANT_WRITE_VAL);
+                push_staged_file(hs, field_name, field.len, filename, fname.len, ct, ctl, NULL, 0, 0, UPLOAD_ERR_CANT_WRITE_VAL);
                 continue;
             }
             size_t written = 0;
@@ -472,15 +492,13 @@ static void parse_multipart(
             close(fd);
             if (!ok) {
                 unlink(tmpl);
-                push_staged_file(hs, field_name, field_len, filename, fname_len, ct, ctl, NULL, 0, 0, UPLOAD_ERR_CANT_WRITE_VAL);
+                push_staged_file(hs, field_name, field.len, filename, fname.len, ct, ctl, NULL, 0, 0, UPLOAD_ERR_CANT_WRITE_VAL);
             } else {
-                push_staged_file(hs, field_name, field_len, filename, fname_len, ct, ctl, tmpl, strlen(tmpl), data_len, UPLOAD_ERR_OK_VAL);
+                push_staged_file(hs, field_name, field.len, filename, fname.len, ct, ctl, tmpl, strlen(tmpl), data_len, UPLOAD_ERR_OK_VAL);
             }
         } else {
             if (vars_full(hs, post_out)) continue; /* later parts may still be files */
-            kv_push(post_out,
-                    href_arena_copy(hs, field_name, field_len),
-                    href_borrow(data, data_len));
+            kv_push(post_out, field, href_borrow(data, data_len));
         }
     }
 }
@@ -564,6 +582,24 @@ void oxide_hydration_destroy(OxideHydrationState *hs) {
     memset(hs, 0, sizeof(*hs));
 }
 
+/* PHP sees `X-Real-IP` and `X_Real_IP` under one name. A proxy that sets or removes the first lets the second
+ * through, so a client could replace the value that the application trusts. */
+static int imitates_dashed_header(const RuntimeHeader *hdrs, size_t hdr_count, const char *name, size_t len) {
+    static const char forwarded[] = "x-forwarded-";
+    size_t k = 0;
+    while (k < len && k < sizeof(forwarded) - 1 && (name[k] == '_' ? '-' : tolower((unsigned char)name[k])) == forwarded[k]) k++;
+    if (k == sizeof(forwarded) - 1) return 1;
+    for (size_t i = 0; i < hdr_count; i++) {
+        if (hdrs[i].name_len != len || memchr(hdrs[i].name, '_', len)) continue;
+        for (k = 0; k < len; k++) {
+            int c = name[k] == '_' ? '-' : tolower((unsigned char)name[k]);
+            if (c != tolower((unsigned char)hdrs[i].name[k])) break;
+        }
+        if (k == len) return 1;
+    }
+    return 0;
+}
+
 void oxide_hydrate_laravel_request(
     OxideHydrationState *hs,
     const RuntimeHeader *hdrs,
@@ -614,6 +650,7 @@ void oxide_hydrate_laravel_request(
         size_t vl = hdrs[i].value_len;
         HStrRef vref = href_borrow(v, vl);
 
+        if (memchr(n, '_', nl) && imitates_dashed_header(hdrs, hdr_count, n, nl)) continue;
         if (ieq_n(n, nl, "host", 4)) {
             host_val = v;
             host_len = vl;

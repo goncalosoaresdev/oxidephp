@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **Laravel async worker: concurrent requests no longer share login, session, database connection or singletons.** While one request waited for I/O, another could run as its user. Every concurrent request now has an application of its own. Only `laravel-async-worker.php` was affected.
+- **A `Range` header with a very large number no longer stops the server.** Any client could send one for a static file. The same applied to a very large `max-age` from the application, and to `X-Forwarded-For` from a trusted proxy.
+- Laravel: a header such as `X_Real_IP` or `X_Forwarded_For` can no longer replace the one that a proxy sets with dashes.
+
+### Added
+- Static files: content types for `gif`, `avif`, `pdf`, `mp4`, `webm`, `mp3`, `ogg`, `wav`, `woff`, `ttf`, `otf`, `wasm`, `webmanifest`, `csv` and `zip`.
+
+### Changed
+- `laravel-async-worker.php` boots the application more than once per worker, and limits concurrent requests when memory is short. See [Isolation Between Concurrent Requests](docs/laravel.md#isolation-between-concurrent-requests), also for the number of database connections.
+
+### Fixed
+- The edge cache stored responses with `max-age=0` or `s-maxage=0` for the default lifetime.
+- Laravel uploads: a file name with a `;` was cut off, and a file with a name of 512 or more characters arrived as a form field.
+- Laravel: values remembered with `once()` and shared log context leaked into later requests, or AMQP messages.
+- Laravel async worker: `Http::` middleware, `beforeSending()` callbacks and events were ignored.
+- Laravel async worker: with `OXIDE_ASYNC_REDIS=true`, Redis sessions and caches that were created while the application booted still used the blocking client.
+
 ## [0.0.10] - 2026-12-24
 
 ### Added

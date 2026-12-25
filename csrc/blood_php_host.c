@@ -691,6 +691,26 @@ static bool header_csv_contains_token_ci(const char *s, size_t n, const char *to
     return false;
 }
 
+/* Whether a response is stale for a shared cache as soon as it arrives: `s-maxage=0`, or `max-age=0`
+ * without an `s-maxage`. A lifetime that is not a number counts as 0 (RFC 9111, section 4.2.1). */
+static bool cache_control_is_stale(const char *s, size_t n) {
+    bool stale = false;
+    size_t i = 0;
+    while (i < n) {
+        while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == ',')) i++;
+        size_t start = i;
+        while (i < n && s[i] != ',') i++;
+        size_t len = i - start;
+        bool shared = len >= 9 && ascii_ieq_n(s + start, 9, "s-maxage=", 9);
+        if (!shared && !(len >= 8 && ascii_ieq_n(s + start, 8, "max-age=", 8))) continue;
+        size_t k = start + (shared ? 9 : 8);
+        while (k < i && s[k] == '0') k++;
+        stale = k == i || s[k] < '1' || s[k] > '9';
+        if (shared) break;
+    }
+    return stale;
+}
+
 static bool vary_value_uncacheable(const char *s, size_t n) {
     size_t i = 0;
     while (i < n) {
@@ -774,7 +794,8 @@ static inline JobHeaderFlags job_set_headers(PhpJob *j, const RuntimeHeader *hea
                 } else if (nlen == 13 && ascii_ieq_n(name, 13, "cache-control", 13)) {
                     if (header_csv_contains_token_ci(val, vlen, "no-store", 8) ||
                         header_csv_contains_token_ci(val, vlen, "private", 7) ||
-                        header_csv_contains_token_ci(val, vlen, "no-cache", 8)) {
+                        header_csv_contains_token_ci(val, vlen, "no-cache", 8) ||
+                        cache_control_is_stale(val, vlen)) {
                         fl.forbids_edge_cache = true;
                     }
                 }

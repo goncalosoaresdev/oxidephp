@@ -70,23 +70,34 @@ Route::get('/api/laravel/io', function () {
     ]);
 });
 
-// What one request keeps in Context or in its own facades must not be visible to another, also while it
-// waits for I/O
+// What one request keeps must not be visible to another, also while it waits for I/O
 Route::get('/api/laravel/context', function () {
+    $user = request('user');
     $facades = [\App\Providers\ByAlias::class, \App\Providers\ByClosure::class, \App\Providers\NotShared::class];
-    $read = fn () => [\Illuminate\Support\Facades\Context::get('user'), ...array_map(fn ($f) => $f::getFacadeRoot()->user, $facades)];
+    $read = fn () => [
+        \Illuminate\Support\Facades\Context::get('user'),
+        \Illuminate\Support\Facades\Auth::id(),
+        session('user'),
+        \Illuminate\Support\Facades\DB::transactionLevel() > 0 ? $user : null,
+        ...array_map(fn ($f) => $f::getFacadeRoot()->user, $facades),
+    ];
 
     $before = $read();
-    \Illuminate\Support\Facades\Context::add('user', request('user'));
+    \Illuminate\Support\Facades\Context::add('user', $user);
+    \Illuminate\Support\Facades\Auth::setUser(new \Illuminate\Auth\GenericUser(['id' => $user]));
+    session(['user' => $user]);
+    \Illuminate\Support\Facades\DB::beginTransaction(); // left open: the worker must roll it back
     foreach ($facades as $f) {
-        $f::getFacadeRoot()->user = request('user');
+        $f::getFacadeRoot()->user = $user;
     }
+    app(\App\Providers\Cart::class)->user = $user;
     if (env('UPSTREAM_URL')) {
         \Illuminate\Support\Facades\Http::get(env('UPSTREAM_URL'));
     }
-    $after = $read();
+    // A singleton lives longer than a request, but no other request may use it at the same time
+    $after = [...$read(), app(\App\Providers\Cart::class)->user, \App\Providers\Cart::currentUser(), request('user')];
 
-    return $before === array_fill(0, 4, null) && $after === array_fill(0, 4, request('user'))
+    return $before === array_fill(0, 7, null) && $after === array_fill(0, 10, $user)
         ? 'isolated' : 'leaked: ' . json_encode([$before, $after]);
 });
 EOF
@@ -103,6 +114,13 @@ class Tenant { public ?string $user = null; }
 class Team { public ?string $user = null; }
 class Draft { public ?string $user = null; }
 
+class Cart
+{
+    public ?string $user = null;
+
+    public static function currentUser(): ?string { return once(fn () => request('user')); }
+}
+
 class ByAlias extends Facade { protected static function getFacadeAccessor() { return 'tenant'; } }
 class ByClosure extends Facade { protected static function getFacadeAccessor() { return Team::class; } }
 class NotShared extends Facade { protected static function getFacadeAccessor() { return Draft::class; } }
@@ -115,16 +133,18 @@ class AppServiceProvider extends ServiceProvider
         $this->app->alias(Tenant::class, 'tenant');
         $this->app->scoped(fn (): Team => new Team);
         $this->app->bind(Draft::class);
+        $this->app->singleton(Cart::class);
     }
 }
 EOF
 
-RUN cd /src/app && php artisan config:cache && php artisan route:cache
+# The cached config has absolute paths, so the app must be in its final directory
+RUN mkdir -p /var/www && mv /src/app /var/www/laravel && cd /var/www/laravel && php artisan config:cache && php artisan route:cache
 
 # Final minimal Laravel image on OxidePHP (Zero Octane, runs as non-root `oxide`)
 FROM ${RUNTIME_IMAGE} AS laravel
 
-COPY --chown=oxide:oxide --from=laravel-app /src/app /var/www/laravel
+COPY --chown=oxide:oxide --from=laravel-app /var/www/laravel /var/www/laravel
 COPY --chown=oxide:oxide php/laravel-worker.php /app/laravel-worker.php
 COPY --chown=oxide:oxide php/laravel-async-worker.php /app/laravel-async-worker.php
 

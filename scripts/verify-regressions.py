@@ -231,6 +231,15 @@ def cached_responses_have_a_current_date(a):
         ok(age < 2, f"{enc}: Date header is {age:.1f} s old")
 
 
+def cache_lifetime_is_respected(a):
+    for cc, cached in {"max-age=0": False, "max-age=0, must-revalidate": False, "s-maxage=0, max-age=60": False, "max-age=60, s-maxage=0": False,
+                       "max-age=-1": False, "max-age=60": True, "max-age=0, s-maxage=60": True, "max-age=99999999999": True,
+                       "max-age=" + "9" * 26: True}.items():
+        path = "/api/cached/cc/" + cc.replace(" ", "%20")
+        a.get(path)
+        eq("x-oxide-cache: hit" in a.get(path)[1], cached, f"second request with '{cc}' served from the cache")
+
+
 def unknown_method_is_501(a):
     eq(a.get("/m", "TRACE")[0], 501, "TRACE status")
 
@@ -344,6 +353,16 @@ def static_files_ranges_and_encodings(a):
     eq(a.get("/css/app.css", headers={"If-None-Match": etag})[0], 304, "conditional request")
 
 
+def numbers_that_do_not_fit_are_harmless(a):
+    n = "9" * 26  # an integer overflow used to stop the whole process
+    for r in (f"{n}-", f"0-{n}", f"-{n}"):
+        st, _, b = a.get("/css/app.css", headers={"Range": f"bytes={r}"})
+        ok(st == 200 and b == CSS, f"Range {r}: {st}")
+    eq(a.get("/m", headers={"X-Forwarded-For": f"10.0.0.{n}"})[0], 200, "X-Forwarded-For")
+    eq(a.get("/m", "POST", {"Content-Length": n})[0], 400, "Content-Length")
+    eq(a.get("/healthz")[0], 200, "server is still running")
+
+
 def unix_socket_works(a):
     cmd = "curl_unix() { php -r '$c=curl_init(\"http://x$argv[1]\");curl_setopt($c,CURLOPT_UNIX_SOCKET_PATH,\"/tmp/oxide.sock\");curl_exec($c);' -- \"$1\"; }; "
     eq(sh("docker", "exec", a.name, "bash", "-c", cmd + "curl_unix /m"), "method=GET", "request over the Unix socket")
@@ -410,6 +429,21 @@ def upload_survives_concurrent_fiber(a):
     a.get("/https")
     tmp = out[0].decode().split("tmp=")[1]
     ok("No such file" in sh("docker", "exec", a.name, "ls", tmp, check=False), "upload temp file leaked")
+
+
+def upload_names_are_kept(a):
+    long = "a" * 600 + ".txt"
+    for sent, want in {"a.txt": "a.txt", "report; final.txt": "report; final.txt", 'a\\"b.txt': 'a"b.txt', long: long}.items():
+        body = f'--B\r\nContent-Disposition: form-data; name="f"; filename="{sent}"\r\n\r\nhello\r\n--B--\r\n'.encode()
+        got = a.get("/upload-name", "POST", {"Content-Type": "multipart/form-data; boundary=B"}, body)[2]
+        eq(json.loads(got), [want, []], f"upload named {sent[:20]}")
+
+
+def underscore_headers_cannot_replace_others(a):
+    h = {"X-Real-IP": "real", "X_Real_IP": "fake", "X_Forwarded_For": "fake", "X_Api_Key": "kept"}
+    got = json.loads(a.get("/headers", headers=h)[2])
+    del got["HTTP_X_REQUEST_ID"]  # added by the runtime
+    eq(got, {"HTTP_X_REAL_IP": "real", "HTTP_X_API_KEY": "kept"}, "headers seen by PHP")
 
 
 def forwarded_proto_needs_trusted_proxy(a):
@@ -730,18 +764,19 @@ def main():
          [stream_is_delivered_incrementally, stream_then_pipelined_request, stream_outlives_request_timeout_while_active,
           stream_notices_client_disconnect, broken_stream_is_not_terminated_cleanly, http10_stream_is_not_chunked]),
         (lambda: App("http", "sync.php", sync),
-         [head_does_not_poison_cache, cached_responses_have_a_current_date, unknown_method_is_501, single_date_header, large_request_headers,
+         [head_does_not_poison_cache, cached_responses_have_a_current_date, cache_lifetime_is_respected, unknown_method_is_501, single_date_header, large_request_headers,
           request_ids_are_unique, idle_workers_are_all_woken, php_code_can_report_metrics, exit_ends_only_the_request, sync_oom_is_500_and_recovers]),
         (lambda: App("memory", "sync.php", {**sync, "OXIDE_PUBLIC_DIR": "/var/www/public"}, pub),
          [large_static_file_is_streamed, stream_has_bounded_memory]),
-        (lambda: App("static", "sync.php", {**sync, "OXIDE_PUBLIC_DIR": "/var/www/public"}, pub),
-         [static_files_are_resolved_safely, static_files_ranges_and_encodings]),
+        (lambda: App("static", "sync.php", {**sync, "OXIDE_PUBLIC_DIR": "/var/www/public", "OXIDE_TRUSTED_PROXIES": "private",
+                                           "OXIDE_ACCESS_LOG": "all"}, pub),
+         [static_files_are_resolved_safely, static_files_ranges_and_encodings, numbers_that_do_not_fit_are_harmless]),
         (lambda: App("unix", "sync.php", {**sync, "OXIDE_UNIX_SOCKET": "/tmp/oxide.sock"}), [unix_socket_works]),
         (lambda: App("chaos", "sync.php", {**sync, "OXIDE_PUBLIC_DIR": "/var/www/public"}, pub), [chaos_leaks_nothing]),
         (lambda: App("fiber", "fiber.php", fiber),
          [fiber_oom_does_not_kill_the_pool, fiber_infinite_loop_times_out, health_reports_dead_workers_and_recovery]),
         (lambda: App("hyd", "hydration.php", {"OXIDE_WORKERS": "1"}),
-         [upload_survives_concurrent_fiber, forwarded_proto_needs_trusted_proxy, input_vars_are_limited]),
+         [upload_survives_concurrent_fiber, upload_names_are_kept, underscore_headers_cannot_replace_others, forwarded_proto_needs_trusted_proxy, input_vars_are_limited]),
         (lambda: App("trusted", "hydration.php", {"OXIDE_WORKERS": "1", "OXIDE_TRUSTED_PROXIES": "*"}),
          [forwarded_proto_from_trusted_proxy]),
         (lambda: App("timer", "sync.php", {"OXIDE_WORKERS": "1", "OXIDE_REQUEST_TIMEOUT": "3", "OXIDE_MAX_REQUESTS": "3"}),

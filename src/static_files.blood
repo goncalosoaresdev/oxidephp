@@ -15,15 +15,30 @@ pub fn guess_mime_type(path: str) -> str {
     if ext.eq_ignore_ascii_case("css") { "text/css; charset=utf-8" }
     else if ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs") { "application/javascript; charset=utf-8" }
     else if ext.eq_ignore_ascii_case("json") { "application/json" }
+    else if ext.eq_ignore_ascii_case("webmanifest") { "application/manifest+json" }
+    else if ext.eq_ignore_ascii_case("wasm") { "application/wasm" }
     else if ext.eq_ignore_ascii_case("svg") { "image/svg+xml" }
     else if ext.eq_ignore_ascii_case("png") { "image/png" }
     else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") { "image/jpeg" }
     else if ext.eq_ignore_ascii_case("webp") { "image/webp" }
+    else if ext.eq_ignore_ascii_case("avif") { "image/avif" }
+    else if ext.eq_ignore_ascii_case("gif") { "image/gif" }
     else if ext.eq_ignore_ascii_case("ico") { "image/x-icon" }
     else if ext.eq_ignore_ascii_case("txt") { "text/plain; charset=utf-8" }
     else if ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm") { "text/html; charset=utf-8" }
     else if ext.eq_ignore_ascii_case("woff2") { "font/woff2" }
+    else if ext.eq_ignore_ascii_case("woff") { "font/woff" }
+    else if ext.eq_ignore_ascii_case("ttf") { "font/ttf" }
+    else if ext.eq_ignore_ascii_case("otf") { "font/otf" }
     else if ext.eq_ignore_ascii_case("xml") { "application/xml" }
+    else if ext.eq_ignore_ascii_case("pdf") { "application/pdf" }
+    else if ext.eq_ignore_ascii_case("zip") { "application/zip" }
+    else if ext.eq_ignore_ascii_case("csv") { "text/csv; charset=utf-8" }
+    else if ext.eq_ignore_ascii_case("mp4") { "video/mp4" }
+    else if ext.eq_ignore_ascii_case("webm") { "video/webm" }
+    else if ext.eq_ignore_ascii_case("mp3") { "audio/mpeg" }
+    else if ext.eq_ignore_ascii_case("ogg") { "audio/ogg" }
+    else if ext.eq_ignore_ascii_case("wav") { "audio/wav" }
     else { "application/octet-stream" }
 }
 
