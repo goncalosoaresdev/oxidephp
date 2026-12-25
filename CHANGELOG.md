@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Laravel async worker: concurrent requests no longer share login, session, database connection or singletons.** While one request waited for I/O, another could run as its user. Every concurrent request now has an application of its own. Only `laravel-async-worker.php` was affected.
 - **Laravel: the default guard no longer carries over to the next request.** After a request passed `auth:admin`, for example, the plain `auth` middleware also checked the `admin` guard for later requests of the same worker. Customers appeared logged out, and an admin could open customer pages under the admin's own ID. This affects apps with more than one guard, on both Laravel HTTP workers.
 - **Laravel: a guard injected as `Illuminate\Contracts\Auth\Guard` no longer keeps the user of an earlier request.** Once a user had logged in, code that gets the guard this way saw that user for all later requests of the worker, also for guests. `Auth::`, `auth()` and the `auth` middleware were not affected. This was in all three Laravel workers, for AMQP messages too.
+- **Laravel with Inertia: data from `Inertia::share()` no longer reaches other visitors.** What a request shared stayed for later requests of the worker, unless they shared the same key again. Data shared in a service provider stays, as before.
+- **Laravel with `spatie/laravel-permission`: the team of a request no longer applies to later ones**, and a permission that is taken away from a role is gone at the next request. Before, HTTP workers that had loaded the roles kept them until they restarted.
 - **A `Range` header with a very large number no longer stops the server.** Any client could send one for a static file. The same applied to a very large `max-age` from the application, and to `X-Forwarded-For` from a trusted proxy.
 - **Edge cache: a response for a logged-in user is no longer stored when `Authorization` or `Cookie` is the only header of the request.** The next visitor could get that response. This needs a path in `OXIDE_CACHE_PREFIXES` and an HTTP/1.0 request without `Host`.
 - **Clients can no longer choose their IP by sending their own `X-Forwarded-For` header** when the trusted proxy adds a second header line instead of extending the first. Only the first line was read.
@@ -36,6 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Laravel: without `php artisan view:cache`, PHP compiled every Blade view again for each page, until the next restart. OPcache now keeps them.
 - Laravel: files behind `php artisan storage:link` were answered with `404`.
 - Laravel: every request with a login left its guard and user in memory, and Laravel went through all of them again for each new request.
+- Laravel with Socialite: social logins used the request of the first visitor of each worker, so they failed for others.
+- Laravel with Pennant: workers kept the value of a feature until they restarted, also after it changed.
 - Laravel with Filament: render hooks, colors, icons and assets of one page also applied to later pages of the worker, also in other panels. Pages became slower and used more memory with every request.
 - Laravel with Livewire or Filament: after a page with a table, `paginate()` elsewhere could use the page number of that table, and made links without the domain.
 - Laravel with Livewire or Filament: only the first page of each worker had Livewire's script, so components on later pages did not react.

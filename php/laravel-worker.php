@@ -82,6 +82,12 @@ final class RuntimeApplicationState
     /** @var array<string, mixed> */
     private array $vite = [];
 
+    /** @var array<string, mixed> Data that Inertia shares with every page, and its other settings */
+    private array $inertia = [];
+
+    /** The team that Spatie's permission package checks the roles of */
+    private mixed $permissionsTeam = null;
+
     /** @var array<string, array<string, mixed>> Contents of the `array` cache stores */
     private array $cache = [];
 
@@ -118,7 +124,17 @@ final class RuntimeApplicationState
         if ($view instanceof \Illuminate\View\Factory) {
             $this->viewData = $view->getShared();
         }
-        $this->vite = self::viteSettings($app->make(\Illuminate\Foundation\Vite::class));
+        $this->vite = self::all($app->make(\Illuminate\Foundation\Vite::class), \Illuminate\Foundation\Vite::class);
+        if ($app->bound(\Inertia\ResponseFactory::class)) {
+            $this->inertia = self::all($app->make(\Inertia\ResponseFactory::class), \Inertia\ResponseFactory::class);
+        }
+        if ($app->resolved(\Spatie\Permission\PermissionRegistrar::class)) {
+            try {
+                $this->permissionsTeam = $app->make(\Spatie\Permission\PermissionRegistrar::class)->getPermissionsTeamId();
+            } catch (\Throwable) {
+                // The app finds the team in its own way, which needs a request
+            }
+        }
 
         foreach ($this->arrayStores() as $name => $store) {
             $this->cache[$name] = self::get($store, \Illuminate\Cache\ArrayStore::class, 'storage');
@@ -185,12 +201,8 @@ final class RuntimeApplicationState
         if ($view instanceof \Illuminate\View\Factory) {
             self::set($view, \Illuminate\View\Factory::class, 'shared', $this->viewData);
         }
-        $vite = $app->make(\Illuminate\Foundation\Vite::class);
-        foreach (self::viteSettings($vite) as $property => $value) {
-            if (array_key_exists($property, $this->vite) && $value !== $this->vite[$property]) {
-                self::set($vite, \Illuminate\Foundation\Vite::class, $property, $this->vite[$property]);
-            }
-        }
+        self::putBack($app->make(\Illuminate\Foundation\Vite::class), \Illuminate\Foundation\Vite::class, $this->vite);
+        $this->resetPackages();
 
         foreach ($this->arrayStores() as $name => $store) {
             self::set($store, \Illuminate\Cache\ArrayStore::class, 'storage', $this->cache[$name] ?? []);
@@ -204,6 +216,29 @@ final class RuntimeApplicationState
             $connection->forgetRecordModificationState(); // `sticky` reads from the primary after a write
             $connection->resetTotalQueryDuration(); // DB::whenQueryingForLongerThan()
             $connection->allowQueryDurationHandlersToRunAgain();
+        }
+    }
+
+    /** Packages that keep one object for all requests, with what it learned from the last one */
+    private function resetPackages(): void
+    {
+        $app = $this->app;
+        if ($app->resolved(\Inertia\ResponseFactory::class)) {
+            self::putBack($app->make(\Inertia\ResponseFactory::class), \Inertia\ResponseFactory::class, $this->inertia);
+        }
+        $socialite = \Laravel\Socialite\Contracts\Factory::class;
+        $socialite = $app->resolved($socialite) ? $app->make($socialite) : null;
+        if ($socialite instanceof \Illuminate\Support\Manager) {
+            $socialite->forgetDrivers(); // each has the request it was made in
+        }
+        // Values and roles can change while the worker runs, so they are looked up again for each request
+        if ($app->resolved(\Laravel\Pennant\FeatureManager::class)) {
+            $app->make(\Laravel\Pennant\FeatureManager::class)->flushCache();
+        }
+        if ($app->resolved(\Spatie\Permission\PermissionRegistrar::class)) {
+            $permissions = $app->make(\Spatie\Permission\PermissionRegistrar::class);
+            $permissions->setPermissionsTeamId($this->permissionsTeam);
+            $permissions->clearPermissionsCollection();
         }
     }
 
@@ -339,9 +374,19 @@ final class RuntimeApplicationState
     }
 
     /** @return array<string, mixed> */
-    private static function viteSettings(\Illuminate\Foundation\Vite $vite): array
+    private static function all(object $object, string $class): array
     {
-        return \Closure::bind(static fn () => get_object_vars($vite), null, \Illuminate\Foundation\Vite::class)();
+        return \Closure::bind(static fn () => get_object_vars($object), null, $class)();
+    }
+
+    /** @param array<string, mixed> $values What all() returned earlier */
+    private static function putBack(object $object, string $class, array $values): void
+    {
+        foreach (self::all($object, $class) as $property => $value) {
+            if (array_key_exists($property, $values) && $value !== $values[$property]) {
+                self::set($object, $class, $property, $values[$property]);
+            }
+        }
     }
 }
 

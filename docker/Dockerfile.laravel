@@ -20,12 +20,14 @@ WORKDIR /src
 RUN composer create-project --no-interaction --prefer-dist --no-dev "laravel/laravel:^${LARAVEL_VERSION}.0" app \
     && cd app \
     && composer require --no-interaction --update-no-dev "livewire/livewire:^$([ "${LARAVEL_VERSION}" = 12 ] && echo 3 || echo 4).0" \
+        laravel/socialite laravel/pennant inertiajs/inertia-laravel spatie/laravel-permission \
     && cp .env.example .env \
     && sed -i 's/APP_ENV=local/APP_ENV=production/' .env \
     && sed -i 's/APP_DEBUG=true/APP_DEBUG=false/' .env \
     && sed -i 's/LOG_CHANNEL=stack/LOG_CHANNEL=stderr/' .env \
     && sed -i 's/SESSION_DRIVER=database/SESSION_DRIVER=array/' .env \
     && sed -i 's/CACHE_STORE=database/CACHE_STORE=array/' .env \
+    && echo 'PENNANT_STORE=array' >> .env \
     && php artisan key:generate --force
 
 # Add identical JSON / cache / async I/O routes to routes/web.php
@@ -154,6 +156,38 @@ Route::get('/api/laravel/page-number', fn () => \Illuminate\Pagination\Paginator
     . \Illuminate\Pagination\Paginator::resolveCurrentPage() . '&cursor='
     . \Illuminate\Pagination\CursorPaginator::resolveCurrentCursor()?->parameter('id'));
 
+// Some packages keep one object for all requests. What it learned from a request must not reach another one.
+Route::get('/api/laravel/packages', function () {
+    $user = request('user');
+    config(['services.github' => ['client_id' => 'id', 'client_secret' => 'secret', 'redirect' => '/']]);
+    $permissions = app(\Spatie\Permission\PermissionRegistrar::class);
+    $loaded = fn ($value = null) => Closure::bind(fn ($p) => $value ? $p->permissions = $value : $p->permissions, null, $permissions::class)($permissions);
+
+    $before = [
+        \Inertia\Inertia::getShared('account'),
+        \Inertia\Inertia::getShared('shop') === 'from the provider' ? null : 'no data from the provider',
+        $permissions->getPermissionsTeamId(),
+        $loaded(), // roles can change in the meantime
+    ];
+    \Inertia\Inertia::share('account', $user);
+    $permissions->setPermissionsTeamId($user);
+    $loaded(new \Illuminate\Database\Eloquent\Collection([1]));
+    $github = \Laravel\Socialite\Facades\Socialite::driver('github');
+    $feature = \Laravel\Pennant\Feature::for('everybody')->value('first-visitor');
+    if (env('UPSTREAM_URL')) {
+        \Illuminate\Support\Facades\Http::get(env('UPSTREAM_URL')); // other requests run in the meantime
+    }
+    $after = [
+        \Inertia\Inertia::getShared('account'),
+        $permissions->getPermissionsTeamId(),
+        Closure::bind(fn ($provider) => $provider->request->input('user'), null, \Laravel\Socialite\Two\AbstractProvider::class)($github),
+        $feature,
+    ];
+
+    return array_unique($before, SORT_REGULAR) === [null] && array_unique($after) === [$user]
+        ? 'isolated' : 'leaked: ' . json_encode([$user, $before, $after]);
+});
+
 // Callbacks that a request adds to the container (r) must not run for later ones. What a service provider adds
 // is meant for every request (p), also if it does so during a request. Guards add callbacks of their own.
 Route::get('/api/laravel/callbacks', function () {
@@ -254,6 +288,8 @@ class AppServiceProvider extends ServiceProvider
     {
         \Livewire\Livewire::component('greeting', Greeting::class);
         \Livewire\Livewire::component('signature', Signature::class);
+        \Inertia\Inertia::share('shop', 'from the provider');
+        \Laravel\Pennant\Feature::define('first-visitor', fn () => request('user'));
     }
 }
 EOF

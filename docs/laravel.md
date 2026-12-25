@@ -77,6 +77,7 @@ Because the Laravel container stays in memory between requests, OxidePHP automat
 - View state (`flushState()`) and data from `View::share()`
 - Livewire state (`flushState()`), and what its tables change about pagination
 - Callbacks registered with `resolving()`, `beforeResolving()`, `afterResolving()` or a facade's `resolved()`, as Filament does for render hooks, colors and icons. The ones from service providers stay.
+- Packages: data from `Inertia::share()`, Socialite's providers, Pennant's remembered feature values, and the team and loaded roles of `spatie/laravel-permission`
 - `URL::defaults()`, `URL::forceRootUrl()`, `URL::forceScheme()` and Vite settings such as the CSP nonce
 - `array` cache stores
 - Uncommitted database transactions (rolled back automatically)

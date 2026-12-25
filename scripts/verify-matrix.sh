@@ -429,6 +429,18 @@ verify_livewire() {
     fi
 }
 
+# 24 visitors at the same time, each with data of their own
+verify_isolation() {
+    local route out
+    for route in context packages; do
+        out="$(docker exec matrix-curl sh -c "for i in \$(seq 1 24); do curl -sS 'http://matrix-test-app:8080/api/laravel/${route}?user=u'\$i & done; wait")"
+        if [[ "$(grep -o isolated <<<"${out}" | wc -l | tr -d ' ')" != 24 || "${out}" == *leaked* ]]; then
+            echo "ASSERTION FAILED ($1 request isolation, ${route}): ${out}"
+            return 1
+        fi
+    done
+}
+
 # What a request changes in Laravel must be gone for the next one. Run after verify_livewire(), which shows a table.
 verify_left_behind() {
     local url="http://matrix-test-app:8080" got
@@ -507,7 +519,7 @@ verify_laravel_combo() {
 
     wait_ready matrix-test-app "http://matrix-test-app:8080/api/laravel/json"
 
-    local ljson lcache1 lcache2 lstats lctx
+    local ljson lcache1 lcache2 lstats
     ljson="$(curl_net "http://matrix-test-app:8080/api/laravel/json")"
     assert_contains "${ljson}" '"framework":"laravel"' "Laravel ${laravel_ver}/PHP ${php_ver} json"
     assert_contains "${ljson}" "\"version\":\"${laravel_ver}." "Laravel ${laravel_ver}/PHP ${php_ver} version"
@@ -523,12 +535,7 @@ verify_laravel_combo() {
     lstats="$(curl_net "http://matrix-test-app:9090/_oxide/stats")"
     assert_contains "${lstats}" "\"php_version\":\"${php_ver}." "Laravel ${laravel_ver}/PHP ${php_ver} stats"
 
-    lctx="$(docker exec matrix-curl sh -c 'for i in $(seq 1 24); do curl -sS "http://matrix-test-app:8080/api/laravel/context?user=u$i" & done; wait')"
-    if [[ "$(grep -o isolated <<<"${lctx}" | wc -l | tr -d ' ')" != 24 || "${lctx}" == *leaked* ]]; then
-        echo "ASSERTION FAILED (Laravel ${laravel_ver}/PHP ${php_ver} sync request isolation): ${lctx}"
-        return 1
-    fi
-
+    verify_isolation "Laravel ${laravel_ver}/PHP ${php_ver} sync"
     verify_after_response "Laravel ${laravel_ver}/PHP ${php_ver} sync"
     verify_livewire "Laravel ${laravel_ver}/PHP ${php_ver} sync"
     verify_left_behind "Laravel ${laravel_ver}/PHP ${php_ver} sync"
@@ -560,12 +567,7 @@ verify_laravel_combo() {
     assert_contains "${laio}" "\"version\":\"${laravel_ver}." "Laravel ${laravel_ver}/PHP ${php_ver} async version"
     assert_contains "${laio}" "\"php_version\":\"${php_ver}." "Laravel ${laravel_ver}/PHP ${php_ver} async php_version"
 
-    lctx="$(docker exec matrix-curl sh -c 'for i in $(seq 1 24); do curl -sS "http://matrix-test-app:8080/api/laravel/context?user=u$i" & done; wait')"
-    if [[ "$(grep -o isolated <<<"${lctx}" | wc -l | tr -d ' ')" != 24 || "${lctx}" == *leaked* ]]; then
-        echo "ASSERTION FAILED (Laravel ${laravel_ver}/PHP ${php_ver} async request isolation): ${lctx}"
-        return 1
-    fi
-
+    verify_isolation "Laravel ${laravel_ver}/PHP ${php_ver} async"
     verify_after_response "Laravel ${laravel_ver}/PHP ${php_ver} async"
     verify_livewire "Laravel ${laravel_ver}/PHP ${php_ver} async"
     verify_left_behind "Laravel ${laravel_ver}/PHP ${php_ver} async"
