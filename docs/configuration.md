@@ -67,6 +67,12 @@ These variables are read by the bundled PHP worker scripts:
 | `OXIDE_ASYNC_REDIS` | `false` | Route Laravel's `Redis` and `Cache` facades through the async Fiber driver |
 | `OXIDE_AMQP_HANDLER` | *(unset)* | Handler class (`Class` or `Class@method`) for Laravel AMQP, or PHP file for pure PHP AMQP |
 
+## One-File Apps
+
+| Environment Variable | Default | Description |
+| --- | --- | --- |
+| `OXIDE_HOME` | the folder of the file | Folder for `.env`, `storage/` and the unpacked files of an app that [`oxide build`](one-file.md) made |
+
 ## RabbitMQ / AMQP
 
 | Environment Variable | CLI Flag | Default | Description |

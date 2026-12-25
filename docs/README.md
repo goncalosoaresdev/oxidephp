@@ -9,6 +9,7 @@ OxidePHP is a single-binary HTTP and RabbitMQ/AMQP runtime for PHP and Laravel, 
 
 - [Getting Started](getting-started.md): Build or run the container image, configure PHP INI, and install extra extensions.
 - [Laravel Guide](laravel.md): Run Laravel in persistent workers, handle streaming, reset state, and enable async Fiber I/O.
+- [Your App as One File](one-file.md): Pack your app, PHP and OxidePHP into one file that runs without Docker (experimental).
 - [PHP Workers & Async I/O](php-workers.md): Build custom persistent PHP workers, stream SSE responses, and use non-blocking Fibers.
 
 ## Features

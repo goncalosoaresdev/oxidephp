@@ -522,6 +522,9 @@ verify_laravel_combo() {
     assert_no_php_errors matrix-test-app "Laravel ${laravel_ver} / PHP ${php_ver} async worker"
     docker rm -f matrix-test-app >/dev/null
 
+    # 3. Verify the same app as one file
+    "${ROOT_DIR}/scripts/verify-onefile.sh" "${laravel_img}"
+
     local exact_laravel exact_php
     exact_laravel="$(echo "${ljson}" | sed -E 's/.*"version":"([^"]+)".*/\1/')"
     exact_php="$(echo "${ljson}" | sed -E 's/.*"php_version":"([^"]+)".*/\1/')"
