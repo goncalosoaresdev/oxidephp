@@ -464,6 +464,13 @@ verify_laravel_combo() {
             "${ROOT_DIR}"
     fi
 
+    # Laravel's classes and the compiled copies must give the same results
+    local lcompiled
+    lcompiled="$(docker run --rm -v "${ROOT_DIR}/scripts/regressions/compiler.php:/tmp/compiler.php:ro" --entrypoint sh "${laravel_img}" \
+        -c 'php /app/compiler/compile.php /var/www/laravel && php /tmp/compiler.php /var/www/laravel' 2>&1 || true)"
+    echo "${lcompiled}"
+    assert_contains "${lcompiled}" "results are the same" "Laravel ${laravel_ver}/PHP ${php_ver} compiled classes"
+
     # Ensure mock upstream is up
     if ! docker ps --format '{{.Names}}' | grep -qx "matrix-mock-upstream"; then
         start_mock_upstream "${runtime_img}"
@@ -484,6 +491,8 @@ verify_laravel_combo() {
     assert_contains "${ljson}" '"framework":"laravel"' "Laravel ${laravel_ver}/PHP ${php_ver} json"
     assert_contains "${ljson}" "\"version\":\"${laravel_ver}." "Laravel ${laravel_ver}/PHP ${php_ver} version"
     assert_contains "${ljson}" "\"php_version\":\"${php_ver}." "Laravel ${laravel_ver}/PHP ${php_ver} php_version"
+
+    assert_contains "$(curl_net "http://matrix-test-app:8080/api/laravel/model-file")" "/bootstrap/cache/oxide/" "Laravel ${laravel_ver}/PHP ${php_ver} sync compiled classes"
 
     lcache1="$(curl_net -i "http://matrix-test-app:8080/api/cached/laravel")"
     assert_contains "${lcache1}" 'x-oxide-cache: MISS' "Laravel ${laravel_ver}/PHP ${php_ver} cache MISS"
@@ -520,6 +529,8 @@ verify_laravel_combo() {
     local lajson laio
     lajson="$(curl_net "http://matrix-test-app:8080/api/laravel/json")"
     assert_contains "${lajson}" "\"version\":\"${laravel_ver}." "Laravel ${laravel_ver}/PHP ${php_ver} async json"
+
+    assert_contains "$(curl_net "http://matrix-test-app:8080/api/laravel/model-file")" "/bootstrap/cache/oxide/" "Laravel ${laravel_ver}/PHP ${php_ver} async compiled classes"
 
     laio="$(curl_net "http://matrix-test-app:8080/api/laravel/io")"
     assert_contains "${laio}" '"name":"Alice"' "Laravel ${laravel_ver}/PHP ${php_ver} async Http::get()"

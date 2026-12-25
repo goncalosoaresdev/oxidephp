@@ -47,6 +47,24 @@ RUN php artisan view:cache
 
 Without Livewire, a view that you edit on a running server is shown right away. All other changes to PHP files need a restart, and so do views in apps with Livewire.
 
+## Compile Laravel for Less CPU per Request
+
+Laravel works out the same things again for every model it creates and every attribute it reads, such as the casts of the model. The compiler writes copies of four Laravel classes that remember the answers. Pages that load many models gain the most. This is experimental, and off unless you run it.
+
+Run it when you build your image, after `composer install`:
+
+```dockerfile
+RUN php /app/compiler/compile.php /var/www/app
+```
+
+It lists what it changed and writes the copies to `bootstrap/cache/oxide`. All three Laravel workers load them from there. `artisan` and your tests keep using Laravel's own classes, and nothing in `vendor/` changes.
+
+- **Laravel versions:** each change applies only to versions of Laravel's code that it was checked against, and is left out otherwise. The output then says `skipped`. Recent versions of Laravel 13 get all three changes, recent versions of Laravel 12 only the one for reading attributes.
+- **After an update:** run it again when you update Laravel. Until then, the workers use Laravel's own classes, and say so in the log when they start.
+- **Your models:** models with their own constructor, or with casts that depend on the request, keep using Laravel's code where it matters.
+- **PostgreSQL:** a `select` that runs more than once on a connection, outside of a transaction, keeps its prepared statement. PostgreSQL may then use one plan for all values. If a query is fast for some values and slow for others, set `plan_cache_mode` to `force_custom_plan` for your database user.
+- **Turn it off:** set `OXIDE_LARAVEL_COMPILED=0` and restart.
+
 ## Automatic State Cleanup
 
 Because the Laravel container stays in memory between requests, OxidePHP automatically flushes per-request state in a `finally` block after every response is sent:
