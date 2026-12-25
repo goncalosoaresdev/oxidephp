@@ -379,6 +379,9 @@ static int curl_timer_cb(CURLM *multi, long timeout_ms, void *userp) {
     return 0;
 }
 
+/* From SSL_CERT_FILE. libcurl itself only looks where the system it was built on keeps its certificates. */
+static char *g_ca_file = NULL;
+
 static void start_http_task(OxideAsyncIoEngine *eng, HttpTask *t) {
     CURL *easy = curl_easy_init();
     if (!easy) {
@@ -393,6 +396,7 @@ static void start_http_task(OxideAsyncIoEngine *eng, HttpTask *t) {
     curl_easy_setopt(easy, CURLOPT_URL, t->url);
     curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 0L);
+    if (g_ca_file) curl_easy_setopt(easy, CURLOPT_CAINFO, g_ca_file);
 #if LIBCURL_VERSION_NUM >= 0x075500
     curl_easy_setopt(easy, CURLOPT_PROTOCOLS_STR, "http,https");
     curl_easy_setopt(easy, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
@@ -1019,7 +1023,11 @@ static void *redis_worker_main(void *arg) {
 /* ==================== Public Engine API ==================== */
 
 static pthread_once_t g_curl_once = PTHREAD_ONCE_INIT;
-static void init_curl_global(void) { curl_global_init(CURL_GLOBAL_DEFAULT); }
+static void init_curl_global(void) {
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    const char *file = getenv("SSL_CERT_FILE");
+    if (file && *file) g_ca_file = strdup(file);
+}
 
 OxideAsyncIoEngine *oxide_async_io_create(void) {
     pthread_once(&g_curl_once, init_curl_global);

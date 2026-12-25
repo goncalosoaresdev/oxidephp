@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Laravel: a header such as `X_Real_IP` or `X_Forwarded_For` can no longer replace the one that a proxy sets with dashes.
 
 ### Added
+- `oxide build` (experimental) packs your app, PHP and OxidePHP into one file that runs on Linux without Docker or an installed PHP. See [Your App as One File](docs/one-file.md).
+- Async HTTP client: `SSL_CERT_FILE` sets the file with trusted certificates.
 - Static files: content types for `gif`, `avif`, `pdf`, `mp4`, `webm`, `mp3`, `ogg`, `wav`, `woff`, `ttf`, `otf`, `wasm`, `webmanifest`, `csv` and `zip`.
 
 ### Changed
