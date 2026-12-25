@@ -133,7 +133,7 @@ $handler = static function (array $req): array {
         while (true) { usleep(50000); }
     }
     if ($path === '/api/slow') {
-        usleep(700000);
+        usleep(1500000);
         return ['status' => 200, 'headers' => ['content-type' => 'text/plain'], 'body' => 'slow-completed'];
     }
     if ($path === '/api/large') {
@@ -238,9 +238,12 @@ PHP
     assert_contains "$(docker logs matrix-test-app 2>&1)" "trace-boom-42" "php ${php_ver} error access log includes request_id"
 
     # Graceful SIGTERM drain
-    curl_net "http://matrix-test-app:8080/api/slow" > "${hdir}/slow.out" &
+    docker exec matrix-curl sh -c '
+        curl -sS http://matrix-test-app:8080/api/slow &
+        until curl -sS http://matrix-test-app:9090/metrics | grep -q "^oxide_in_flight_requests 1"; do sleep 0.02; done
+        echo started; wait' > "${hdir}/slow.out" &
     local slow_pid=$!
-    sleep 0.2
+    timeout 10 sh -c "until grep -q started '${hdir}/slow.out'; do sleep 0.02; done"
     docker kill -s SIGTERM matrix-test-app >/dev/null
     wait "${slow_pid}"
     assert_contains "$(cat "${hdir}/slow.out")" "slow-completed" "php ${php_ver} SIGTERM drain"
