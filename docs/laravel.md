@@ -37,6 +37,16 @@ By default, OxidePHP skips populating `$_SERVER`, `$_GET`, `$_POST`, `$_COOKIE`,
 OXIDE_SYNC_SUPERGLOBALS=true
 ```
 
+## Compile Views When You Build
+
+Laravel compiles a Blade view when it is first shown. Do it when you build your image, so that no visitor has to wait for it:
+
+```dockerfile
+RUN php artisan view:cache
+```
+
+Without Livewire, a view that you edit on a running server is shown right away. All other changes to PHP files need a restart, and so do views in apps with Livewire.
+
 ## Automatic State Cleanup
 
 Because the Laravel container stays in memory between requests, OxidePHP automatically flushes per-request state in a `finally` block after every response is sent:
