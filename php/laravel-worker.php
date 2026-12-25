@@ -404,6 +404,11 @@ $flushRequestState = static function () use (
 
     $applicationState->restore();
 
+    // Livewire remembers what it did for a page, such as adding its script. After restore(), as it reads the config.
+    if ($app->resolved('livewire')) {
+        $app->make('livewire')->flushState();
+    }
+
     if ($customFlushHook !== null) {
         $customFlushHook($app);
     }

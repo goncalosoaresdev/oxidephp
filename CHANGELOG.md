@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Laravel: changes to the config, `URL::defaults()`, `View::share()`, `array` cache stores, the timezone and more leaked into later requests.
 - Laravel: `DB::whenQueryingForLongerThan()` added up the queries of all requests, or AMQP messages, and called its handler only once per worker.
 - Laravel: after the first write on a connection with `sticky`, all later requests of the worker read from the primary database.
+- Laravel with Livewire or Filament: only the first page of each worker had Livewire's script, so components on later pages did not react.
+- Laravel async worker: components of Livewire pages that were made at the same time could be mixed up.
 - Laravel: values remembered with `once()` and shared log context leaked into later requests, or AMQP messages.
 - Laravel async worker: `Http::` middleware, `beforeSending()` callbacks and events were ignored.
 - Laravel async worker: with `OXIDE_ASYNC_REDIS=true`, Redis sessions and caches that were created while the application booted still used the blocking client.

@@ -403,6 +403,29 @@ verify_after_response() {
     fi
 }
 
+# Every page needs Livewire's script once, and its own components, also when many pages are made at the same time.
+# The id of the inner component is there three times: twice in its own tag, and once in that of the outer one.
+verify_livewire() {
+    local bad
+    bad="$(docker exec matrix-curl sh -c '
+        page() {
+            out="$(curl -sS "http://matrix-test-app:8080/api/laravel/livewire?user=u$1")"
+            scripts="$(echo "$out" | grep -o "<script[^>]*livewire" | wc -l)"
+            texts="$(echo "$out" | grep -oE "(Hello|Bye) u[0-9]+\." | sort | tr "\n" " ")"
+            inner="$(echo "$out" | grep -oE "wire:id=\"[^\"]+" | sed -n "2s/.*\"//p")"
+            ids="$(echo "$out" | grep -o "${inner:-none}" | wc -l)"
+            [ "$scripts" = 1 ] && [ "$ids" = 3 ] && [ "$texts" = "Bye u$1. Hello u$1. " ] \
+                || echo "u$1: $scripts scripts, inner component $ids times, $texts"
+        }
+        for i in 1 2 3 4 5 6 7 8; do page $i; done
+        for i in $(seq 9 32); do page $i & done; wait')"
+    if [[ -n "${bad}" ]]; then
+        echo "ASSERTION FAILED ($1 Livewire pages):"
+        echo "${bad}"
+        return 1
+    fi
+}
+
 verify_laravel_combo() {
     local laravel_ver="$1"
     local php_ver="$2"
@@ -468,6 +491,7 @@ verify_laravel_combo() {
     fi
 
     verify_after_response "Laravel ${laravel_ver}/PHP ${php_ver} sync"
+    verify_livewire "Laravel ${laravel_ver}/PHP ${php_ver} sync"
 
     assert_no_php_errors matrix-test-app "Laravel ${laravel_ver} / PHP ${php_ver} sync worker"
     docker rm -f matrix-test-app >/dev/null
@@ -501,6 +525,7 @@ verify_laravel_combo() {
     fi
 
     verify_after_response "Laravel ${laravel_ver}/PHP ${php_ver} async"
+    verify_livewire "Laravel ${laravel_ver}/PHP ${php_ver} async"
 
     assert_no_php_errors matrix-test-app "Laravel ${laravel_ver} / PHP ${php_ver} async worker"
     docker rm -f matrix-test-app >/dev/null

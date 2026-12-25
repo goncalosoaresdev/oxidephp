@@ -564,6 +564,25 @@ final class RuntimeSandboxSwitch
             'trustedProxies', 'trustedHeaderSet', 'trustedHostPatterns', 'trustedHosts',
             'trustedHostsLiterals', 'trustedHostsRegexps',
         ],
+        // What Livewire knows about the page or update that it is working on. flushState() clears it.
+        \Livewire\ComponentHookRegistry::class => ['components'],
+        \Livewire\Mechanisms\ExtendBlade\ExtendBlade::class => ['livewireComponents'],
+        \Livewire\Mechanisms\HandleComponents\HandleComponents::class => ['renderStack', 'componentStack'],
+        \Livewire\Features\SupportAutoInjectedAssets\SupportAutoInjectedAssets::class => ['hasRenderedAComponentThisRequest', 'forceAssetInjection'],
+        \Livewire\Features\SupportCompiledWireKeys\SupportCompiledWireKeys::class => ['loopStack', 'currentLoop'],
+        \Livewire\Features\SupportDisablingBackButtonCache\SupportDisablingBackButtonCache::class => ['disableBackButtonCache'],
+        \Livewire\Features\SupportJsModules\SupportJsModules::class => ['modulesMountedThisRequest'],
+        \Livewire\Features\SupportLegacyModels\SupportLegacyModels::class => ['rules'],
+        \Livewire\Features\SupportModels\SupportModels::class => ['resolvedModels', 'staleModels'],
+        \Livewire\Features\SupportNestingComponents\SupportNestingComponents::class => ['stubbedChildren'],
+        \Livewire\Features\SupportReactiveProps\SupportReactiveProps::class => ['pendingChildParams', 'pendingUpdates'],
+        \Livewire\Features\SupportRedirects\SupportRedirects::class => ['redirectorCacheStack', 'atLeastOneMountedComponentHasRedirected'],
+        \Livewire\Features\SupportScriptsAndAssets\SupportScriptsAndAssets::class => [
+            'alreadyRunAssetKeys', 'countersByViewPath', 'renderedAssets', 'nonLivewireAssets',
+        ],
+        \Livewire\Features\SupportStreaming\SupportStreaming::class => ['response'],
+        \Livewire\Features\SupportValidation\SupportValidation::class => ['view'],
+        \Livewire\Features\SupportWireModelingNestedComponents\SupportWireModelingNestedComponents::class => ['outersByComponentId'],
     ];
 
     private ?RuntimeSandbox $active = null;
@@ -822,6 +841,9 @@ $resetSandbox = static function (RuntimeSandbox $sandbox) use ($customFlushHook)
         }
     }
     $sandbox->state->restore();
+    if ($app->resolved('livewire')) {
+        $app->make('livewire')->flushState(); // after restore(), as it reads the config
+    }
     if ($app->resolved('log')) {
         $log = $app->make('log');
         if (method_exists($log, 'withoutContext')) {

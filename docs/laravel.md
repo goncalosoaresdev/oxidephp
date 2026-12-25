@@ -65,6 +65,7 @@ Because the Laravel container stays in memory between requests, OxidePHP automat
 - Session driver data and IDs (only for drivers already instantiated, keeping stateless APIs fast)
 - Queued cookies (`flushQueuedCookies()`)
 - View state (`flushState()`) and data from `View::share()`
+- Livewire state (`flushState()`)
 - `URL::defaults()`, `URL::forceRootUrl()`, `URL::forceScheme()` and Vite settings such as the CSP nonce
 - `array` cache stores
 - Uncommitted database transactions (rolled back automatically)
@@ -123,7 +124,7 @@ This has some consequences for your app:
 - `bootstrap/app.php`, service providers and route files run more than once in the same PHP thread. Do not declare functions or classes in route files, or guard them with `function_exists()`. An app that cannot be booted twice fails at startup.
 - Each application takes memory. When an additional one would not leave enough room below `OXIDE_MAX_MEMORY_MB` and PHP's `memory_limit`, the worker takes fewer requests at a time and logs this once. Raise both limits to allow more.
 - Each concurrent request can open its own database connection. Allow for up to `OXIDE_WORKERS` × `OXIDE_MAX_FIBERS` connections, or lower `OXIDE_MAX_FIBERS`.
-- Static properties of your own classes and of third-party packages are still shared by all requests of a worker. Do not keep the data of a request in them.
+- Static properties of your own classes and of third-party packages, except Livewire, are still shared by all requests of a worker. Do not keep the data of a request in them.
 
 ### Non-Blocking Outbound HTTP
 
