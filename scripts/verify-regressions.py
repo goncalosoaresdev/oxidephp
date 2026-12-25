@@ -394,6 +394,15 @@ def fiber_infinite_loop_times_out(a):
         eq(a.get("/x", timeout=3)[2], b"ok", "after spin")
 
 
+def async_http_rejects_non_http_protocols(a):
+    st, _, b = a.get("/http?url=file:///etc/passwd")
+    eq(st, 200, "http probe status")
+    res = json.loads(b)
+    eq(res.get("ok"), False, "file:// must fail")
+    ok("root:" not in b.decode("latin1"), "file:// leaked /etc/passwd")
+    ok("protocol" in res.get("error", "").lower(), f"unexpected error: {res!r}")
+
+
 def health_reports_dead_workers_and_recovery(a):
     a.get("/die")
     a.get("/die")
@@ -437,6 +446,20 @@ def upload_names_are_kept(a):
         body = f'--B\r\nContent-Disposition: form-data; name="f"; filename="{sent}"\r\n\r\nhello\r\n--B--\r\n'.encode()
         got = a.get("/upload-name", "POST", {"Content-Type": "multipart/form-data; boundary=B"}, body)[2]
         eq(json.loads(got), [want, []], f"upload named {sent[:20]}")
+
+
+def upload_over_limit_does_not_leak_tmp_files(a):
+    parts = [
+        f'--B\r\nContent-Disposition: form-data; name="f{i}"; filename="f{i}.txt"\r\n'
+        f'Content-Type: text/plain\r\n\r\nhello-{i}\r\n'.encode()
+        for i in range(70)
+    ]
+    body = b"".join(parts) + b"--B--\r\n"
+    st, _, b = a.get("/upload-count", "POST", {"Content-Type": "multipart/form-data; boundary=B"}, body)
+    eq((st, b), (200, b"64"), "uploads capped at 64")
+    a.get("/https")
+    leftover = sh("docker", "exec", a.name, "sh", "-c", "ls /tmp/oxide-upload-* 2>/dev/null | wc -l")
+    eq(leftover.strip(), "0", "orphaned /tmp/oxide-upload-* files")
 
 
 def underscore_headers_cannot_replace_others(a):
@@ -774,9 +797,9 @@ def main():
         (lambda: App("unix", "sync.php", {**sync, "OXIDE_UNIX_SOCKET": "/tmp/oxide.sock"}), [unix_socket_works]),
         (lambda: App("chaos", "sync.php", {**sync, "OXIDE_PUBLIC_DIR": "/var/www/public"}, pub), [chaos_leaks_nothing]),
         (lambda: App("fiber", "fiber.php", fiber),
-         [fiber_oom_does_not_kill_the_pool, fiber_infinite_loop_times_out, health_reports_dead_workers_and_recovery]),
+         [fiber_oom_does_not_kill_the_pool, fiber_infinite_loop_times_out, async_http_rejects_non_http_protocols, health_reports_dead_workers_and_recovery]),
         (lambda: App("hyd", "hydration.php", {"OXIDE_WORKERS": "1"}),
-         [upload_survives_concurrent_fiber, upload_names_are_kept, underscore_headers_cannot_replace_others, forwarded_proto_needs_trusted_proxy, input_vars_are_limited]),
+         [upload_survives_concurrent_fiber, upload_names_are_kept, upload_over_limit_does_not_leak_tmp_files, underscore_headers_cannot_replace_others, forwarded_proto_needs_trusted_proxy, input_vars_are_limited]),
         (lambda: App("trusted", "hydration.php", {"OXIDE_WORKERS": "1", "OXIDE_TRUSTED_PROXIES": "*"}),
          [forwarded_proto_from_trusted_proxy]),
         (lambda: App("timer", "sync.php", {"OXIDE_WORKERS": "1", "OXIDE_REQUEST_TIMEOUT": "3", "OXIDE_MAX_REQUESTS": "3"}),

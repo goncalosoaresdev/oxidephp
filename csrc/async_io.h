@@ -9,9 +9,11 @@
 extern "C" {
 #endif
 
-#define OXIDE_MAX_PENDING_IO_OPS     1024
-#define OXIDE_MAX_ASYNC_HTTP_BYTES   (16 * 1024 * 1024)
-#define OXIDE_MAX_ASYNC_REDIS_BYTES  (8 * 1024 * 1024)
+#define OXIDE_MAX_PENDING_IO_OPS          1024
+#define OXIDE_MAX_ASYNC_HTTP_BYTES        (16 * 1024 * 1024)
+#define OXIDE_MAX_ASYNC_HTTP_HEADERS      256
+#define OXIDE_MAX_ASYNC_HTTP_HEADER_BYTES (64 * 1024)
+#define OXIDE_MAX_ASYNC_REDIS_BYTES       (8 * 1024 * 1024)
 
 typedef struct OxideIoCompletion {
     struct OxideIoCompletion *next;

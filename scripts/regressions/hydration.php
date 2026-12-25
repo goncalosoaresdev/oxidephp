@@ -17,6 +17,7 @@ namespace {
             clearstatcache();
             $o = "before=$b after_suspend=" . (file_exists($t) ? 'yes' : 'no') . " tmp=$t";
         } elseif ($u === '/upload-name') { $o = json_encode([$r->f['f']['name'] ?? null, array_keys($r->p)]);
+        } elseif ($u === '/upload-count') { $o = (string) count($r->f);
         } elseif ($u === '/headers') { $o = json_encode(array_filter($r->s, static fn ($k) => str_starts_with($k, 'HTTP_X_'), ARRAY_FILTER_USE_KEY));
         } elseif ($u === '/https') { $o = 'HTTPS=' . ($r->s['HTTPS'] ?? 'off'); }
         else { $o = 'n=' . count($r->p, COUNT_RECURSIVE); }
