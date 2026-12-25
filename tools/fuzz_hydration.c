@@ -17,6 +17,16 @@ static void touch(const RuntimeHeader *h, size_t n) {
     }
 }
 
+static void touch_files(const RuntimeUploadedFile *f, size_t n) {
+    volatile size_t sum = 0;
+    for (size_t i = 0; i < n; i++) {
+        for (size_t k = 0; k < f[i].field_name_len; k++) sum += (unsigned char)f[i].field_name[k];
+        for (size_t k = 0; k < f[i].filename_len; k++) sum += (unsigned char)f[i].filename[k];
+        for (size_t k = 0; k < f[i].mime_type_len; k++) sum += (unsigned char)f[i].mime_type[k];
+        for (size_t k = 0; k < f[i].tmp_path_len; k++) sum += (unsigned char)f[i].tmp_path[k];
+    }
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     static OxideHydrationState hs;
     static int inited;
@@ -49,6 +59,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     touch(req.query_params, req.query_params_len);
     touch(req.cookies, req.cookies_len);
     touch(req.post_params, req.post_params_len);
+    touch_files(req.uploaded_files, req.uploaded_files_len);
     if (flags & 4) {
         size_t n = 0;
         OxideStagedFile *f = oxide_hydration_detach_files(&hs, &n);

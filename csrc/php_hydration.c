@@ -5,6 +5,7 @@
 #include "php_hydration.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -343,7 +344,7 @@ static int parse_disp_param(OxideHydrationState *hs, const char *hval, size_t hl
     return 0;
 }
 
-static void push_staged_file(
+static int push_staged_file(
     OxideHydrationState *hs,
     const char *field, size_t field_len,
     const char *fname, size_t fname_len,
@@ -352,37 +353,52 @@ static void push_staged_file(
     size_t size,
     int err
 ) {
-    if (hs->staged_len >= OXIDE_MAX_UPLOADED_FILES) return;
+    if (hs->staged_len >= OXIDE_MAX_UPLOADED_FILES) return 0;
     if (hs->staged_len == hs->staged_cap) {
         size_t ncap = hs->staged_cap ? hs->staged_cap * 2 : 8;
+        if (ncap > OXIDE_MAX_UPLOADED_FILES) ncap = OXIDE_MAX_UPLOADED_FILES;
         OxideStagedFile *nf = (OxideStagedFile *)realloc(hs->staged_files, ncap * sizeof(OxideStagedFile));
-        if (!nf) return;
+        if (!nf) return 0;
         hs->staged_files = nf;
         hs->staged_cap = ncap;
     }
-    OxideStagedFile *sf = &hs->staged_files[hs->staged_len++];
-    sf->field_name = (char *)malloc(field_len + 1);
-    if (sf->field_name) { memcpy(sf->field_name, field, field_len); sf->field_name[field_len] = '\0'; }
-    sf->field_name_len = field_len;
 
-    sf->filename = (char *)malloc(fname_len + 1);
-    if (sf->filename) { memcpy(sf->filename, fname, fname_len); sf->filename[fname_len] = '\0'; }
-    sf->filename_len = fname_len;
-
-    sf->mime_type = (char *)malloc(mime_len + 1);
-    if (sf->mime_type) { memcpy(sf->mime_type, mime, mime_len); sf->mime_type[mime_len] = '\0'; }
-    sf->mime_type_len = mime_len;
-
-    if (tmp_path && tmp_len > 0) {
-        sf->tmp_path = (char *)malloc(tmp_len + 1);
-        if (sf->tmp_path) { memcpy(sf->tmp_path, tmp_path, tmp_len); sf->tmp_path[tmp_len] = '\0'; }
-        sf->tmp_path_len = tmp_len;
-    } else {
-        sf->tmp_path = NULL;
-        sf->tmp_path_len = 0;
+    int want_tmp = (tmp_path && tmp_len > 0);
+    char *field_copy = (char *)malloc(field_len + 1);
+    char *fname_copy = (char *)malloc(fname_len + 1);
+    char *mime_copy = (char *)malloc(mime_len + 1);
+    char *tmp_copy = want_tmp ? (char *)malloc(tmp_len + 1) : NULL;
+    if (!field_copy || !fname_copy || !mime_copy || (want_tmp && !tmp_copy)) {
+        free(field_copy);
+        free(fname_copy);
+        free(mime_copy);
+        free(tmp_copy);
+        return 0;
     }
+
+    if (field_len > 0) memcpy(field_copy, field, field_len);
+    field_copy[field_len] = '\0';
+    if (fname_len > 0) memcpy(fname_copy, fname, fname_len);
+    fname_copy[fname_len] = '\0';
+    if (mime_len > 0) memcpy(mime_copy, mime, mime_len);
+    mime_copy[mime_len] = '\0';
+    if (tmp_copy) {
+        memcpy(tmp_copy, tmp_path, tmp_len);
+        tmp_copy[tmp_len] = '\0';
+    }
+
+    OxideStagedFile *sf = &hs->staged_files[hs->staged_len++];
+    sf->field_name = field_copy;
+    sf->field_name_len = field_len;
+    sf->filename = fname_copy;
+    sf->filename_len = fname_len;
+    sf->mime_type = mime_copy;
+    sf->mime_type_len = mime_len;
+    sf->tmp_path = tmp_copy;
+    sf->tmp_path_len = tmp_copy ? tmp_len : 0;
     sf->size = size;
     sf->error = err;
+    return 1;
 }
 
 static void parse_multipart(
@@ -467,6 +483,7 @@ static void parse_multipart(
         if (!has_field) continue;
 
         if (has_fname) {
+            if (hs->staged_len >= OXIDE_MAX_UPLOADED_FILES) continue;
             /* Valid until the next allocation from the arena, which is after this part */
             const char *field_name = hs->arena + field.off;
             const char *filename = hs->arena + fname.off;
@@ -486,15 +503,20 @@ static void parse_multipart(
             int ok = 1;
             while (written < data_len) {
                 ssize_t w = write(fd, data + written, data_len - written);
-                if (w <= 0) { ok = 0; break; }
+                if (w < 0) {
+                    if (errno == EINTR) continue;
+                    ok = 0;
+                    break;
+                }
+                if (w == 0) { ok = 0; break; }
                 written += (size_t)w;
             }
             close(fd);
             if (!ok) {
                 unlink(tmpl);
                 push_staged_file(hs, field_name, field.len, filename, fname.len, ct, ctl, NULL, 0, 0, UPLOAD_ERR_CANT_WRITE_VAL);
-            } else {
-                push_staged_file(hs, field_name, field.len, filename, fname.len, ct, ctl, tmpl, strlen(tmpl), data_len, UPLOAD_ERR_OK_VAL);
+            } else if (!push_staged_file(hs, field_name, field.len, filename, fname.len, ct, ctl, tmpl, strlen(tmpl), data_len, UPLOAD_ERR_OK_VAL)) {
+                unlink(tmpl);
             }
         } else {
             if (vars_full(hs, post_out)) continue; /* later parts may still be files */
@@ -751,6 +773,7 @@ void oxide_hydrate_laravel_request(
     materialize_kv_vec(hs, &c_refs, &hs->cookies, &hs->cookies_len, &hs->cookies_cap);
     materialize_kv_vec(hs, &p_refs, &hs->post_params, &hs->post_len, &hs->post_cap);
 
+    size_t out_files_len = 0;
     if (hs->staged_len > 0) {
         if (hs->staged_len > hs->c_files_cap) {
             RuntimeUploadedFile *nf = (RuntimeUploadedFile *)realloc(hs->c_files, hs->staged_len * sizeof(RuntimeUploadedFile));
@@ -760,16 +783,17 @@ void oxide_hydrate_laravel_request(
             for (size_t i = 0; i < hs->staged_len; i++) {
                 OxideStagedFile *sf = &hs->staged_files[i];
                 hs->c_files[i].field_name = sf->field_name ? sf->field_name : "";
-                hs->c_files[i].field_name_len = sf->field_name_len;
+                hs->c_files[i].field_name_len = sf->field_name ? sf->field_name_len : 0;
                 hs->c_files[i].filename = sf->filename ? sf->filename : "";
-                hs->c_files[i].filename_len = sf->filename_len;
+                hs->c_files[i].filename_len = sf->filename ? sf->filename_len : 0;
                 hs->c_files[i].mime_type = sf->mime_type ? sf->mime_type : "";
-                hs->c_files[i].mime_type_len = sf->mime_type_len;
+                hs->c_files[i].mime_type_len = sf->mime_type ? sf->mime_type_len : 0;
                 hs->c_files[i].tmp_path = sf->tmp_path ? sf->tmp_path : "";
-                hs->c_files[i].tmp_path_len = sf->tmp_path_len;
+                hs->c_files[i].tmp_path_len = sf->tmp_path ? sf->tmp_path_len : 0;
                 hs->c_files[i].size = sf->size;
                 hs->c_files[i].error = sf->error;
             }
+            out_files_len = hs->staged_len;
         }
     }
 
@@ -783,8 +807,8 @@ void oxide_hydrate_laravel_request(
     out_req->cookies_len = hs->cookies_len;
     out_req->post_params = hs->post_params;
     out_req->post_params_len = hs->post_len;
-    out_req->uploaded_files = hs->staged_len > 0 ? hs->c_files : NULL;
-    out_req->uploaded_files_len = hs->staged_len;
+    out_req->uploaded_files = out_files_len > 0 ? hs->c_files : NULL;
+    out_req->uploaded_files_len = out_files_len;
 
     kv_destroy(&srv_refs);
     kv_destroy(&q_refs);

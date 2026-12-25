@@ -1635,6 +1635,10 @@ static int decode_resp2_to_zval(const uint8_t *buf, size_t len, size_t *pos, zva
             ZVAL_NULL(out);
             return 0;
         }
+        if (buf[*pos + ulen] != '\r' || buf[*pos + ulen + 1] != '\n') {
+            ZVAL_NULL(out);
+            return 0;
+        }
         ZVAL_STRINGL(out, (const char *)(buf + *pos), ulen);
         *pos += ulen + 2;
         return 1;
@@ -1650,6 +1654,10 @@ static int decode_resp2_to_zval(const uint8_t *buf, size_t len, size_t *pos, zva
         if (count < 0) {
             ZVAL_NULL(out);
             return 1;
+        }
+        if (count > (int64_t)UINT32_MAX || (uint64_t)count > (uint64_t)((len - *pos) / 3)) {
+            ZVAL_NULL(out);
+            return 0;
         }
         array_init_size(out, (uint32_t)count);
         HashTable *arr = Z_ARRVAL_P(out);
@@ -2012,31 +2020,44 @@ static PHP_FUNCTION(runtime_submit_redis) {
     }
 
     zval *item;
+    int failed = 0;
     ZEND_HASH_FOREACH_VAL(cmd_ht, item) {
-        if (Z_TYPE_P(item) == IS_STRING) {
-            args[args_len].name = NULL;
-            args[args_len].name_len = 0;
-            args[args_len].value = Z_STRVAL_P(item);
-            args[args_len].value_len = Z_STRLEN_P(item);
-            args_len++;
-        } else {
-            zend_string *s = zval_get_string(item);
-            tmps[tmps_len++] = s;
-            args[args_len].name = NULL;
-            args[args_len].name_len = 0;
-            args[args_len].value = ZSTR_VAL(s);
-            args[args_len].value_len = ZSTR_LEN(s);
-            args_len++;
+        if (args_len >= count || tmps_len >= count) {
+            failed = 1;
+            break;
         }
+        ZVAL_DEREF(item);
+        zend_string *s = (Z_TYPE_P(item) == IS_STRING)
+            ? zend_string_copy(Z_STR_P(item))
+            : zval_get_string(item);
+        if (EG(exception) || !s) {
+            if (s) zend_string_release(s);
+            failed = 1;
+            break;
+        }
+        if (args_len >= count || tmps_len >= count) {
+            zend_string_release(s);
+            failed = 1;
+            break;
+        }
+        tmps[tmps_len++] = s;
+        args[args_len].name = NULL;
+        args[args_len].name_len = 0;
+        args[args_len].value = ZSTR_VAL(s);
+        args[args_len].value_len = ZSTR_LEN(s);
+        args_len++;
     } ZEND_HASH_FOREACH_END();
 
-    uint64_t op_id = w->callbacks->submit_redis(
-        w->host_ctx,
-        url,
-        url_len,
-        args,
-        args_len
-    );
+    uint64_t op_id = 0;
+    if (!failed && !EG(exception) && args_len > 0) {
+        op_id = w->callbacks->submit_redis(
+            w->host_ctx,
+            url,
+            url_len,
+            args,
+            args_len
+        );
+    }
 
     for (size_t i = 0; i < tmps_len; i++) {
         zend_string_release(tmps[i]);
@@ -2044,6 +2065,9 @@ static PHP_FUNCTION(runtime_submit_redis) {
     if (args != stack_args) free(args);
     if (tmps != stack_tmps) free(tmps);
 
+    if (EG(exception)) {
+        RETURN_THROWS();
+    }
     RETURN_LONG((zend_long)op_id);
 }
 
