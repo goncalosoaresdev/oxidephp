@@ -31,6 +31,7 @@ $handler = static function (array $r) use ($t, &$after): ?array {
             oxide_stream_chunk('partial');
             throw new RuntimeException('mid-stream failure');
         case '/api/cached/h': return $t($r['method'] === 'HEAD' ? '' : 'REAL BODY');
+        case '/api/cached/who': return $t('who=' . ($r['headers']['authorization'] ?? $r['headers']['cookie'] ?? 'nobody'));
         case '/api/cached/big': return $t(str_repeat('cache me ', 1000));
         case '/exit': echo 'bye'; exit(1);
         case '/oom': $a = []; while (true) { $a[] = str_repeat('x', 1 << 20); }
