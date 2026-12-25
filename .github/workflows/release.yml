@@ -17,8 +17,7 @@ env:
   DEFAULT_PHP: "8.4"
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 jobs:
   prepare:
@@ -26,6 +25,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       php_versions: ${{ steps.set.outputs.php_versions }}
+      test_php: ${{ steps.set.outputs.test_php }}
       release_tag: ${{ steps.set.outputs.release_tag }}
       image_name: ${{ steps.set.outputs.image_name }}
     steps:
@@ -39,6 +39,8 @@ jobs:
             VERSIONS='["8.2","8.3","8.4","8.5","8.6"]'
           fi
           echo "php_versions=${VERSIONS}" >> "$GITHUB_OUTPUT"
+          TEST_PHP="$(VERSIONS="${VERSIONS}" python3 -c 'import json, os; vs = json.loads(os.environ["VERSIONS"]); d = os.environ["DEFAULT_PHP"]; print(d if d in vs else vs[0])')"
+          echo "test_php=${TEST_PHP}" >> "$GITHUB_OUTPUT"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             echo "release_tag=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
           else
@@ -47,10 +49,42 @@ jobs:
           IMAGE_LOWER="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
           echo "image_name=${REGISTRY}/${IMAGE_LOWER}" >> "$GITHUB_OUTPUT"
 
+  test:
+    name: Unit tests & regressions (PHP ${{ needs.prepare.outputs.test_php }})
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Resolve toolchain cache (read-only)
+        id: cache
+        env:
+          TEST_PHP: ${{ needs.prepare.outputs.test_php }}
+        run: |
+          REF="ghcr.io/${GITHUB_REPOSITORY,,}:$(./scripts/ci-toolchain-key.sh "${TEST_PHP}" 1 amd64)"
+          if docker buildx imagetools inspect --raw "${REF}" >/dev/null 2>&1; then
+            echo "ref=${REF}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Unit tests & PGO image build (oxidephp:php${{ needs.prepare.outputs.test_php }})
+        env:
+          PHP_VERSION: ${{ needs.prepare.outputs.test_php }}
+          ENABLE_PGO: "1"
+          CACHE_FROM: ${{ steps.cache.outputs.ref }}
+        run: docker buildx bake -f docker/docker-bake.hcl
+
+      - name: Run regression suite
+        run: python3 scripts/verify-regressions.py "oxidephp:php${{ needs.prepare.outputs.test_php }}"
+
   build-arch:
     name: Build PHP ${{ matrix.php }} (${{ matrix.arch }})
-    needs: prepare
+    needs: [prepare, test]
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: false
       matrix:
@@ -107,6 +141,9 @@ jobs:
     name: Publish multi-arch manifest (PHP ${{ matrix.php }})
     needs: [prepare, build-arch]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: false
       matrix:
@@ -156,6 +193,8 @@ jobs:
     needs: [prepare, merge-manifests]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v7
 

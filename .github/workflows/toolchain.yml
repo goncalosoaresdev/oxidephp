@@ -22,7 +22,6 @@ concurrency:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   plan:
@@ -58,6 +57,9 @@ jobs:
     needs: plan
     if: needs.plan.outputs.missing != '[]'
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: false
       matrix:

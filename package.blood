@@ -35,6 +35,8 @@ Package {
                 "-Wall",
                 "-Wno-unused-parameter",
                 "-Wno-sign-compare",
+                "-U_FORTIFY_SOURCE",
+                "-D_FORTIFY_SOURCE=2",
                 "-I/usr/local/include/php",
                 "-I/usr/local/include/php/main",
                 "-I/usr/local/include/php/TSRM",
