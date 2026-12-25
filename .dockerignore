@@ -3,4 +3,3 @@ target/
 .git/
 .DS_Store
 assets/
-benchmarks/results/
