@@ -184,7 +184,7 @@ EOF
 # Which class files the worker uses: the compiled ones, or Laravel's own
 RUN cat <<'EOF' >> /src/app/routes/web.php
 
-Route::get('/api/laravel/model-file', fn () => (new ReflectionClass(\Illuminate\Database\Eloquent\Model::class))->getFileName());
+Route::get('/api/laravel/model-file', fn () => (new ReflectionClass(\Illuminate\Database\Eloquent\Concerns\HasAttributes::class))->getFileName());
 EOF
 
 # The cached config has absolute paths, so the app must be in its final directory

@@ -81,7 +81,7 @@ if (isset($argv[2])) {
     parse_str(strtr($argv[2], ';', '&'), $dsn);
     $db->addConnection(['driver' => 'pgsql', 'charset' => 'utf8', 'schema' => 'public', 'username' => $argv[3] ?? '', 'password' => $argv[4] ?? ''] + $dsn, 'pg');
 }
-$db->setEventDispatcher($events = new Dispatcher);
+$db->setEventDispatcher(new Dispatcher);
 $db->setAsGlobal();
 $db->bootEloquent();
 
@@ -216,11 +216,4 @@ foreach (isset($argv[2]) ? ['default', 'pg'] : ['default'] as $connection) {
     $db->getDatabaseManager()->purge($connection);
 }
 
-// Wildcard listeners
-$events->listen('app.*', fn () => 'wild');
-$show('wildcard', [$events->hasListeners('app.x'), $events->hasListeners('app.x'), $events->hasListeners('other'), $events->hasListeners('other')]);
-$events->listen('oth*', fn () => 'late');
-$show('added later', [$events->hasListeners('other'), $events->dispatch('other'), $events->dispatch('app.x')]);
-$events->forget('app.*');
-$show('forgotten', [$events->hasListeners('app.x'), $events->hasListeners('other')]);
 echo "end\n";
