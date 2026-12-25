@@ -20,6 +20,7 @@ use Illuminate\Foundation\Application;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Facade;
 use Illuminate\Support\Once;
+use Illuminate\Support\ServiceProvider;
 use Symfony\Component\HttpFoundation\BinaryFileResponse;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 
@@ -49,6 +50,25 @@ $forgetScoped($app);
 gc_collect_cycles();
 
 $defaultLocale = $app->getLocale();
+
+// dispatchAfterResponse() and terminating() add to a list that Laravel runs after each response and never
+// clears, because an application normally ends with its request. Drop what a request added, or it would run
+// again after every later one. What a service provider registers is meant for all requests. That can happen
+// during a request too: the view services do it when they are first used.
+$dropAfterResponseWork = \Closure::bind(static function (Application $app, int $keep): int {
+    $callbacks = array_slice($app->terminatingCallbacks, 0, $keep);
+    foreach (array_slice($app->terminatingCallbacks, $keep) as $callback) {
+        $owner = $callback instanceof \Closure
+            ? (new \ReflectionFunction($callback))->getClosureScopeClass()?->name
+            : (is_array($callback) ? $callback[0] : null);
+        if ($owner !== null && is_subclass_of($owner, ServiceProvider::class)) {
+            $callbacks[] = $callback;
+        }
+    }
+    $app->terminatingCallbacks = $callbacks;
+    return count($callbacks);
+}, null, Application::class);
+$terminatingCallbacks = $dropAfterResponseWork($app, PHP_INT_MAX);
 
 // Optional user-supplied per-request flush hook (PHP file returning callable(Application): void)
 $customFlushHook = null;
@@ -94,6 +114,8 @@ $flushRequestState = static function () use (
     $cachedConfig,
     $customFlushHook,
     $forgetScoped,
+    $dropAfterResponseWork,
+    &$terminatingCallbacks,
     &$cachedAuth,
     &$canForgetGuards,
     &$cachedSession,
@@ -107,6 +129,7 @@ $flushRequestState = static function () use (
     &$cachedLog,
     &$canClearLogContext
 ): void {
+    $terminatingCallbacks = $dropAfterResponseWork($app, $terminatingCallbacks);
     $forgetScoped($app);
 
     if ($cachedAuth === null && $app->resolved('auth')) {

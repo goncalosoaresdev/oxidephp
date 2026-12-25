@@ -50,6 +50,7 @@ Because the Laravel container stays in memory between requests, OxidePHP automat
 - Application locale (restored to the boot-time default)
 - Values remembered with `once()`
 - Log context (`Log::withContext()` and `Log::shareContext()`)
+- Work for after the response (`dispatchAfterResponse()` and `app()->terminating()`), once it has run. To run something after every request, register it in a service provider.
 
 The HTTP response is flushed to the client before `$kernel->terminate()` and state resets run, so cleanup does not add to response latency.
 
