@@ -131,7 +131,7 @@ src/       Blood HTTP engine, edge cache, static files, CLI parser, proxy/loggin
 csrc/      Embedded ZTS libphp SAPI bridge, Vyukov worker pool, Laravel hydration, Fiber async I/O, AMQP host
 php/       Persistent HTTP, Fiber async, and RabbitMQ/AMQP worker scripts (plain PHP and Laravel)
 docker/    Multi-stage runtime Dockerfile, Laravel examples, Docker Compose harness
-scripts/   Extension installer, verification matrix, AMQP tests, soak tests, benchmark comparison
+scripts/   Extension installer, verification matrix, AMQP tests, soak tests
 tools/     PGO training workload, request parser fuzz target
 ```
 
