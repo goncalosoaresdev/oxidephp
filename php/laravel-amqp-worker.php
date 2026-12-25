@@ -26,6 +26,7 @@ use Illuminate\Contracts\Console\Kernel as ConsoleKernel;
 use Illuminate\Database\Connection as DatabaseConnection;
 use Illuminate\Foundation\Application;
 use Illuminate\Support\Facades\Facade;
+use Illuminate\Support\Once;
 
 $appDir = getenv('LARAVEL_APP_DIR') ?: getcwd();
 require $appDir . '/vendor/autoload.php';
@@ -81,6 +82,7 @@ if ($handlerSpec !== '') {
 $forgetScoped = static function (Application $app): void {
     $app->forgetScopedInstances();
     Facade::clearResolvedInstances();
+    Once::flush(); // values that once() remembers outside of objects
 };
 
 $flushDeliveryState = static function () use (
@@ -125,10 +127,11 @@ $flushDeliveryState = static function () use (
 
     if ($cachedLog === null && $app->resolved('log')) {
         $cachedLog = $app->make('log');
-        $canClearLogContext = method_exists($cachedLog, 'withoutContext');
+        $canClearLogContext = method_exists($cachedLog, 'withoutContext') && method_exists($cachedLog, 'flushSharedContext');
     }
     if ($canClearLogContext) {
         $cachedLog->withoutContext();
+        $cachedLog->flushSharedContext();
     }
 
     $currentLocale = $cachedConfig !== null ? $cachedConfig->get('app.locale') : $app->getLocale();

@@ -19,6 +19,7 @@ use Illuminate\Database\Connection as DatabaseConnection;
 use Illuminate\Foundation\Application;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Facade;
+use Illuminate\Support\Once;
 use Symfony\Component\HttpFoundation\BinaryFileResponse;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 
@@ -37,6 +38,7 @@ $kernel = $app->make(Kernel::class);
 $forgetScoped = static function (Application $app): void {
     $app->forgetScopedInstances();
     Facade::clearResolvedInstances();
+    Once::flush(); // values that once() remembers outside of objects
 };
 
 // Warm up Laravel bootstrappers once before serving live traffic
@@ -83,6 +85,8 @@ $cachedView = null;
 $canFlushView = false;
 $cachedDb = null;
 $canGetDbConnections = false;
+$cachedLog = null;
+$canClearLogContext = false;
 
 $flushRequestState = static function () use (
     $app,
@@ -99,7 +103,9 @@ $flushRequestState = static function () use (
     &$cachedView,
     &$canFlushView,
     &$cachedDb,
-    &$canGetDbConnections
+    &$canGetDbConnections,
+    &$cachedLog,
+    &$canClearLogContext
 ): void {
     $forgetScoped($app);
 
@@ -169,6 +175,15 @@ $flushRequestState = static function () use (
                 }
             }
         }
+    }
+
+    if ($cachedLog === null && $app->resolved('log')) {
+        $cachedLog = $app->make('log');
+        $canClearLogContext = method_exists($cachedLog, 'withoutContext') && method_exists($cachedLog, 'flushSharedContext');
+    }
+    if ($canClearLogContext) {
+        $cachedLog->withoutContext();
+        $cachedLog->flushSharedContext();
     }
 
     $currentLocale = $cachedConfig !== null ? $cachedConfig->get('app.locale') : $app->getLocale();

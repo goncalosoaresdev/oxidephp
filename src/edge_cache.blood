@@ -190,6 +190,8 @@ pub fn find_header_value(headers: str, target_name: str) -> Option<str> {
     Option.None
 }
 
+/// Parse the decimal digits `s[from..to]`. A number that does not fit is `None`: clients choose these values
+/// (`Range`, `X-Forwarded-For`), and an integer overflow would stop the process.
 pub fn parse_u64_slice(s: str, from: u64, to: u64) -> Option<u64> {
     if from >= to { return Option.None }
     let acc: u64 = 0u64
@@ -197,7 +199,9 @@ pub fn parse_u64_slice(s: str, from: u64, to: u64) -> Option<u64> {
     while i < to {
         let c: u8 = s.byte(i)
         if c < 48u8 || c > 57u8 { return Option.None }
-        acc = acc * 10u64 + (c - 48u8).to_u64()
+        let digit: u64 = (c - 48u8).to_u64()
+        if acc > (18446744073709551615u64 - digit) / 10u64 { return Option.None }
+        acc = acc * 10u64 + digit
         i += 1u64
     }
     Option.Some(acc)
@@ -231,8 +235,12 @@ pub fn cache_control_forbids_store(headers: str) -> bool {
     contains_token_ci(cc, "no-store") || contains_token_ci(cc, "private") || contains_token_ci(cc, "no-cache")
 }
 
+/// A longer lifetime makes no difference, and one near the limit of `u64` would overflow in nanoseconds.
+priv const MAX_CACHE_TTL_SECS: u64 = 31536000u64
+
 /// Inspect `Cache-Control` response header: returns `Some(ttl_secs)` when publicly cacheable
-/// with explicit `max-age=N` (or `s-maxage=N`), `None` if `private`/`no-store`/`no-cache` or absent.
+/// with explicit `max-age=N` (or `s-maxage=N`, which wins), `None` if `private`/`no-store`/`no-cache` or absent.
+/// `Some(0)` means that the response is stale at once and must not be stored.
 pub fn parse_cache_control_ttl(headers: str) -> Option<u64> {
     if headers.len() == 0u64 { return Option.None }
     if headers_contain_name(headers, "set-cookie") {
@@ -265,10 +273,10 @@ pub fn parse_cache_control_ttl(headers: str) -> Option<u64> {
         if e > s {
             if slice_starts_with_ci(cc, s, e, "s-maxage=") {
                 let .Some(secs) = parse_u64_slice(cc, s + 9u64, e) else { continue }
-                if secs > 0u64 { return Option.Some(secs) }
+                return Option.Some(std.num.min<u64>(secs, MAX_CACHE_TTL_SECS))
             } else if slice_starts_with_ci(cc, s, e, "max-age=") {
                 let .Some(secs) = parse_u64_slice(cc, s + 8u64, e) else { continue }
-                if secs > 0u64 { best = Option.Some(secs) }
+                best = Option.Some(std.num.min<u64>(secs, MAX_CACHE_TTL_SECS))
             }
         }
     }

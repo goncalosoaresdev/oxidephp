@@ -16,6 +16,22 @@ test "parse_cache_control_ttl handles public max-age and rejects private/no-stor
     assert parse_cache_control_ttl("Cache-Control: public, max-age=60\r\nSet-Cookie: sid=1\r\n") == Option.None
 }
 
+test "parse_cache_control_ttl treats zero as a lifetime and limits long ones" {
+    assert parse_cache_control_ttl("Cache-Control: max-age=0\r\n") == Option.Some(0u64)
+    assert parse_cache_control_ttl("Cache-Control: s-maxage=0, max-age=60\r\n") == Option.Some(0u64)
+    assert parse_cache_control_ttl("Cache-Control: max-age=0, s-maxage=60\r\n") == Option.Some(60u64)
+    assert parse_cache_control_ttl("Cache-Control: max-age=18446744073709551615\r\n") == Option.Some(31536000u64)
+}
+
+test "parse_u64_simple rejects numbers that do not fit" {
+    assert parse_u64_simple("0") == Option.Some(0u64)
+    assert parse_u64_simple("18446744073709551615") == Option.Some(18446744073709551615u64)
+    assert parse_u64_simple("18446744073709551616") == Option.None
+    assert parse_u64_simple("99999999999999999999999999") == Option.None
+    assert parse_u64_simple("") == Option.None
+    assert parse_u64_simple("-1") == Option.None
+}
+
 test "parse_cgroup_v2_cpus computes ceiling" {
     assert parse_cgroup_v2_cpus("max 100000\n") == Option.None
     assert parse_cgroup_v2_cpus("200000 100000\n") == Option.Some(2u64)
@@ -71,6 +87,11 @@ test "byte range and ETag helpers match HTTP semantics" {
     assert k1 == 1u8 && s1 == 0u64 && e1 == 9u64
     let (k2, _, _) = parse_byte_range("bytes=200-300", 100u64)
     assert k2 == 2u8
+    // Numbers that do not fit make the header invalid, and an invalid header is ignored
+    let (k3, _, _) = parse_byte_range("bytes=99999999999999999999999999-", 100u64)
+    let (k4, _, _) = parse_byte_range("bytes=0-99999999999999999999999999", 100u64)
+    let (k5, _, _) = parse_byte_range("bytes=-99999999999999999999999999", 100u64)
+    assert k3 == 0u8 && k4 == 0u8 && k5 == 0u8
 }
 
 test "static path rules reject dot segments, NUL and backslash" {
@@ -218,4 +239,15 @@ test "time histograms are cumulative and include values above the last bound" {
     let l: str = std.text.from_utf8_lossy(lab.view_of())
     assert l.starts_with("x_seconds_bucket{source=\"php\",le=\"0.0001\"} 2\n")
     assert l.ends_with("x_seconds_sum{source=\"php\"} 12.000050\nx_seconds_count{source=\"php\"} 4\n")
+}
+
+test "guess_mime_type knows the usual web assets" {
+    assert guess_mime_type("/img/a.GIF") == "image/gif"
+    assert guess_mime_type("/docs/manual.v2.pdf") == "application/pdf"
+    assert guess_mime_type("/video.mp4") == "video/mp4"
+    assert guess_mime_type("/build/app.wasm") == "application/wasm"
+    assert guess_mime_type("/site.webmanifest") == "application/manifest+json"
+    assert guess_mime_type("/fonts/a.woff") == "font/woff"
+    assert guess_mime_type("/dir.css/file") == "application/octet-stream"
+    assert guess_mime_type("/a.unknown") == "application/octet-stream"
 }

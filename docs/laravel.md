@@ -1,6 +1,6 @@
 # Laravel Guide
 
-OxidePHP runs Laravel directly inside persistent ZTS PHP worker threads. Each worker boots `bootstrap/app.php` once, warms up the HTTP kernel, and reuses the application across requests.
+OxidePHP runs Laravel directly inside persistent ZTS PHP worker threads. Each worker boots `bootstrap/app.php` once, warms up the HTTP kernel, and reuses the application across requests. The [async worker](#isolation-between-concurrent-requests) boots one application for each request that it handles at the same time.
 
 ## Choosing a Worker
 
@@ -48,6 +48,8 @@ Because the Laravel container stays in memory between requests, OxidePHP automat
 - View shared state (`flushState()`)
 - Uncommitted database transactions (rolled back automatically)
 - Application locale (restored to the boot-time default)
+- Values remembered with `once()`
+- Log context (`Log::withContext()` and `Log::shareContext()`)
 
 The HTTP response is flushed to the client before `$kernel->terminate()` and state resets run, so cleanup does not add to response latency.
 
@@ -85,15 +87,24 @@ In `/app/laravel-worker.php`, `BinaryFileResponse` and `StreamedResponse` stream
 
 Switch to `/app/laravel-async-worker.php` to multiplex up to `OXIDE_MAX_FIBERS` (default `64`) concurrent requests per worker thread using PHP Fibers.
 
-To keep concurrent Fibers isolated, each active Fiber runs inside a cloned `Application` sandbox from a reusable pool, swapped on every Fiber switch.
+### Isolation Between Concurrent Requests
+
+Every concurrent request has a Laravel application of its own, with its own login, session, database connections and singletons. The worker boots an application when more requests overlap than before, and reuses it for later requests. The first two are booted at startup.
+
+This has some consequences for your app:
+
+- `bootstrap/app.php`, service providers and route files run more than once in the same PHP thread. Do not declare functions or classes in route files, or guard them with `function_exists()`. An app that cannot be booted twice fails at startup.
+- Each application takes memory. When an additional one would not leave enough room below `OXIDE_MAX_MEMORY_MB` and PHP's `memory_limit`, the worker takes fewer requests at a time and logs this once. Raise both limits to allow more.
+- Each concurrent request can open its own database connection. Allow for up to `OXIDE_WORKERS` × `OXIDE_MAX_FIBERS` connections, or lower `OXIDE_MAX_FIBERS`.
+- Static properties of your own classes and of third-party packages are still shared by all requests of a worker. Do not keep the data of a request in them.
 
 ### Non-Blocking Outbound HTTP
 
-Laravel's `Http::` facade is automatically wired to OxidePHP's non-blocking `libcurl` (`curl_multi`) pool. Existing calls like `Http::get(...)` suspend the current Fiber while waiting for the remote server and resume once the response arrives.
+Laravel's `Http::` facade is automatically wired to OxidePHP's non-blocking `libcurl` (`curl_multi`) pool. Existing calls like `Http::get(...)` suspend the current Fiber while waiting for the remote server and resume once the response arrives. Calls from service providers and flush hooks, which run outside of a request, block as usual.
 
 ### Non-Blocking Redis & Cache
 
-Set `OXIDE_ASYNC_REDIS=true` (or `REDIS_CLIENT=oxide`) to route Laravel's `Redis` and Redis-backed `Cache` facades through OxidePHP's pooled non-blocking RESP2 driver:
+Set `OXIDE_ASYNC_REDIS=true` (or `REDIS_CLIENT=oxide`) to route Laravel's `Redis` facade and Redis-backed cache and sessions through OxidePHP's pooled non-blocking RESP2 driver:
 
 ```bash
 OXIDE_SCRIPT=/app/laravel-async-worker.php \

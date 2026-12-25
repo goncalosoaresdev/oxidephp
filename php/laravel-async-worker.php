@@ -6,8 +6,8 @@ declare(strict_types=1);
  * OxidePHP Laravel Fiber + Async I/O Worker (Zero Octane).
  *
  * - Hydrates Illuminate\Http\Request directly in C via oxide_poll_laravel_event().
- * - Isolates Laravel's static Container & Facade root per concurrent Fiber via a
- *   reusable pool of cloned Application sandboxes (swapped on every Fiber switch).
+ * - Gives every concurrent request a booted Application of its own, from a reusable pool, and swaps
+ *   the static properties in which Laravel keeps application state on every Fiber switch.
  * - Automatically plugs a non-blocking libcurl HTTP/2 handler into Laravel's `Http::`
  *   Guzzle facade so existing `Http::get()` calls suspend Fibers transparently.
  * - Registers the `'oxide'` async Redis driver (`OXIDE_ASYNC_REDIS=true` or
@@ -198,9 +198,16 @@ final class RuntimeAsyncRedisManager extends \Illuminate\Redis\RedisManager
         $app,
         string $driver,
         array $config,
-        private string $defaultUrl = '',
+        private string $defaultUrl,
+        private \Illuminate\Redis\RedisManager $blocking,
     ) {
         parent::__construct($app, $driver, $config);
+    }
+
+    public function connection($name = null)
+    {
+        // Only a Fiber can wait without blocking. Service providers and the flush hook run outside of one.
+        return \Fiber::getCurrent() === null ? $this->blocking->connection($name) : parent::connection($name);
     }
 
     protected function connector()
@@ -217,8 +224,17 @@ final class RuntimeAsyncRedisManager extends \Illuminate\Redis\RedisManager
  */
 final class RuntimeAsyncGuzzleHandler
 {
+    /** @var (callable(\Psr\Http\Message\RequestInterface, array<string, mixed>): \GuzzleHttp\Promise\PromiseInterface)|null */
+    private $blocking = null;
+
     public function __invoke(\Psr\Http\Message\RequestInterface $request, array $options): \GuzzleHttp\Promise\PromiseInterface
     {
+        // Only a Fiber can wait without blocking. Service providers and the flush hook run outside of one.
+        if (\Fiber::getCurrent() === null) {
+            $this->blocking ??= \GuzzleHttp\Utils::chooseHandler();
+            return ($this->blocking)($request, $options);
+        }
+
         $headers = [];
         foreach ($request->getHeaders() as $name => $values) {
             $headers[$name] = implode(', ', $values);
@@ -255,95 +271,272 @@ final class RuntimeAsyncGuzzleHandler
     }
 }
 
-final class RuntimeAsyncHttpFactory extends \Illuminate\Http\Client\Factory
+/**
+ * Replaces only the transport. Middleware, events and fakes of the `Http::` facade keep working.
+ */
+final class RuntimeAsyncPendingRequest extends \Illuminate\Http\Client\PendingRequest
 {
-    public function __construct(
-        private \GuzzleHttp\Client $sharedClient,
-        ?\Illuminate\Contracts\Events\Dispatcher $dispatcher = null,
-    ) {
-        parent::__construct($dispatcher);
-    }
-
-    protected function newPendingRequest()
+    public function buildHandlerStack()
     {
-        return parent::newPendingRequest()->setClient($this->sharedClient);
+        static $transport = null;
+        $transport ??= new RuntimeAsyncGuzzleHandler();
+        return $this->pushHandlers(\GuzzleHttp\HandlerStack::create($transport));
     }
 }
 
-/** @var \Illuminate\Foundation\Application $baseApp */
-$baseApp = require $appDir . '/bootstrap/app.php';
-
-/** @var \Illuminate\Contracts\Http\Kernel $baseKernel */
-$baseKernel = $baseApp->make(\Illuminate\Contracts\Http\Kernel::class);
-
-// Warm up Laravel bootstrappers once before cloning sandboxes
-$warmupReq = \Illuminate\Http\Request::create('/up', 'GET');
-$warmupResp = $baseKernel->handle($warmupReq);
-$baseKernel->terminate($warmupReq, $warmupResp);
-$baseApp->forgetScopedInstances();
-gc_collect_cycles();
-
-$asyncHandlerStack = \GuzzleHttp\HandlerStack::create(new RuntimeAsyncGuzzleHandler());
-$sharedAsyncGuzzleClient = new \GuzzleHttp\Client([
-    'handler' => $asyncHandlerStack,
-    'http_errors' => false,
-]);
-
-/** @var list<array{app: \Illuminate\Foundation\Application, kernel: \Illuminate\Contracts\Http\Kernel}> $sandboxPool */
-$sandboxPool = [];
-
-$acquireSandbox = static function () use (&$sandboxPool, $baseApp, $sharedAsyncGuzzleClient, $enableAsyncRedis, $defaultRedisUrl): array {
-    if ($sandboxPool !== []) {
-        return array_pop($sandboxPool);
+final class RuntimeAsyncHttpFactory extends \Illuminate\Http\Client\Factory
+{
+    protected function newPendingRequest()
+    {
+        return (new RuntimeAsyncPendingRequest($this, $this->globalMiddleware))->withOptions(value($this->globalOptions));
     }
-    $sandbox = clone $baseApp;
-    $sandbox->instance('app', $sandbox);
-    $sandbox->instance(\Illuminate\Container\Container::class, $sandbox);
-    $sandbox->instance(\Illuminate\Foundation\Application::class, $sandbox);
+}
 
-    \Illuminate\Container\Container::setInstance($sandbox);
-    \Illuminate\Support\Facades\Facade::setFacadeApplication($sandbox);
+/**
+ * An application that serves one request at a time.
+ *
+ * Applications are booted separately instead of cloned: a clone shares every object that the original
+ * has resolved (auth guards, the session store, database connections, the router and its routes, the
+ * singletons of the app itself), and a request that waits for I/O would continue with the user of another.
+ */
+final class RuntimeSandbox
+{
+    public \Illuminate\Foundation\Application $app;
 
-    // Wire Laravel's Http:: facade on this sandbox to our non-blocking libcurl pool
-    $dispatcher = $sandbox->bound(\Illuminate\Contracts\Events\Dispatcher::class)
-        ? $sandbox->make(\Illuminate\Contracts\Events\Dispatcher::class)
-        : null;
-    $sandbox->instance(
-        \Illuminate\Http\Client\Factory::class,
-        new RuntimeAsyncHttpFactory($sharedAsyncGuzzleClient, $dispatcher)
-    );
-    \Illuminate\Support\Facades\Facade::clearResolvedInstance(\Illuminate\Http\Client\Factory::class);
+    public \Illuminate\Contracts\Http\Kernel $kernel;
 
-    // Wire the 'oxide' non-blocking Redis driver (opt-in via OXIDE_ASYNC_REDIS=true or REDIS_CLIENT=oxide)
-    if ($sandbox->bound('config')) {
-        $cfg = $sandbox->make('config');
-        $redisConfig = (array) $cfg->get('database.redis', []);
-        $configuredClient = (string) ($redisConfig['client'] ?? 'phpredis');
-        if ($enableAsyncRedis || $configuredClient === 'oxide') {
-            $redisConfig['client'] = 'oxide';
-            if ($defaultRedisUrl !== '') {
-                $redisConfig['default']['url'] = $defaultRedisUrl;
-                if (isset($redisConfig['cache']) && is_array($redisConfig['cache'])) {
-                    $redisConfig['cache']['url'] = $defaultRedisUrl;
+    public string $locale;
+
+    /** @var array<class-string, array<string, mixed>> Static properties, while another sandbox is active */
+    public array $statics = [];
+
+    /** Carbon's locale, which is one setting for the whole thread, while another sandbox is active */
+    public string $dateLocale = '';
+}
+
+/**
+ * Laravel keeps some state of an application, or of its current request, in static properties. Only one
+ * sandbox at a time can own those, so they are swapped whenever the worker turns to another one.
+ */
+final class RuntimeSandboxSwitch
+{
+    private const STATICS = [
+        \Illuminate\Container\Container::class => ['instance'],
+        \Illuminate\Support\Facades\Facade::class => ['app', 'resolvedInstance'],
+        \Illuminate\Foundation\Bootstrap\HandleExceptions::class => ['app'],
+        \Illuminate\Support\Once::class => ['instance'],
+        // A model registers its listeners and scopes once, with the application that is active then
+        \Illuminate\Database\Eloquent\Model::class => [
+            'resolver', 'dispatcher', 'booting', 'booted', 'bootedCallbacks', 'traitInitializers',
+            'globalScopes', 'ignoreOnTouch', 'ignoreTimestampsOn', 'isBroadcasting', 'unguarded',
+        ],
+        \Illuminate\Pagination\AbstractPaginator::class => [
+            'currentPathResolver', 'currentPageResolver', 'queryStringResolver', 'viewFactoryResolver',
+        ],
+        \Illuminate\Pagination\AbstractCursorPaginator::class => ['currentCursorResolver'],
+        \Illuminate\Queue\Queue::class => ['createPayloadCallbacks'],
+        \Illuminate\View\Component::class => ['factory', 'componentsResolver', 'bladeViewCache'],
+        \Illuminate\View\DynamicComponent::class => ['compiler', 'componentClasses'],
+        // Set for each request by the TrustProxies and TrustHosts middleware
+        \Symfony\Component\HttpFoundation\Request::class => [
+            'trustedProxies', 'trustedHeaderSet', 'trustedHostPatterns', 'trustedHosts',
+            'trustedHostsLiterals', 'trustedHostsRegexps',
+        ],
+    ];
+
+    private ?RuntimeSandbox $active = null;
+
+    /** @var array<class-string, \Closure(?array<string, mixed>): array<string, mixed>> */
+    private array $accessors = [];
+
+    /** @var array<class-string, array<string, mixed>> Values from before any application was booted */
+    private array $initial = [];
+
+    public function __construct()
+    {
+        foreach (self::STATICS as $class => $names) {
+            if (!class_exists($class)) {
+                continue;
+            }
+            // Not every supported Laravel version has all of them
+            $names = array_values(array_filter($names, static fn (string $name): bool => property_exists($class, $name)));
+            $this->accessors[$class] = \Closure::bind(static function (?array $values) use ($names): array {
+                if ($values !== null) {
+                    foreach ($values as $name => $value) {
+                        self::$$name = $value;
+                    }
+                    return $values;
                 }
-            }
-            $cfg->set('database.redis', $redisConfig);
-            if (method_exists($sandbox, 'isDeferredService') && $sandbox->isDeferredService('redis')) {
-                $sandbox->loadDeferredProvider('redis');
-            }
-            $asyncRedisManager = new RuntimeAsyncRedisManager($sandbox, 'oxide', $redisConfig, $defaultRedisUrl);
-            $sandbox->instance('redis', $asyncRedisManager);
-            $sandbox->instance(\Illuminate\Contracts\Redis\Factory::class, $asyncRedisManager);
-            $sandbox->bind('redis.connection', static fn ($app) => $app->make('redis')->connection());
-            \Illuminate\Support\Facades\Facade::clearResolvedInstance('redis');
+                $current = [];
+                foreach ($names as $name) {
+                    $current[$name] = self::$$name;
+                }
+                return $current;
+            }, null, $class);
+        }
+        $this->initial = $this->read();
+    }
+
+    /** Make `$sandbox` the active one. `null` leaves none active, as before the first application was booted. */
+    public function to(?RuntimeSandbox $sandbox): void
+    {
+        if ($sandbox !== null && $sandbox === $this->active) {
+            return;
+        }
+        if ($this->active !== null) {
+            $this->active->statics = $this->read();
+            $this->active->dateLocale = \Carbon\Carbon::getLocale();
+        }
+        $this->active = $sandbox;
+        foreach ($sandbox->statics ?? $this->initial as $class => $values) {
+            $this->accessors[$class]($values);
+        }
+        if ($sandbox !== null) {
+            // The static properties hold these now. A second copy would only keep old objects alive.
+            $sandbox->statics = [];
+            $this->useDateLocale($sandbox->dateLocale);
         }
     }
 
-    $kernel = $sandbox->make(\Illuminate\Contracts\Http\Kernel::class);
-    return ['app' => $sandbox, 'kernel' => $kernel];
+    /** `$sandbox` has just been booted, so the static properties are already its own. */
+    public function adopt(RuntimeSandbox $sandbox): void
+    {
+        $this->active = $sandbox;
+    }
+
+    private function useDateLocale(string $locale): void
+    {
+        if (\Carbon\Carbon::getLocale() === $locale) {
+            return;
+        }
+        \Carbon\Carbon::setLocale($locale);
+        \Carbon\CarbonImmutable::setLocale($locale);
+        \Carbon\CarbonPeriod::setLocale($locale);
+        \Carbon\CarbonInterval::setLocale($locale);
+        \Illuminate\Support\Carbon::setLocale($locale);
+    }
+
+    /** @return array<class-string, array<string, mixed>> */
+    private function read(): array
+    {
+        return array_map(static fn (\Closure $accessor): array => $accessor(null), $this->accessors);
+    }
+}
+
+$switch = new RuntimeSandboxSwitch();
+
+$bootSandbox = static function (bool $first) use ($appDir, $switch, $enableAsyncRedis, $defaultRedisUrl): RuntimeSandbox {
+    $switch->to(null);
+
+    /** @var \Illuminate\Foundation\Application $app */
+    $app = require $appDir . '/bootstrap/app.php';
+
+    // Register the non-blocking clients before the app boots. A service that is created while it boots, such
+    // as the session store, would keep using the client it was given.
+    $app->extend(
+        \Illuminate\Http\Client\Factory::class,
+        static fn ($factory, $app) => new RuntimeAsyncHttpFactory($app->make(\Illuminate\Contracts\Events\Dispatcher::class))
+    );
+    // Opt-in via OXIDE_ASYNC_REDIS=true or REDIS_CLIENT=oxide
+    $app->extend('redis', static function ($redis, $app) use ($enableAsyncRedis, $defaultRedisUrl) {
+        $redisConfig = (array) $app->make('config')->get('database.redis', []);
+        $configuredClient = (string) ($redisConfig['client'] ?? 'phpredis');
+        if (!$enableAsyncRedis && $configuredClient !== 'oxide') {
+            return $redis;
+        }
+        $redisConfig['client'] = 'oxide';
+        if ($defaultRedisUrl !== '') {
+            $redisConfig['default']['url'] = $defaultRedisUrl;
+            if (isset($redisConfig['cache']) && is_array($redisConfig['cache'])) {
+                $redisConfig['cache']['url'] = $defaultRedisUrl;
+            }
+        }
+        $app->make('config')->set('database.redis', $redisConfig);
+        $blockingClient = $configuredClient === 'oxide' ? 'phpredis' : $configuredClient;
+        $blocking = new \Illuminate\Redis\RedisManager($app, $blockingClient, ['client' => $blockingClient] + $redisConfig);
+        return new RuntimeAsyncRedisManager($app, 'oxide', $redisConfig, $defaultRedisUrl, $blocking);
+    });
+
+    $sandbox = new RuntimeSandbox();
+    $sandbox->app = $app;
+    $sandbox->kernel = $kernel = $app->make(\Illuminate\Contracts\Http\Kernel::class);
+
+    $warmupReq = \Illuminate\Http\Request::create('/up', 'GET');
+    if ($first) {
+        // Also loads the classes that every request needs
+        $kernel->terminate($warmupReq, $kernel->handle($warmupReq));
+    } else {
+        // PHP has one set of error handlers, which the first application installed. Installing them again
+        // would report every fatal error once per application.
+        $app->instance(\Illuminate\Foundation\Bootstrap\HandleExceptions::class, new class {
+            public function bootstrap(\Illuminate\Contracts\Foundation\Application $app): void
+            {
+                \Closure::bind(static function () use ($app): void {
+                    self::$app = $app;
+                }, null, \Illuminate\Foundation\Bootstrap\HandleExceptions::class)();
+            }
+        });
+        $app->instance('request', $warmupReq);
+        $kernel->bootstrap();
+    }
+    $app->forgetScopedInstances();
+
+    \Illuminate\Support\Facades\Facade::clearResolvedInstances();
+    $sandbox->locale = $app->getLocale();
+    $switch->adopt($sandbox);
+    return $sandbox;
 };
 
-$defaultLocale = $baseApp->getLocale();
+/** @var list<RuntimeSandbox> $sandboxPool */
+$sandboxPool = [];
+
+// Every sandbox holds an application in memory. Leave a quarter of the worker's memory to the requests, or
+// it would keep reaching OXIDE_MAX_MEMORY_MB and restart.
+$maxMemoryMb = getenv('OXIDE_MAX_MEMORY_MB');
+$memoryLimits = array_filter([
+    ($maxMemoryMb === false ? 128 : (int) $maxMemoryMb) * 1048576,
+    ini_parse_quantity((string) ini_get('memory_limit')),
+], static fn (int $bytes): bool => $bytes > 0);
+$sandboxBudget = $memoryLimits === [] ? PHP_INT_MAX : intdiv(min($memoryLimits), 4) * 3;
+
+$firstSandbox = $bootSandbox(true);
+gc_collect_cycles();
+$sandboxBytes = 0;
+if ($maxFibers > 1) {
+    // Boot a second one now. An app that cannot be booted twice, because a route file declares a function
+    // for example, must fail at startup and not when two requests arrive at the same time.
+    $before = memory_get_usage();
+    $sandboxPool[] = $bootSandbox(false);
+    $sandboxBytes = memory_get_usage() - $before;
+}
+$sandboxPool[] = $firstSandbox;
+unset($firstSandbox);
+$sandboxLimitLogged = false;
+
+/** Whether another request can start now: with an idle sandbox, or with enough memory to boot one. */
+$hasCapacity = static function (int $active) use (&$sandboxPool, &$sandboxBytes, &$sandboxLimitLogged, $sandboxBudget): bool {
+    if ($sandboxPool !== [] || $active === 0 || memory_get_usage() + $sandboxBytes <= $sandboxBudget) {
+        return true;
+    }
+    if (!$sandboxLimitLogged) {
+        $sandboxLimitLogged = true;
+        error_log(sprintf(
+            'Laravel async worker: limited to %d concurrent requests by memory. Raise OXIDE_MAX_MEMORY_MB and memory_limit to allow more.',
+            $active
+        ));
+    }
+    return false;
+};
+
+$acquireSandbox = static function () use (&$sandboxPool, &$sandboxBytes, $bootSandbox): RuntimeSandbox {
+    if ($sandboxPool !== []) {
+        return array_pop($sandboxPool);
+    }
+    $before = memory_get_usage();
+    $sandbox = $bootSandbox(false);
+    $sandboxBytes = max($sandboxBytes, memory_get_usage() - $before);
+    return $sandbox;
+};
 
 // Optional user-supplied per-request flush hook (PHP file returning callable(Application): void)
 $customFlushHook = null;
@@ -356,27 +549,8 @@ if (is_string($flushHookPath) && $flushHookPath !== '') {
     $customFlushHook = $loadedHook;
 }
 
-// Facades keep the object they resolved, in one list for the whole thread. Each request gets its own list,
-// which is put aside while the request waits for I/O: otherwise it would use objects of another request.
-$swapFacades = \Closure::bind(static function (array $resolved): array {
-    $previous = \Illuminate\Support\Facades\Facade::$resolvedInstance;
-    \Illuminate\Support\Facades\Facade::$resolvedInstance = $resolved;
-    return $previous;
-}, null, \Illuminate\Support\Facades\Facade::class);
-
-$activateSandbox = static function (\Illuminate\Foundation\Application $sandbox, \Illuminate\Http\Request $req, array $facades = []) use ($swapFacades): void {
-    \Illuminate\Container\Container::setInstance($sandbox);
-    \Illuminate\Support\Facades\Facade::setFacadeApplication($sandbox);
-    $swapFacades($facades);
-    $sandbox->instance('request', $req);
-    \Illuminate\Support\Facades\Facade::clearResolvedInstance('request');
-    if ($sandbox->resolved('url')) {
-        $sandbox->make('url')->setRequest($req);
-    }
-};
-
-$releaseSandbox = static function (array $ctx) use (&$sandboxPool, $defaultLocale, $customFlushHook): void {
-    $app = $ctx['app'];
+$resetSandbox = static function (RuntimeSandbox $sandbox) use ($customFlushHook): void {
+    $app = $sandbox->app;
     $app->forgetScopedInstances();
     if ($app->resolved('auth')) {
         $auth = $app->make('auth');
@@ -387,16 +561,11 @@ $releaseSandbox = static function (array $ctx) use (&$sandboxPool, $defaultLocal
     if ($app->resolved('session')) {
         $session = $app->make('session');
         if (method_exists($session, 'getDrivers')) {
-            foreach ($session->getDrivers() as $store) {
-                if (method_exists($store, 'flush')) {
-                    $store->flush();
-                }
-                if (method_exists($store, 'setId')) {
-                    $store->setId(null);
-                }
-            }
-        } elseif (method_exists($session, 'driver')) {
-            $store = $session->driver();
+            $stores = $session->getDrivers();
+        } else {
+            $stores = method_exists($session, 'driver') ? [$session->driver()] : [];
+        }
+        foreach ($stores as $store) {
             if (method_exists($store, 'flush')) {
                 $store->flush();
             }
@@ -420,30 +589,59 @@ $releaseSandbox = static function (array $ctx) use (&$sandboxPool, $defaultLocal
             foreach ($db->getConnections() as $connection) {
                 if ($connection instanceof \Illuminate\Database\Connection) {
                     while ($connection->transactionLevel() > 0) {
-                        try {
-                            $connection->rollBack();
-                        } catch (\Throwable) {
-                            break;
-                        }
+                        $connection->rollBack();
                     }
                 }
             }
         }
     }
-    if ($app->getLocale() !== $defaultLocale) {
-        $app->setLocale($defaultLocale);
+    if ($app->getLocale() !== $sandbox->locale) {
+        $app->setLocale($sandbox->locale);
     }
+    if ($app->resolved('log')) {
+        $log = $app->make('log');
+        if (method_exists($log, 'withoutContext')) {
+            $log->withoutContext();
+        }
+        if (method_exists($log, 'flushSharedContext')) {
+            $log->flushSharedContext();
+        }
+    }
+    \Illuminate\Support\Once::flush();
     if ($customFlushHook !== null) {
         $customFlushHook($app);
     }
-    $sandboxPool[] = $ctx;
+    \Illuminate\Support\Facades\Facade::clearResolvedInstances();
 };
 
-$handler = static function (int $reqId, \Illuminate\Http\Request $laravelRequest, array $ctx) use ($activateSandbox): bool {
-    $app = $ctx['app'];
-    $kernel = $ctx['kernel'];
+/** Call while the sandbox is still active. One that cannot be reset is dropped, never reused. */
+$releaseSandbox = static function (RuntimeSandbox $sandbox) use (&$sandboxPool, $resetSandbox, $switch): void {
+    try {
+        $resetSandbox($sandbox);
+        $sandboxPool[] = $sandbox;
+    } catch (\Throwable $e) {
+        error_log(sprintf('Laravel async worker: request state could not be reset, booting a new application: %s: %s', $e::class, $e->getMessage()));
+        try {
+            if ($sandbox->app->resolved('db')) {
+                foreach ($sandbox->app->make('db')->getConnections() as $connection) {
+                    $connection->disconnect(); // ends an open transaction now, not when PHP frees the object
+                }
+            }
+        } catch (\Throwable) {
+        }
+        $switch->to(null);
+    }
+};
 
-    $activateSandbox($app, $laravelRequest);
+$handler = static function (int $reqId, \Illuminate\Http\Request $laravelRequest, RuntimeSandbox $sandbox): void {
+    $app = $sandbox->app;
+    $kernel = $sandbox->kernel;
+
+    $app->instance('request', $laravelRequest);
+    \Illuminate\Support\Facades\Facade::clearResolvedInstance('request');
+    if ($app->resolved('url')) {
+        $app->make('url')->setRequest($laravelRequest);
+    }
 
     $response = null;
     try {
@@ -476,8 +674,6 @@ $handler = static function (int $reqId, \Illuminate\Http\Request $laravelRequest
         // Flush the HTTP response to the HTTP host immediately before $kernel->terminate()
         // and sandbox cleanup so clients never wait on post-response work.
         oxide_finish_request($reqId, $status, $respHeaders, $body);
-
-        return true;
     } finally {
         if ($response !== null) {
             try {
@@ -489,76 +685,71 @@ $handler = static function (int $reqId, \Illuminate\Http\Request $laravelRequest
     }
 };
 
-/** @var array<int, array{fiber: Fiber, req_id: int, ctx: array, req: \Illuminate\Http\Request, facades: array<string, mixed>}> $waiting */
+/** @var array<int, array{fiber: Fiber, req_id: int, sandbox: RuntimeSandbox, output: list<string>}> $waiting */
 $waiting = [];
 $activeCount = 0;
+$baseObLevel = ob_get_level();
 
-while (($event = oxide_poll_laravel_event($activeCount, $maxFibers)) !== null) {
+// Output buffers form one stack for the whole thread. Take those of a request that starts to wait (in the
+// middle of a Blade view, for example) off it, or the next request would write into them.
+$takeOutput = static function () use ($baseObLevel): array {
+    $buffers = [];
+    while (ob_get_level() > $baseObLevel) {
+        $buffers[] = (string) ob_get_clean();
+    }
+    return array_reverse($buffers);
+};
+$restoreOutput = static function (array $buffers): void {
+    foreach ($buffers as $buffer) {
+        ob_start();
+        echo $buffer;
+    }
+};
+
+while (true) {
+    $event = oxide_poll_laravel_event($activeCount, $hasCapacity($activeCount) ? $maxFibers : $activeCount);
+    if ($event === null) {
+        break;
+    }
     if ($event['type'] === 'request') {
-        $reqId = (int) $event['req_id'];
-        /** @var \Illuminate\Http\Request $laravelReq */
-        $laravelReq = $event['request'];
-        $ctx = $acquireSandbox();
-        $fiber = new Fiber($handler);
+        $entry = ['fiber' => new Fiber($handler), 'req_id' => (int) $event['req_id'], 'sandbox' => null, 'output' => []];
         $activeCount++;
+    } elseif ($event['type'] === 'io' && isset($waiting[(int) $event['op_id']])) {
+        $entry = $waiting[(int) $event['op_id']];
+        unset($waiting[(int) $event['op_id']]);
+    } else {
+        continue;
+    }
 
-        try {
-            $activateSandbox($ctx['app'], $laravelReq);
-            $opId = $fiber->start($reqId, $laravelReq, $ctx);
-            if ($fiber->isTerminated()) {
-                $releaseSandbox($ctx);
-                $activeCount--;
-            } else {
-                $waiting[(int) $opId] = [
-                    'fiber' => $fiber,
-                    'req_id' => $reqId,
-                    'ctx' => $ctx,
-                    'req' => $laravelReq,
-                    'facades' => $swapFacades([]),
-                ];
-            }
-        } catch (\Throwable $e) {
-            error_log(sprintf('Laravel fiber error: Uncaught %s: %s in %s:%d', $e::class, $e->getMessage(), $e->getFile(), $e->getLine()));
-            $releaseSandbox($ctx);
-            $activeCount--;
-            oxide_finish_request(
-                $reqId,
-                500,
-                ['content-type' => 'text/plain; charset=utf-8'],
-                $exposeErrors ? $e->getMessage() : 'Internal Server Error'
-            );
+    $fiber = $entry['fiber'];
+    try {
+        if ($fiber->isStarted()) {
+            $switch->to($entry['sandbox']);
+            $restoreOutput($entry['output']);
+            $opId = $fiber->resume($event);
+        } else {
+            $entry['sandbox'] = $acquireSandbox();
+            $switch->to($entry['sandbox']);
+            $opId = $fiber->start($entry['req_id'], $event['request'], $entry['sandbox']);
         }
-    } elseif ($event['type'] === 'io') {
-        $opId = (int) $event['op_id'];
-        $entry = $waiting[$opId] ?? null;
-        if ($entry === null) {
+        if (!$fiber->isTerminated()) {
+            $entry['output'] = $takeOutput();
+            $waiting[(int) $opId] = $entry;
             continue;
         }
-        unset($waiting[$opId]);
-        $fiber = $entry['fiber'];
-        $reqId = $entry['req_id'];
-        $ctx = $entry['ctx'];
-
-        try {
-            $activateSandbox($ctx['app'], $entry['req'], $entry['facades']);
-            $nextOp = $fiber->resume($event);
-            if ($fiber->isTerminated()) {
-                $releaseSandbox($ctx);
-                $activeCount--;
-            } else {
-                $entry['facades'] = $swapFacades([]);
-                $waiting[(int) $nextOp] = $entry;
-            }
-        } catch (\Throwable $e) {
-            error_log(sprintf('Laravel fiber error: Uncaught %s: %s in %s:%d', $e::class, $e->getMessage(), $e->getFile(), $e->getLine()));
-            $releaseSandbox($ctx);
-            $activeCount--;
-            oxide_finish_request(
-                $reqId,
-                500,
-                ['content-type' => 'text/plain; charset=utf-8'],
-                $exposeErrors ? $e->getMessage() : 'Internal Server Error'
-            );
-        }
+    } catch (\Throwable $e) {
+        error_log(sprintf('Laravel fiber error: Uncaught %s: %s in %s:%d', $e::class, $e->getMessage(), $e->getFile(), $e->getLine()));
+        oxide_finish_request(
+            $entry['req_id'],
+            500,
+            ['content-type' => 'text/plain; charset=utf-8'],
+            $exposeErrors ? $e->getMessage() : 'Internal Server Error'
+        );
     }
+    $takeOutput();
+    $activeCount--;
+    if ($entry['sandbox'] !== null) {
+        $releaseSandbox($entry['sandbox']);
+    }
+    unset($entry, $fiber, $event);
 }
